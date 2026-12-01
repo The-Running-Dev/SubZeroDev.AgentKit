@@ -73,7 +73,18 @@ jobs:
           args=()
           if [ "$DRY_RUN" = true ]; then args+=(--dry-run); fi
           if [ "$EVENT" = workflow_run ]; then args+=(--skip-unready); fi
-          node tools/publish-release.ts "${args[@]}"
+          node tools/publish-release.ts --out-dir "$RUNNER_TEMP/release-assets" "${args[@]}"
+      # A release that fails after the tag push ends TagPushed and prints the gh release create
+      # command that finishes it, naming the archive and checksum in --out-dir. The runner's files go
+      # with the job, so they are kept as the run's release-assets artifact for that command (#487).
+      - name: Keep the release assets
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/release-assets
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Remove the release signing key
         if: always()
         shell: bash

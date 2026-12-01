@@ -57,7 +57,19 @@ test('the first release of a day is the bare tag, then .2 and .3', () => {
   assert.equal(nextTag(now, ['v2026.10.24', 'v2026.10.24.2']), 'v2026.10.25');
   assert.equal(nextTag(now, ['v2026.10.25']), 'v2026.10.25.2');
   assert.equal(nextTag(now, ['v2026.10.25', 'v2026.10.25.2']), 'v2026.10.25.3');
-  assert.equal(nextTag(new Date(2026, 0, 5), ['v2026.01.05.x', 'v2026.1.5']), 'v2026.01.05');
+  assert.equal(nextTag(new Date(Date.UTC(2026, 0, 5, 12)), ['v2026.01.05.x', 'v2026.1.5']), 'v2026.01.05');
+});
+test('#487: the tag date is the UTC date, whatever the machine time zone', () => {
+  const zone = process.env.TZ;
+  try {
+    for (const tz of ['Europe/Sofia', 'Pacific/Kiritimati', 'America/Los_Angeles', 'UTC']) {
+      process.env.TZ = tz;
+      assert.equal(nextTag(new Date('2026-10-24T23:52:00Z'), ['v2026.10.24']), 'v2026.10.24.2', tz);
+      assert.equal(nextTag(new Date('2026-10-25T00:10:00Z'), ['v2026.10.24']), 'v2026.10.25', tz);
+    }
+  } finally {
+    if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone;
+  }
 });
 test('the previous tag sorts by date, then revision, with the bare tag as revision zero', () => {
   assert.equal(previousTag(['v2026.10.24.2', 'v2026.10.09', 'v2026.10.24', 'v2026.10.24.10', 'junk'], 'v2026.10.25'), 'v2026.10.24.10');
