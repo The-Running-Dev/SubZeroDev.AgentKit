@@ -2,6 +2,12 @@
 
 Append-only. Newest at the top. The rejected alternatives are the point — without them, every future session relitigates the same choice.
 
+### 2026-12-01 — verify-active identifies a subagent by its own call in flight
+Context: #505. Inside a Claude Code subagent, `CLAUDE_CODE_SESSION_ID` names the parent session and no environment variable names the subagent, so `--verify-active` read the parent's transcript and could report the parent's model as the subagent's. Subagent transcripts sit at `<session>/subagents/agent-<id>.jsonl`, and Claude Code writes a tool call to the transcript before it runs the command.
+Chosen: **when the session has subagent transcripts, read the one transcript, parent or subagent, that holds an unanswered tool call whose command runs `--verify-active` for this profile**, and take the model of the message that made the call. None or more than one such transcript gives `ModelMatch: null` with the reason; it never falls back to the parent. A session with no subagent transcripts reads the main transcript as before.
+Rejected: **Match by the subagent's `.meta.json` model or the newest file**: the meta records what was requested, not what ran, and recency picks whichever agent wrote last. **Keep the documented limitation**: adapters run the check wherever the skill loads, including subagents, and a parent's model reported as a pass is the false verification the check exists to prevent.
+Reversibility: cheap. One lookup in `tools/model-profile.ts`.
+
 ### 2026-12-01 — Codex tier profiles move to the 6.x models and are checked against the Codex cache
 Context: #503. The tier profiles behind the design and build commands still named `gpt-5.6-sol`, `gpt-5.6-terra` and `gpt-5.3-codex-spark`, while the task profiles already ran on 6.x. The Codex cache fetched 2026-12-01 lists `gpt-6.2-sol` and `gpt-6.1-terra` at every effort the tiers use, and does not list `gpt-5.3-codex-spark`. Nothing checked a tier model before Codex started.
 Chosen: **`architect` and `author` use `gpt-6.2-sol`, `builder` uses `gpt-6.1-terra`, and the unused `quick` profile uses `gpt-6-luna`**, the small model the task profiles already use. Efforts, approval and sandbox are unchanged. Every tier launch is checked with the same `validateOpenAI` call that task profiles use: a fresh cache that does not list the effort for the model refuses the launch, while a missing or stale cache, or a model the cache does not list, launches `unverified`. The user chose the move on 2026-12-01.
