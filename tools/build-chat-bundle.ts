@@ -1,0 +1,231 @@
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { join, relative, resolve, sep } from 'node:path';
+import { crc32, deflateRawSync } from 'node:zlib';
+import { resolveKitRoot } from './lib/kit-root.ts';
+import { parseOptions, requiredOption } from './lib/options.ts';
+import { run } from './lib/process.ts';
+import type { Runner } from './lib/process.ts';
+import { isMain, main, writeJson } from './lib/runtime.ts';
+
+// Builds the claude.ai chat bundle: one `agentkit` skill holding every command core, the shared
+// contract, the design templates and the model profiles, for a chat host that has no kit checkout.
+// It writes the skill as a folder and as `agentkit.skill` (the zip claude.ai's "Upload new version"
+// takes), plus a plugin folder and its zip. Nothing here runs a kit script or touches the network.
+export const options = {
+  'kit-root': { type: 'string' },
+  'out-dir': { type: 'string' },
+  force: { type: 'boolean' },
+} as const;
+export interface BundleInput { kitRoot: string; outDir: string; force?: boolean; runner?: Runner }
+export interface BundleResult {
+  Tag: string; Sha: string; Commands: string[]; Plugin: string; Skill: string;
+  SkillArchive: string; PluginArchive: string; DescriptionLength: number;
+}
+
+export const SOURCE = 'https://github.com/The-Running-Dev/SubZeroDev.AgentKit';
+// Unquoted in the frontmatter, so it must stay a plain YAML scalar: no ': ', no ' #', no leading
+// indicator. claude.ai caps a skill description at 1024 characters.
+export const DESCRIPTION = 'SubZeroDev AgentKit — the design-first build pipeline (/interview, /design, /plan, /next, /fix, /align and the rest) plus the shared agent contract they bind to. Use when the user types one of those commands, asks to run an AgentKit command, or asks how a repository using AgentKit should be designed, planned, built, reviewed or tracked.';
+const OUTPUTS = ['agentkit', 'agentkit.skill', 'agentkit-plugin.zip'];
+// Every kit path the bundle is made from, this builder included: a change under any of them makes a
+// published bundle out of date, and a change anywhere else does not.
+export const BUNDLE_INPUTS = ['skills', 'AGENTS.shared.md', 'templates', 'policy/model-profiles.json', 'LICENSE', 'tools/build-chat-bundle.ts'];
+
+export function unquote(value: string): string {
+  const text = value.trim();
+  if (/^'.*'$/s.test(text)) return text.slice(1, -1).replace(/''/g, "'");
+  if (/^".*"$/s.test(text)) return JSON.parse(text) as string;
+  return text;
+}
+
+export function frontmatterDescription(text: string, source: string): string {
+  const block = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1];
+  const line = block && /^description:[ \t]*(.*)$/m.exec(block)?.[1];
+  if (!line?.trim() || /^[>|]/.test(line.trim())) throw new Error(`No single-line description in ${source}.`);
+  return unquote(line);
+}
+
+// Command cores sit side by side in commands/, so a link to a sibling skill's SKILL.md becomes a
+// link to that command's file.
+export function rewriteSkillLinks(text: string): string {
+  return text.replace(/\]\(\.\.\/([\w-]+)\/SKILL\.md/g, ']($1.md');
+}
+
+function version(kitRoot: string, runner: Runner): { tag: string; sha: string } {
+  const git = (...args: string[]) => {
+    const result = runner('git', ['-C', kitRoot, ...args]);
+    if (result.code !== 0) throw new Error(`git ${args.join(' ')} failed in ${kitRoot}: ${result.stderr.trim()}`);
+    return result.stdout.trim();
+  };
+  const sha = git('rev-parse', '--short', 'HEAD');
+  const tags = git('tag', '--points-at', 'HEAD').split(/\r?\n/).filter(tag => /^v\d/.test(tag)).sort();
+  return { tag: tags.at(-1) ?? sha, sha };
+}
+
+function skillIndex(tag: string, sha: string, rows: string[]): string {
+  return `---
+name: agentkit
+description: ${DESCRIPTION}
+---
+
+# AgentKit
+
+AgentKit is a design-first pipeline for building software with an agent: the user
+designs, the agent builds. \`/interview\`, \`/design\` and \`/plan\` produce the design
+documents; \`/next\` then builds the plan slice by slice through to merge. This bundle
+is the chat-usable form — the kit's command cores and the contract they bind to, with
+nothing that needs a local checkout.
+
+Built from \`${tag}\` (\`${sha}\`), source
+<${SOURCE}>.
+
+## How to use this skill
+
+1. **Read \`reference/AGENTS.shared.md\` completely before acting on any command.**
+   It is the contract every command assumes: how work flows, when to stop, asking
+   the user, verification, review budget, git and delivery, tracking and reporting.
+   A command core read without it will look like it permits things it does not.
+2. **Read the command core** for whatever was asked: \`commands/<name>.md\`. Execute
+   what it says, with the user's arguments as data for its placeholders.
+3. Design document templates are in \`reference/templates/design/\`; model profiles
+   are in \`reference/model-profiles.json\`.
+
+## What differs from the installed kit
+
+This is a chat bundle, not the machine-wide install. There is no kit checkout here, so:
+
+- **Kit scripts are unavailable.** Where a core invokes \`node <kit>/tools/*.ts\`
+  (\`ensure-project-files.ts\`, \`merge-pull-request.ts\`, \`get-next-slice.ts\` and the
+  rest), say so and do the equivalent by hand where that is safe, or stop — never
+  pretend the script ran. Merging stays with \`tools/merge-pull-request.ts\`: without
+  it, leave the merge to the user.
+- **Project files are still the project's.** Paths like \`design/30-slices.md\` and
+  \`agent.md\` are relative to whatever repository is being worked on, never to this
+  bundle.
+- **In Claude Code, prefer the installed kit.** Its commands are \`/agentkit:<name>\`
+  and run the real scripts. Install it machine-wide with
+  \`git clone ${SOURCE}.git ~/.agent-kit\`
+  then \`node ~/.agent-kit/setup.ts\`.
+
+## The commands
+
+| Command | What it does |
+|---|---|
+${rows.join('\n')}
+
+Each row maps to \`commands/<name>.md\`. Never invoke a command the user did not ask
+for: these are user-triggered, and the installed kit marks every one of them
+\`disable-model-invocation: true\`.
+`;
+}
+
+function files(root: string): string[] {
+  return readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile())
+    .map(entry => relative(root, join(entry.parentPath, entry.name)).split(sep).join('/'))
+    .sort();
+}
+
+// A minimal deflate zip from builtins only. The fixed timestamp keeps the same input byte-identical.
+export function zip(entries: { name: string; data: Buffer }[]): Buffer {
+  const DOS_TIME = 0, DOS_DATE = (1 << 5) | 1; // 1980-01-01 00:00
+  const locals: Buffer[] = [], centrals: Buffer[] = [];
+  let offset = 0;
+  for (const { name, data } of entries) {
+    const path = Buffer.from(name, 'utf8'), packed = deflateRawSync(data), crc = crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(8, 8); local.writeUInt16LE(DOS_TIME, 10); local.writeUInt16LE(DOS_DATE, 12);
+    local.writeUInt32LE(crc, 14); local.writeUInt32LE(packed.length, 18); local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(path.length, 26); local.writeUInt16LE(0, 28);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(20, 4); central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8); central.writeUInt16LE(8, 10); central.writeUInt16LE(DOS_TIME, 12);
+    central.writeUInt16LE(DOS_DATE, 14); central.writeUInt32LE(crc, 16); central.writeUInt32LE(packed.length, 20);
+    central.writeUInt32LE(data.length, 24); central.writeUInt16LE(path.length, 28);
+    central.writeUInt32LE(offset, 42);
+    locals.push(local, path, packed); centrals.push(central, path);
+    offset += local.length + path.length + packed.length;
+  }
+  const directory = Buffer.concat(centrals), end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(entries.length, 8); end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(directory.length, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, directory, end]);
+}
+
+function zipFolder(root: string, prefix: string): Buffer {
+  return zip(files(root).map(name => ({ name: prefix + name, data: readFileSync(join(root, name)) })));
+}
+
+export function buildChatBundle(input: BundleInput): BundleResult {
+  const kit = resolve(input.kitRoot), out = resolve(input.outDir), runner = input.runner ?? run;
+  if (!existsSync(join(kit, 'skills')) || !existsSync(join(kit, 'AGENTS.shared.md'))) {
+    throw new Error(`${kit} is not an AgentKit checkout: it has no skills/ or AGENTS.shared.md.`);
+  }
+  const present = OUTPUTS.filter(name => existsSync(join(out, name)));
+  if (present.length && !input.force) {
+    throw new Error(`${out} already holds ${present.join(', ')}. Pass --force to replace them; nothing was written.`);
+  }
+  const { tag, sha } = version(kit, runner);
+  // --force removes only what this tool writes, never anything else in the output directory.
+  for (const name of present) rmSync(join(out, name), { recursive: true, force: true });
+
+  const plugin = join(out, 'agentkit'), skill = join(plugin, 'skills', 'agentkit');
+  mkdirSync(join(skill, 'commands'), { recursive: true });
+  mkdirSync(join(skill, 'reference'), { recursive: true });
+
+  const commands: string[] = [], rows: string[] = [];
+  for (const name of readdirSync(join(kit, 'skills')).sort()) {
+    const source = join(kit, 'skills', name, 'SKILL.md');
+    if (!existsSync(source)) continue;
+    const text = readFileSync(source, 'utf8');
+    const description = frontmatterDescription(text, source);
+    writeFileSync(join(skill, 'commands', `${name}.md`), rewriteSkillLinks(text));
+    const references = join(kit, 'skills', name, 'references');
+    if (existsSync(references) && statSync(references).isDirectory()) {
+      cpSync(references, join(skill, 'commands', 'references'), { recursive: true });
+    }
+    commands.push(name);
+    rows.push(`| \`/${name}\` | ${description.replace(/\|/g, '\\|')} |`);
+  }
+  if (!commands.length) throw new Error(`No skills/<name>/SKILL.md found under ${kit}.`);
+
+  cpSync(join(kit, 'AGENTS.shared.md'), join(skill, 'reference', 'AGENTS.shared.md'));
+  cpSync(join(kit, 'templates'), join(skill, 'reference', 'templates'), { recursive: true });
+  cpSync(join(kit, 'policy', 'model-profiles.json'), join(skill, 'reference', 'model-profiles.json'));
+  writeFileSync(join(skill, 'SKILL.md'), skillIndex(tag, sha, rows));
+
+  mkdirSync(join(plugin, '.claude-plugin'), { recursive: true });
+  writeFileSync(join(plugin, '.claude-plugin', 'plugin.json'), `${JSON.stringify({
+    name: 'agentkit',
+    version: /^v\d/.test(tag) ? tag.slice(1) : `0.0.0-dev.${sha}`,
+    description: 'SubZeroDev AgentKit chat bundle: the design-first pipeline commands and the shared agent contract.',
+    license: 'MIT',
+  }, null, 2)}\n`);
+  cpSync(join(kit, 'LICENSE'), join(plugin, 'LICENSE'));
+  writeFileSync(join(plugin, 'README.md'), `# AgentKit (chat bundle)
+
+The chat-usable form of SubZeroDev AgentKit ${tag} (${sha}): one \`agentkit\` skill holding
+the design-first pipeline's command cores (/interview, /design, /plan, /next, /fix, /align
+and the rest), the shared agent contract they bind to, and the design document templates.
+Kit scripts do not run in chat; in Claude Code, install the full kit instead from
+${SOURCE}.
+`);
+
+  const skillArchive = join(out, 'agentkit.skill'), pluginArchive = join(out, 'agentkit-plugin.zip');
+  writeFileSync(skillArchive, zipFolder(skill, 'agentkit/'));
+  writeFileSync(pluginArchive, zipFolder(plugin, ''));
+  return {
+    Tag: tag, Sha: sha, Commands: commands, Plugin: plugin, Skill: skill,
+    SkillArchive: skillArchive, PluginArchive: pluginArchive, DescriptionLength: DESCRIPTION.length,
+  };
+}
+
+if (isMain(import.meta.url)) await main(() => {
+  const values = parseOptions(options);
+  writeJson(buildChatBundle({
+    kitRoot: values['kit-root'] ?? resolveKitRoot(import.meta.url),
+    outDir: requiredOption(values['out-dir'], 'out-dir'),
+    force: values.force,
+  }));
+});
