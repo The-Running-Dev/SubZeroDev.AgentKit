@@ -6,7 +6,7 @@ import { run } from './lib/process.ts';
 import type { Runner } from './lib/process.ts';
 import { resolveExecutable } from './lib/executable.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
-import { readPolicy, resolveAndValidate } from './model-profile.ts';
+import { readPolicy, resolveAndValidate, validateOpenAI } from './model-profile.ts';
 import type { Policy } from './model-profile.ts';
 
 export const options = {
@@ -20,10 +20,10 @@ export const options = {
 } as const;
 export const commandProfiles = { brief: 'architect', interview: 'author', design: 'author', plan: 'author', redteam: 'architect', align: 'author', next: 'builder', fix: 'builder', install: 'builder', 'install-all': 'builder', 'install-review': 'builder', 'setup-project': 'builder', sync: 'builder', memory: 'builder', conversation: 'builder' } as const;
 export const profileConfig = {
-  architect: { Model: 'gpt-5.6-sol', Effort: 'high', Approval: 'on-request', Sandbox: 'read-only' },
-  author: { Model: 'gpt-5.6-sol', Effort: 'high', Approval: 'on-request', Sandbox: 'workspace-write' },
-  builder: { Model: 'gpt-5.6-terra', Effort: 'medium', Approval: 'on-request', Sandbox: 'workspace-write' },
-  quick: { Model: 'gpt-5.3-codex-spark', Effort: 'medium', Approval: 'on-request', Sandbox: 'workspace-write' },
+  architect: { Model: 'gpt-6.2-sol', Effort: 'high', Approval: 'on-request', Sandbox: 'read-only' },
+  author: { Model: 'gpt-6.2-sol', Effort: 'high', Approval: 'on-request', Sandbox: 'workspace-write' },
+  builder: { Model: 'gpt-6.1-terra', Effort: 'medium', Approval: 'on-request', Sandbox: 'workspace-write' },
+  quick: { Model: 'gpt-6-luna', Effort: 'medium', Approval: 'on-request', Sandbox: 'workspace-write' },
 } as const;
 export const profileTiers = { architect: 'Deep reasoning', author: 'Deep reasoning', builder: 'Implementation', quick: 'Implementation' } as const;
 export function listCommands() { return Object.entries(commandProfiles).map(([name, profile]) => ({ Command: '/' + name, Profile: profile, ...profileConfig[profile], Tier: profileTiers[profile] })); }
@@ -57,9 +57,13 @@ export function buildInvocation(input: LaunchInput) {
   if (input.model) throw new Error(`--model applies to task-profile commands only; /${normalized} keeps its '${commandProfiles[normalized as keyof typeof commandProfiles]}' profile model. Use --effort to change its effort.`);
   const profile = commandProfiles[normalized as keyof typeof commandProfiles], config = profileConfig[profile], effort = (input.effort || config.Effort).toLowerCase();
   if (!['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) throw new Error('Invalid effort. Use low, medium, high, xhigh, or max.');
+  // Tier profiles are checked against the Codex model cache the same way task profiles are (#503),
+  // so a retired or misspelt ID is reported before Codex starts rather than by Codex itself.
+  const check = validateOpenAI({ model: config.Model, effort }, input.env);
+  if (check.Validation === 'refused') throw new Error(`Tier profile '${profile}' refused ${config.Model} · ${effort}: ${check.Detail}`);
   const args = ['-m', config.Model, '-c', `model_reasoning_effort=${effort}`, '-c', `project_doc_max_bytes=${projectDocByteBudget(input.cwd)}`, '-a', config.Approval, '-s', config.Sandbox];
   if (input.skillArguments !== undefined) args.push(skillPrompt(normalized, input.skillArguments, input.skill)); else args.push(...input.codexArgs || []);
-  return { Command: 'codex', Arguments: args, Environment: { AGENTKIT_TIER: profileTiers[profile], AGENTKIT_MODEL: config.Model, AGENTKIT_EFFORT: effort, AGENTKIT_COMMAND: '/' + normalized, AGENTKIT_PROFILE: profile } };
+  return { Command: 'codex', Arguments: args, Environment: { AGENTKIT_TIER: profileTiers[profile], AGENTKIT_MODEL: config.Model, AGENTKIT_EFFORT: effort, AGENTKIT_COMMAND: '/' + normalized, AGENTKIT_PROFILE: profile }, ModelProfile: { Requested: { model: config.Model as string, effort }, Policy: { model: config.Model as string, effort: config.Effort as string }, Source: { model: 'tier', effort: input.effort ? 'explicit' : 'tier' }, Validation: check.Validation, Detail: check.Detail, Expensive: false } };
 }
 function buildTaskInvocation(name: string, input: LaunchInput, policy: Policy) {
   const r = resolveAndValidate({ profile: name, provider: 'openai', model: input.model, effort: input.effort, policy, home: input.home, env: input.env });
