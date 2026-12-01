@@ -225,19 +225,40 @@ export function resolveAndValidate(input: { profile: string; provider: string; m
   const resolved = resolveProfile(input), explicit = resolved.Source.model === 'explicit' || resolved.Source.effort === 'explicit';
   return { ...resolved, ...validate(resolved.Provider, resolved.Resolved, input.env || process.env), ...appliesThrough(resolved.Provider, explicit) };
 }
-export function activeClaudeModel(sessionId: string, home = defaultHome()): { Transcript: string; Model: string } | undefined {
+type Entry = { type?: string; message?: { model?: unknown; content?: unknown } };
+const readEntries = (file: string): Entry[] => readFileSync(file, 'utf8').split('\n').flatMap(line => { try { const entry = JSON.parse(line); return entry && typeof entry === 'object' ? [entry] : []; } catch { return []; } });
+const usableModel = (entry: Entry | undefined) => { const model = entry?.type === 'assistant' ? entry.message?.model : undefined; return typeof model === 'string' && model && model !== '<synthetic>' ? model : undefined; };
+const latestModel = (entries: Entry[]) => { for (let i = entries.length - 1; i >= 0; i--) { const model = usableModel(entries[i]); if (model) return model; } };
+const contentItems = (entry: Entry): any[] => Array.isArray(entry.message?.content) ? entry.message.content as any[] : [];
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// The executing transcript is the one whose own --verify-active call for this profile is still unanswered.
+// Claude Code writes a tool call before running it and its result after, and a subagent inherits the
+// parent's CLAUDE_CODE_SESSION_ID, so the call in flight is what tells the parent and its subagents apart.
+function pendingCall(entries: Entry[], profile: string): Entry | undefined {
+  const flag = new RegExp(`--profile(?:=|\\s+)["']?${escapeRegExp(profile)}["']?(?=$|[\\s;&|)])`);
+  const answered = new Set(entries.flatMap(entry => entry.type === 'user' ? contentItems(entry).filter(item => item?.type === 'tool_result').map(item => item.tool_use_id) : []));
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i].type !== 'assistant') continue;
+    const call = contentItems(entries[i]).find(item => item?.type === 'tool_use' && !answered.has(item.id) && typeof item.input?.command === 'string' && item.input.command.includes('--verify-active') && flag.test(item.input.command));
+    if (call) return entries[i];
+  }
+}
+export function activeClaudeModel(sessionId: string, home = defaultHome(), profile?: string): { Transcript: string; Model: string } | { Detail: string } | undefined {
   try {
     const root = join(home, '.claude/projects'); if (!existsSync(root)) return;
     for (const dir of readdirSync(root, { withFileTypes: true })) {
       if (!dir.isDirectory()) continue;
       const file = join(root, dir.name, `${sessionId}.jsonl`); if (!existsSync(file)) continue;
-      const lines = readFileSync(file, 'utf8').split('\n');
-      for (let i = lines.length - 1; i >= 0; i--) {
-        let entry: any; try { entry = JSON.parse(lines[i]); } catch { continue; }
-        const model = entry?.type === 'assistant' ? entry.message?.model : undefined;
-        if (typeof model === 'string' && model && model !== '<synthetic>') return { Transcript: file, Model: model };
-      }
-      return;
+      const subagents = join(root, dir.name, sessionId, 'subagents');
+      const children = existsSync(subagents) ? readdirSync(subagents).filter(name => /^agent-.+\.jsonl$/.test(name)).sort().map(name => join(subagents, name)) : [];
+      const main = readEntries(file);
+      if (!children.length || profile === undefined) { const model = latestModel(main); return model ? { Transcript: file, Model: model } : undefined; }
+      const pending = [file, ...children].flatMap(path => { const entries = path === file ? main : readEntries(path), call = pendingCall(entries, profile); return call ? [{ path, entries, call }] : []; });
+      if (pending.length !== 1) return { Detail: pending.length
+        ? `Session ${sessionId} has a --verify-active --profile ${profile} call in flight in ${pending.length} transcripts (${pending.map(p => p.path).join(', ')}), so the executing one cannot be told apart.`
+        : `Session ${sessionId} has subagent transcripts, and none of its transcripts under ${join(root, dir.name)} holds a --verify-active --profile ${profile} call in flight, so the executing one cannot be identified.` };
+      const model = usableModel(pending[0].call) || latestModel(pending[0].entries);
+      return model ? { Transcript: pending[0].path, Model: model } : undefined;
     }
   } catch { return; } // Missing or unreadable evidence never establishes an active model.
 }
@@ -251,7 +272,8 @@ export function verifyActive(input: { profile: string; model?: string; effort?: 
   const base = { Profile: input.profile, Provider: 'anthropic', Requested: requested, Resolved: resolved.Resolved, Source: resolved.Source, ...(stale ? { RegenerationNeeded: `The adapter requested '${show(requested)}' but policy and config now resolve to '${show(resolved.Resolved)}'. Rerun setup with --register-only to regenerate it.` } : {}) };
   const sessionId = env.CLAUDE_CODE_SESSION_ID;
   if (!sessionId) return { ...base, Active: null, ModelMatch: null, Detail: 'No CLAUDE_CODE_SESSION_ID: not running inside Claude Code, so the active model cannot be read.' };
-  const active = activeClaudeModel(sessionId, home);
+  const active = activeClaudeModel(sessionId, home, input.profile);
+  if (active && 'Detail' in active) return { ...base, Active: null, ModelMatch: null, Detail: active.Detail };
   if (!active) return { ...base, Active: null, ModelMatch: null, Detail: `No transcript with a readable assistant model for session ${sessionId} under ${join(home, '.claude/projects')}.` };
   const match = activeModelMatch(requested.model, active.Model);
   const Detail = match === true ? `Active model ${active.Model} matches the request. Effort is not recorded in the transcript and stays unverified.`

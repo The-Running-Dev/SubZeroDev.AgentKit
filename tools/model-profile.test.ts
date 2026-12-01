@@ -322,6 +322,40 @@ test('verify-active does not infer a subagent model from a different transcript'
   const r = verifyActive({ profile: 'small-edit', policy, home, env: { CLAUDE_CODE_SESSION_ID: 'parent' } });
   assert.equal(r.ModelMatch, null); assert.equal(r.Active, null);
 });
+const say = (model: string, ...content: unknown[]) => JSON.stringify({ type: 'assistant', message: { model, content } });
+const call = (id: string, command: string) => ({ type: 'tool_use', id, name: 'Bash', input: { command } });
+const answer = (id: string) => JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] } });
+const verifyCommand = 'node "/kit/tools/model-profile.ts" --verify-active --profile small-edit --model haiku --effort medium';
+const session = (home: string, main: string[], children: Record<string, string[]>) => {
+  put(home, '.claude/projects/D--proj/s.jsonl', main.join('\n') + '\n');
+  for (const [name, lines] of Object.entries(children)) put(home, `.claude/projects/D--proj/s/subagents/agent-${name}.jsonl`, lines.join('\n') + '\n');
+  return verifyActive({ profile: 'small-edit', model: 'haiku', policy, home, env: { CLAUDE_CODE_SESSION_ID: 's' } });
+};
+test('verify-active reads the subagent transcript whose verify call is in flight', t => {
+  const home = temp(); t.after(() => rmSync(home, { recursive: true, force: true }));
+  const r = session(home, [say('claude-opus-5-5', call('spawn', 'irrelevant')), say('claude-opus-5-5', call('m1', verifyCommand)), answer('m1')], {
+    done: [say('claude-sonnet-5-5', call('d1', verifyCommand)), answer('d1')],
+    child: [say('claude-haiku-5-5', call('c0', 'ls')), answer('c0'), say('claude-haiku-5-5', call('c1', verifyCommand))],
+  });
+  assert.deepEqual(r.Active, { model: 'claude-haiku-5-5', effort: 'not recorded' }); assert.equal(r.ModelMatch, true);
+  assert.match(r.Transcript || '', /subagents[\\/]agent-child\.jsonl$/);
+});
+test('verify-active reads the main transcript when its own verify call is in flight beside subagents', t => {
+  const home = temp(); t.after(() => rmSync(home, { recursive: true, force: true }));
+  const r = session(home, [say('claude-opus-5-5', call('m1', verifyCommand.replace('--profile small-edit', '--profile=small-edit')))], {
+    child: [say('claude-haiku-5-5', call('c1', verifyCommand)), answer('c1')],
+    other: [say('claude-haiku-5-5', call('o1', verifyCommand.replace('small-edit', 'small-edit-two')))],
+  });
+  assert.equal(r.Active?.model, 'claude-opus-5-5'); assert.equal(r.ModelMatch, false); assert.match(r.Transcript || '', /D--proj[\\/]s\.jsonl$/);
+});
+test('verify-active fails closed when the executing transcript is ambiguous or missing', t => {
+  const home = temp(); t.after(() => rmSync(home, { recursive: true, force: true }));
+  const two = session(home, [say('claude-opus-5-5')], { a: [say('claude-haiku-5-5', call('a1', verifyCommand))], b: [say('claude-haiku-5-5', call('b1', verifyCommand))] });
+  assert.equal(two.Active, null); assert.equal(two.ModelMatch, null); assert.match(two.Detail, /in flight in 2 transcripts/);
+  rmSync(join(home, '.claude/projects/D--proj/s'), { recursive: true });
+  const none = session(home, [say('claude-haiku-5-5')], { child: [say('claude-haiku-5-5', call('c1', verifyCommand)), answer('c1')] });
+  assert.equal(none.Active, null); assert.equal(none.ModelMatch, null); assert.match(none.Detail, /cannot be identified/);
+});
 test('the verify-active CLI normalizes observed models and preserves unknown results', t => {
   const home = temp(); t.after(() => rmSync(home, { recursive: true, force: true }));
   transcript(home, 'cli', ['claude-sonnet-4-5-20250929']);
