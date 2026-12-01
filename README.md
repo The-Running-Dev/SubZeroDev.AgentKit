@@ -238,6 +238,14 @@ node (Join-Path $kitHome 'tools/start-agentkit-codex.ts') --command next --argum
 
 **Copilot** — the bootstrap writes one native adapter per command to `~/.copilot/skills/<name>/SKILL.md`, plus the pointer file `~/.copilot/copilot-instructions.md`. There is no routed mode: the `-routed` pair is Codex-only, because routing means launching a session under a profile and only the Codex launcher does that. Each adapter reads the same canonical skill through `get-agentkit-skill.ts` and executes it under this host's normal model policy — nothing selects a model for you, so pick one by [`AGENTS.shared.md`](AGENTS.shared.md), *Models*.
 
+**claude.ai chat** — chat has no kit checkout, so it gets a bundle instead: one `agentkit` skill holding every command core, `AGENTS.shared.md`, the design templates and the model profiles, with an index that tells the model to read the contract first and to say so, rather than pretend, wherever a core calls a kit script. Build it from the installed kit, or from this checkout when `--kit-root` is left out:
+
+```text
+node tools/build-chat-bundle.ts --kit-root ~/.agent-kit --out-dir <folder>
+```
+
+It writes `agentkit.skill` — the file claude.ai's *Upload new version* takes, replacing the skill in place — plus `agentkit/`, the same skill wrapped as a plugin, and `agentkit-plugin.zip`. It refuses an output folder that already holds those three unless you pass `--force`, which replaces them and nothing else.
+
 Two limits worth knowing before you rely on it. The bootstrap path is exercised by `tools/install-agentkit.test.ts` — adapters are written, and uninstall removes them — but nothing here exercises *invoking* a command under Copilot, so treat host parity as unproven rather than established. And unlike the Claude adapters, Copilot's carry no `disable-model-invocation` flag, so the only thing discouraging the host from starting a command on its own initiative is the adapter description's "Use only when the user requests this command."
 
 ## Cross-vendor red team
