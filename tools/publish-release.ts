@@ -53,8 +53,9 @@ export function compareTags(a: string, b: string): number {
   return x.Date === y.Date ? x.Revision - y.Revision : x.Date < y.Date ? -1 : 1;
 }
 // The first release of a day is the bare tag; the second is .2, then .3 (the repository's practice).
+// The day is the UTC date, so a release from CI and one from a maintainer's machine agree (#487).
 export function nextTag(now: Date, tags: string[]): string {
-  const date = `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, '0')}.${String(now.getDate()).padStart(2, '0')}`;
+  const date = `${now.getUTCFullYear()}.${String(now.getUTCMonth() + 1).padStart(2, '0')}.${String(now.getUTCDate()).padStart(2, '0')}`;
   const revisions = tags.map(parseTag).filter(t => t?.Date === date).map(t => t!.Revision);
   return revisions.length ? `v${date}.${Math.max(2, Math.max(...revisions) + 1)}` : `v${date}`;
 }
