@@ -246,6 +246,16 @@ node tools/build-chat-bundle.ts --kit-root ~/.agent-kit --out-dir <folder>
 
 It writes `agentkit.skill` — the file claude.ai's *Upload new version* takes, replacing the skill in place — plus `agentkit/`, the same skill wrapped as a plugin, and `agentkit-plugin.zip`. It refuses an output folder that already holds those three unless you pass `--force`, which replaces them and nothing else.
 
+To publish a new version, run one command:
+
+```text
+node ~/.agent-kit/tools/publish-chat-bundle.ts
+```
+
+claude.ai has no upload API for a personal account's plugins, and it syncs from GitHub only for Team and Enterprise organisations, so the last click stays yours. The command builds the bundle from the installed kit into `~/.agent-kit-state/chat-bundle/` and puts the path of `agentkit.skill` on the clipboard. It then opens the plugin page, where *Upload new version* takes the path pasted into the file dialog. Pass `--url` once with your plugin's own page and it is remembered. `--no-open` skips the browser, and `--check` only reports whether claude.ai is current.
+
+The skill reader tells you when claude.ai falls behind: once per session, behind the same policy and snooze as the update card. It notices only when a bundled file has changed since the version claude.ai holds — the skills, the contract, the templates, the model profiles or the builder. It reads that version from the copy claude.ai syncs back to `~/.claude/skills/synced/`, and from the record the publish command leaves. A kit that was never published to claude.ai is never mentioned.
+
 Two limits worth knowing before you rely on it. The bootstrap path is exercised by `tools/install-agentkit.test.ts` — adapters are written, and uninstall removes them — but nothing here exercises *invoking* a command under Copilot, so treat host parity as unproven rather than established. And unlike the Claude adapters, Copilot's carry no `disable-model-invocation` flag, so the only thing discouraging the host from starting a command on its own initiative is the adapter description's "Use only when the user requests this command."
 
 ## Cross-vendor red team

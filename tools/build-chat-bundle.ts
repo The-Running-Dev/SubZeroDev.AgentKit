@@ -27,6 +27,9 @@ export const SOURCE = 'https://github.com/The-Running-Dev/SubZeroDev.AgentKit';
 // indicator. claude.ai caps a skill description at 1024 characters.
 export const DESCRIPTION = 'SubZeroDev AgentKit — the design-first build pipeline (/interview, /design, /plan, /next, /fix, /align and the rest) plus the shared agent contract they bind to. Use when the user types one of those commands, asks to run an AgentKit command, or asks how a repository using AgentKit should be designed, planned, built, reviewed or tracked.';
 const OUTPUTS = ['agentkit', 'agentkit.skill', 'agentkit-plugin.zip'];
+// Every kit path the bundle is made from, this builder included: a change under any of them makes a
+// published bundle out of date, and a change anywhere else does not.
+export const BUNDLE_INPUTS = ['skills', 'AGENTS.shared.md', 'templates', 'policy/model-profiles.json', 'LICENSE', 'tools/build-chat-bundle.ts'];
 
 export function unquote(value: string): string {
   const text = value.trim();

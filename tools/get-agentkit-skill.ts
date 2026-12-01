@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
+import { chatBundleNotice } from './lib/chat-bundle-state.ts';
 import { resolveKitRoot } from './lib/kit-root.ts';
 import { parseOptions } from './lib/options.ts';
 import { run } from './lib/process.ts';
@@ -105,6 +106,8 @@ export function updateNotice(root: string, home: string, env = process.env, runn
   const key = sessionKey(env, runner), sessions: string[] = Array.isArray(seen.sessions) ? seen.sessions.map(String) : [];
   if (sessions.includes(key)) return '';
   try { saveState(path, { ...readStateForWrite(path), sessions: [...sessions, key].slice(-50) }); } catch { /* A read remains usable if state cannot be saved. */ }
+  // Follows every way out below, so it still shows offline or with no upgrade to offer.
+  const chat = () => { try { return chatBundleNotice(root, home, runner); } catch { return ''; } };
   const git = (args: string[], timeout = 20000) => {
     const r = runner('git', ['-C', root, ...args], { env: { ...env, GIT_TERMINAL_PROMPT: '0' }, timeout });
     if (!r.found || r.code !== 0) throw new Error(r.stderr || 'git update check failed');
@@ -112,14 +115,16 @@ export function updateNotice(root: string, home: string, env = process.env, runn
   };
   const installed = git(['rev-parse', 'HEAD']), version = String(manifest.version || ''), requested = String(manifest.requestedVersion || '');
   let target = '', targetName = '', upgradeArgs: string[] = [];
-  if (requested === 'latest stable') {
-    targetName = stableTags(git(['ls-remote', '--tags', '--refs', 'origin']).split(/\r?\n/).map(l => l.split(/\s+/, 2)[1]?.replace(/^refs\/tags\//, '') || ''))[0] || '';
-    if (targetName) { git(['fetch', '--quiet', 'origin', `+refs/tags/${targetName}:refs/tags/${targetName}`], 60000); target = git(['rev-parse', '--verify', `refs/tags/${targetName}^{commit}`]); }
-  } else if (version && !version.startsWith('-') && !/^[0-9a-f]{7,40}$/i.test(version) && !/^v\d{4}\.\d{2}\.\d{2}/.test(version)) {
-    git(['fetch', '--quiet', 'origin', `+refs/heads/${version}:refs/remotes/origin/${version}`], 60000);
-    targetName = `origin/${version}`; target = git(['rev-parse', '--verify', `refs/remotes/origin/${version}^{commit}`]); upgradeArgs = ['--version', version];
-  }
-  if (!target || target === installed || runner('git', ['-C', root, 'merge-base', '--is-ancestor', installed, target]).code !== 0) return '';
+  try {
+    if (requested === 'latest stable') {
+      targetName = stableTags(git(['ls-remote', '--tags', '--refs', 'origin']).split(/\r?\n/).map(l => l.split(/\s+/, 2)[1]?.replace(/^refs\/tags\//, '') || ''))[0] || '';
+      if (targetName) { git(['fetch', '--quiet', 'origin', `+refs/tags/${targetName}:refs/tags/${targetName}`], 60000); target = git(['rev-parse', '--verify', `refs/tags/${targetName}^{commit}`]); }
+    } else if (version && !version.startsWith('-') && !/^[0-9a-f]{7,40}$/i.test(version) && !/^v\d{4}\.\d{2}\.\d{2}/.test(version)) {
+      git(['fetch', '--quiet', 'origin', `+refs/heads/${version}:refs/remotes/origin/${version}`], 60000);
+      targetName = `origin/${version}`; target = git(['rev-parse', '--verify', `refs/remotes/origin/${version}^{commit}`]); upgradeArgs = ['--version', version];
+    }
+  } catch { return chat(); }
+  if (!target || target === installed || runner('git', ['-C', root, 'merge-base', '--is-ancestor', installed, target]).code !== 0) return chat();
   const changes = git(['log', '--no-merges', '--format=%h %s', `${installed}..${target}`]).split(/\r?\n/).filter(Boolean);
   const installedName = version ? `${version} (${installed.slice(0, 7)})` : installed.slice(0, 7), available = `${targetName} (${target.slice(0, 7)})`;
   const head = [`Installed: ${installedName}`, `Available: ${available}`, `What changed (${changes.length} commit${changes.length === 1 ? '' : 's'}):`, ...changes.slice(0, 25).map(c => `  - ${c}`), ...(changes.length > 25 ? [`  ... and ${changes.length - 25} more`] : []), ''];
@@ -127,8 +132,8 @@ export function updateNotice(root: string, home: string, env = process.env, runn
   const end = ['=== end AgentKit update notice ===', '', ''];
   if (policy === 'auto') {
     const result = (opts.upgrade || runSetup(runner))(root, upgradeArgs, env);
-    if (result.ok) return ['=== AgentKit updated ===', ...head, 'Automatic upgrades are on, so the command body below is already the new version.', 'Agent: do not stop for this. Mention the upgrade in one line of the final report.', `Back to asking first: ${reader} --update-policy ask`, ...end].join('\n');
-    return ['=== AgentKit update available ===', ...head, 'The automatic upgrade failed, so this command runs on the installed version. Its error:', ...(result.output || 'setup.ts printed no error text.').split(/\r?\n/).map(l => `  ${l}`), '', 'Agent: do not stop for this. Carry on with the command body below, and in the final report', 'add one line under Next: with that error and the command that applies the update:', `  ${setup}`, ...end].join('\n');
+    if (result.ok) return ['=== AgentKit updated ===', ...head, 'Automatic upgrades are on, so the command body below is already the new version.', 'Agent: do not stop for this. Mention the upgrade in one line of the final report.', `Back to asking first: ${reader} --update-policy ask`, ...end].join('\n') + chat();
+    return ['=== AgentKit update available ===', ...head, 'The automatic upgrade failed, so this command runs on the installed version. Its error:', ...(result.output || 'setup.ts printed no error text.').split(/\r?\n/).map(l => `  ${l}`), '', 'Agent: do not stop for this. Carry on with the command body below, and in the final report', 'add one line under Next: with that error and the command that applies the update:', `  ${setup}`, ...end].join('\n') + chat();
   }
   return ['=== AgentKit update available ===', ...head,
     'Agent: before the command body below, ask the user this one question as a card',
@@ -149,7 +154,7 @@ export function updateNotice(root: string, home: string, env = process.env, runn
     'carry on below with the installed version.',
     'Where the user cannot be asked — a non-interactive run — do not wait: carry on below, and in the final report',
     'add one line under Next: that this update is available and is applied with:',
-    `  ${setup}`, ...end].join('\n');
+    `  ${setup}`, ...end].join('\n') + chat();
 }
 export function getSkill(command: string, config: { root?: string; home?: string; env?: NodeJS.ProcessEnv; runner?: Runner; now?: number; upgrade?: Upgrader } = {}): string {
   if (!/^[a-z][a-z0-9-]*$/.test(command)) throw new Error('Invalid AgentKit command name.');
