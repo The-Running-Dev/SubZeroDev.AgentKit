@@ -23,7 +23,7 @@ export interface WaitOptions {
 export interface CheckRun { Name: string; Bucket: string; IsTerminal: boolean }
 export interface WaitResult {
   State: string; HeadSha: string; Passed: CheckRun[]; Failed: CheckRun[];
-  NotRun: CheckRun[]; Failure: string; PollCount: number;
+  NotRun: CheckRun[]; Failure: string; Detail: string; PollCount: number;
 }
 export function waitExitCode(state: string): number {
   switch (state.toLowerCase()) {
@@ -45,44 +45,53 @@ export function ghText(result: ProcessResult): string {
 export function ghJson(result: ProcessResult): any {
   return JSON.parse(result.stdout);
 }
+// Why gh gave no usable answer, for the result's Detail: the parse error when there is one, then
+// whatever gh said on stderr (or stdout when stderr is empty). Capped so a page of HTML stays short.
+export function ghDetail(result: ProcessResult, error?: unknown): string {
+  if (!result.found) return 'gh was not found on PATH.';
+  const said = (result.stderr.trim() || (error ? '' : result.stdout.trim())).slice(0, 1000);
+  const parts = [error instanceof Error ? 'Could not read gh output: ' + error.message : '',
+    result.code !== 0 ? 'gh exited ' + result.code : '', said ? 'gh said: ' + said : ''];
+  return parts.filter(Boolean).join('. ');
+}
 export function repositoryArgs(repository?: string): string[] {
   return repository ? ['-R', repository] : [];
 }
 export function getPullRequestHead(input: WaitOptions, runner: Runner = runProcess) {
   const result = runner('gh', ['pr', 'view', String(input.pullRequest), '--json', 'headRefOid', ...repositoryArgs(input.repository)]);
   const failure = ghFailure(result);
-  if (failure) return { HeadSha: null, Checks: null, Failure: failure };
+  if (failure) return { HeadSha: null, Checks: null, Failure: failure, Detail: ghDetail(result) };
   try {
     const parsed = ghJson(result);
     if (!Object.hasOwn(parsed, 'headRefOid')) throw new Error('Missing headRefOid');
-    return { HeadSha: parsed.headRefOid as string, Checks: null, Failure: '' };
-  } catch { return { HeadSha: null, Checks: null, Failure: 'GhUnavailable' }; }
+    return { HeadSha: parsed.headRefOid as string, Checks: null, Failure: '', Detail: '' };
+  } catch (error) { return { HeadSha: null, Checks: null, Failure: 'GhUnavailable', Detail: ghDetail(result, error) }; }
 }
 export function getPullRequestChecks(input: WaitOptions, runner: Runner = runProcess) {
   const result = runner('gh', ['pr', 'checks', String(input.pullRequest), '--json', 'name,bucket', ...repositoryArgs(input.repository)]);
   let failure = ghFailure(result);
   if (failure === 'PullRequestMissing' && /no checks reported/i.test(ghText(result))) failure = 'NoChecksConfigured';
-  if (failure) return { HeadSha: null, Checks: null, Failure: failure };
+  if (failure) return { HeadSha: null, Checks: null, Failure: failure, Detail: ghDetail(result) };
   try {
     const parsed = ghJson(result);
-    return { HeadSha: null, Checks: (Array.isArray(parsed) ? parsed : [parsed]) as { name: string; bucket: string }[], Failure: '' };
-  } catch { return { HeadSha: null, Checks: null, Failure: 'GhUnavailable' }; }
+    return { HeadSha: null, Checks: (Array.isArray(parsed) ? parsed : [parsed]) as { name: string; bucket: string }[], Failure: '', Detail: '' };
+  } catch (error) { return { HeadSha: null, Checks: null, Failure: 'GhUnavailable', Detail: ghDetail(result, error) }; }
 }
 export async function invokeWait(input: WaitOptions, runner: Runner = runProcess): Promise<WaitResult> {
   let pollCount = 0;
   const deadline = Date.now() + (input.timeoutSeconds ?? 900) * 1000;
   const result = (State: string, values: Partial<WaitResult> = {}): WaitResult => ({
-    State, HeadSha: input.headSha, Passed: [], Failed: [], NotRun: [], Failure: '', PollCount: pollCount, ...values,
+    State, HeadSha: input.headSha, Passed: [], Failed: [], NotRun: [], Failure: '', Detail: '', PollCount: pollCount, ...values,
   });
   while (true) {
     pollCount++;
     const head = getPullRequestHead(input, runner);
-    if (head.Failure) return result('NotEvaluated', { Failure: head.Failure });
+    if (head.Failure) return result('NotEvaluated', { Failure: head.Failure, Detail: head.Detail });
     if (head.HeadSha?.toLowerCase() !== input.headSha.toLowerCase()) return result('NotEvaluated', { Failure: 'HeadMoved' });
     const checks = getPullRequestChecks(input, runner);
-    if (checks.Failure) return result('NotEvaluated', { Failure: checks.Failure });
+    if (checks.Failure) return result('NotEvaluated', { Failure: checks.Failure, Detail: checks.Detail });
     const after = getPullRequestHead(input, runner);
-    if (after.Failure) return result('NotEvaluated', { Failure: after.Failure });
+    if (after.Failure) return result('NotEvaluated', { Failure: after.Failure, Detail: after.Detail });
     if (after.HeadSha?.toLowerCase() !== input.headSha.toLowerCase()) return result('NotEvaluated', { Failure: 'HeadMoved' });
     const Passed: CheckRun[] = [], Failed: CheckRun[] = [], NotRun: CheckRun[] = [];
     for (const check of checks.Checks!) {

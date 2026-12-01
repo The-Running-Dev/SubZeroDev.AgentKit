@@ -2,7 +2,7 @@ import { run } from './lib/process.ts';
 import type { Runner } from './lib/process.ts';
 import { parseOptions } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
-import { ghFailure, ghJson, ghText, invokeWait, repositoryArgs, waitOptions } from './wait-pull-request-check.ts';
+import { ghDetail, ghFailure, ghJson, ghText, invokeWait, repositoryArgs, waitOptions } from './wait-pull-request-check.ts';
 import type { CheckRun, WaitOptions, WaitResult } from './wait-pull-request-check.ts';
 
 export const options = {
@@ -35,14 +35,14 @@ export function mergeExitCode(state: string): number {
 export function getPullRequestState(input: MergeOptions, runner: Runner = run) {
   const result = runner('gh', ['pr', 'view', String(input.pullRequest), '--json', 'state,isDraft,headRefOid', ...repositoryArgs(input.repository)]);
   const failure = ghFailure(result);
-  if (failure) return { Failure: failure };
+  if (failure) return { Failure: failure, Detail: ghDetail(result) };
   try {
     const parsed = ghJson(result);
     for (const key of ['state', 'isDraft', 'headRefOid']) if (!Object.hasOwn(parsed, key)) throw new Error('Missing ' + key);
     return { State: parsed.state as string, IsDraft: Boolean(parsed.isDraft), HeadSha: parsed.headRefOid as string, Failure: null };
-  } catch { return { Failure: 'GhUnavailable' }; }
+  } catch (error) { return { Failure: 'GhUnavailable', Detail: ghDetail(result, error) }; }
 }
-export function getUnresolvedReviewThreads(input: MergeOptions, runner: Runner = run): { Threads?: ReviewThread[]; Failure: string | null } {
+export function getUnresolvedReviewThreads(input: MergeOptions, runner: Runner = run): { Threads?: ReviewThread[]; Failure: string | null; Detail?: string } {
   let owner: string, repo: string;
   if (input.repository) {
     const slash = input.repository.indexOf('/');
@@ -51,12 +51,12 @@ export function getUnresolvedReviewThreads(input: MergeOptions, runner: Runner =
   } else {
     const lookup = runner('gh', ['repo', 'view', '--json', 'owner,name']);
     const failure = ghFailure(lookup);
-    if (failure) return { Failure: failure };
+    if (failure) return { Failure: failure, Detail: ghDetail(lookup) };
     try {
       const parsed = ghJson(lookup);
       if (!Object.hasOwn(parsed.owner, 'login') || !Object.hasOwn(parsed, 'name')) throw new Error('Missing repository');
       owner = parsed.owner.login; repo = parsed.name;
-    } catch { return { Failure: 'GhUnavailable' }; }
+    } catch (error) { return { Failure: 'GhUnavailable', Detail: ghDetail(lookup, error) }; }
   }
   const query = `query($endCursor: String, $owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
@@ -70,7 +70,7 @@ export function getUnresolvedReviewThreads(input: MergeOptions, runner: Runner =
 }`;
   const response = runner('gh', ['api', 'graphql', '--paginate', '--slurp', '-f', 'query=' + query, '-f', 'owner=' + owner, '-f', 'repo=' + repo, '-F', 'number=' + input.pullRequest]);
   const failure = ghFailure(response);
-  if (failure) return { Failure: failure };
+  if (failure) return { Failure: failure, Detail: ghDetail(response) };
   try {
     const parsed = ghJson(response);
     const threads: ReviewThread[] = [];
@@ -84,7 +84,7 @@ export function getUnresolvedReviewThreads(input: MergeOptions, runner: Runner =
       }
     }
     return { Threads: threads, Failure: null };
-  } catch { return { Failure: 'GhUnavailable' }; }
+  } catch (error) { return { Failure: 'GhUnavailable', Detail: ghDetail(response, error) }; }
 }
 type Waiter = (input: WaitOptions, runner: Runner) => Promise<WaitResult> | WaitResult;
 export async function invokeMerge(input: MergeOptions, runner: Runner = run, waitForChecks: Waiter = invokeWait): Promise<MergeResult> {
@@ -92,26 +92,26 @@ export async function invokeMerge(input: MergeOptions, runner: Runner = run, wai
   const method = input.method ?? 'squash';
   if (!['squash', 'merge', 'rebase'].includes(method.toLowerCase())) throw new Error('Invalid merge method: ' + method);
   const pr = getPullRequestState(input, runner);
-  if (pr.Failure) return result('NotEvaluated', { Refusal: pr.Failure });
+  if (pr.Failure) return result('NotEvaluated', { Refusal: pr.Failure, Detail: pr.Detail });
   if (pr.State?.toUpperCase() !== 'OPEN') return result('Refused', { Refusal: 'NotOpen', Detail: 'Pull request state is ' + pr.State + '.' });
   if (pr.IsDraft) return result('Refused', { Refusal: 'IsDraft' });
   if (pr.HeadSha?.toLowerCase() !== input.headSha.toLowerCase()) return result('Refused', { Refusal: 'HeadMoved', Detail: 'Pull request head is ' + pr.HeadSha + '.' });
   const wait = await waitForChecks(input, runner);
   const lists = { Passed: wait.Passed, Failed: wait.Failed, NotRun: wait.NotRun };
   if (wait.State.toLowerCase() === 'failed') return result('Refused', { Refusal: 'ChecksFailed', ...lists });
-  if (wait.State.toLowerCase() !== 'passed') return result('NotEvaluated', { Refusal: wait.Failure, ...lists });
+  if (wait.State.toLowerCase() !== 'passed') return result('NotEvaluated', { Refusal: wait.Failure, Detail: wait.Detail ?? '', ...lists });
   const Passed = wait.Passed;
   const threads = getUnresolvedReviewThreads(input, runner);
-  if (threads.Failure) return result('NotEvaluated', { Refusal: threads.Failure, Passed });
+  if (threads.Failure) return result('NotEvaluated', { Refusal: threads.Failure, Passed, Detail: threads.Detail ?? '' });
   if (threads.Threads!.length) return result('Refused', { Refusal: 'UnresolvedThreads', Passed, UnresolvedThreads: threads.Threads, Detail: threads.Threads!.length + ' unresolved review thread(s).' });
   const after = getPullRequestState(input, runner);
-  if (after.Failure) return result('NotEvaluated', { Refusal: after.Failure, Passed });
+  if (after.Failure) return result('NotEvaluated', { Refusal: after.Failure, Passed, Detail: after.Detail });
   if (after.HeadSha?.toLowerCase() !== input.headSha.toLowerCase()) return result('Refused', { Refusal: 'HeadMoved', Passed, Detail: 'Pull request head is ' + after.HeadSha + '.' });
   if (input.dryRun) return result('WouldMerge', { Passed });
   const args = ['pr', 'merge', String(input.pullRequest), '--' + method, '--match-head-commit', input.headSha, ...repositoryArgs(input.repository)];
   if (input.deleteBranch) args.push('--delete-branch');
   const merge = runner('gh', args);
-  if (!merge.found) return result('NotEvaluated', { Refusal: 'GhUnavailable', Passed });
+  if (!merge.found) return result('NotEvaluated', { Refusal: 'GhUnavailable', Passed, Detail: ghDetail(merge) });
   if (merge.code !== 0) return result('Refused', { Refusal: 'MergeRejected', Passed, Detail: ghText(merge).trim() });
   return result('Merged', { Passed });
 }
