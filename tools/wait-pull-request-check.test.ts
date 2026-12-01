@@ -68,3 +68,9 @@ test('a gh agent hint on stderr does not break head or checks parsing', async ()
   const mock: Runner = (cmd, args) => ({ ...runner()(cmd, args), stderr: hint });
   const r = await invokeWait(input, mock); assert.equal(r.State, 'Passed'); assert.deepEqual(r.Passed.map(c => c.Name), ['build']);
 });
+test('#533: GhUnavailable carries the parse error and gh stderr in Detail; a pass has none', async () => {
+  const mock: Runner = (cmd, args) => args[1] === 'checks' ? { code: 0, found: true, stdout: '<html>rate limited</html>', stderr: 'warning: slow' } : runner()(cmd, args);
+  const r = await invokeWait(input, mock); assert.equal(r.Failure, 'GhUnavailable');
+  assert.match(r.Detail, /^Could not read gh output: .+. gh said: warning: slow$/);
+  assert.equal((await invokeWait(input, runner())).Detail, '');
+});

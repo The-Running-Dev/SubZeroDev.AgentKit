@@ -7,7 +7,7 @@ const input = { pullRequest: 9, headSha: 'abc123' };
 const page = (nodes: object[] = [], more = false) => ({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: more }, nodes } } } } });
 const node = (resolved = false, path = 'a.ps1') => ({ id: 't1', isResolved: resolved, isOutdated: false, path, line: 3 });
 const response = (value: unknown, code = 0) => ({ code, found: true, stdout: typeof value === 'string' ? value : JSON.stringify(value), stderr: '' });
-const passed = (values: Partial<WaitResult> = {}): WaitResult => ({ State: 'Passed', HeadSha: 'abc123', Failure: '', Passed: [], Failed: [], NotRun: [], PollCount: 1, ...values });
+const passed = (values: Partial<WaitResult> = {}): WaitResult => ({ State: 'Passed', HeadSha: 'abc123', Failure: '', Detail: '', Passed: [], Failed: [], NotRun: [], PollCount: 1, ...values });
 const wait = () => passed();
 function mock(overrides: { pr?: object; threads?: unknown; merge?: string; mergeCode?: number; moved?: string } = {}) {
   const calls: string[][] = []; let views = 0;
@@ -117,4 +117,19 @@ test('JSON on stderr alone is never parsed: empty stdout fails closed', async ()
   const runner: Runner = (_command, args) => { calls.push(args); return { code: 0, found: true, stdout: '', stderr: JSON.stringify({ state: 'OPEN', isDraft: false, headRefOid: 'abc123' }) }; };
   const r = await invokeMerge(input, runner, wait); assert.equal(r.State, 'NotEvaluated'); assert.equal(r.Refusal, 'GhUnavailable'); assert.equal(mergeExitCode(r.State), 2);
   assert.deepEqual(calls.map(a => a.slice(0, 2)), [['pr', 'view']]);
+});
+test('#533: GhUnavailable says why: the parse error and what gh wrote to stderr', async () => {
+  const runner: Runner = () => ({ code: 0, found: true, stdout: '', stderr: agentHint });
+  const r = await invokeMerge(input, runner, wait); assert.equal(r.Refusal, 'GhUnavailable');
+  assert.match(r.Detail, /^Could not read gh output: .*JSON/); assert.match(r.Detail, /gh said: hint: if you need to wait/);
+});
+test('#533: a gh failure carries its exit code and stderr, and gh missing says so', async () => {
+  const failing = await invokeMerge(input, () => ({ code: 4, found: true, stdout: '', stderr: 'gh auth login required' }), wait);
+  assert.equal(failing.Refusal, 'GhUnavailable'); assert.equal(failing.Detail, 'gh exited 4. gh said: gh auth login required');
+  const missing = await invokeMerge(input, () => ({ code: -1, found: false, stdout: '', stderr: '' }), wait);
+  assert.equal(missing.Refusal, 'GhUnavailable'); assert.equal(missing.Detail, 'gh was not found on PATH.');
+});
+test('#533: a check wait that could not be evaluated passes its Detail through', async () => {
+  const r = await invokeMerge(input, mock().runner, () => passed({ State: 'NotEvaluated', Failure: 'GhUnavailable', Detail: 'gh exited 1. gh said: boom' }));
+  assert.equal(r.State, 'NotEvaluated'); assert.equal(r.Refusal, 'GhUnavailable'); assert.equal(r.Detail, 'gh exited 1. gh said: boom');
 });
