@@ -8,7 +8,7 @@ Two formats exist depending on your CLI version. Check with `codex --version`, a
 
 **`~/.codex/architect.config.toml`**
 ```toml
-model = "gpt-5.6-sol"
+model = "gpt-6.2-sol"
 model_reasoning_effort = "high"
 approval_policy = "on-request"
 sandbox_mode = "read-only"
@@ -16,7 +16,7 @@ sandbox_mode = "read-only"
 
 **`~/.codex/author.config.toml`**
 ```toml
-model = "gpt-5.6-sol"
+model = "gpt-6.2-sol"
 model_reasoning_effort = "high"
 approval_policy = "on-request"
 sandbox_mode = "workspace-write"
@@ -24,7 +24,7 @@ sandbox_mode = "workspace-write"
 
 **`~/.codex/builder.config.toml`**
 ```toml
-model = "gpt-5.6-terra"
+model = "gpt-6.1-terra"
 model_reasoning_effort = "medium"
 approval_policy = "on-request"
 sandbox_mode = "workspace-write"
@@ -32,7 +32,7 @@ sandbox_mode = "workspace-write"
 
 **`~/.codex/quick.config.toml`**
 ```toml
-model = "gpt-5.3-codex-spark"
+model = "gpt-6-luna"
 model_reasoning_effort = "medium"
 approval_policy = "on-request"
 sandbox_mode = "workspace-write"
@@ -41,27 +41,27 @@ sandbox_mode = "workspace-write"
 ## Before 0.134.0 — sections in `~/.codex/config.toml`
 
 ```toml
-model = "gpt-5.6-terra"
+model = "gpt-6.1-terra"
 model_reasoning_effort = "medium"
 approval_policy = "on-request"
 sandbox_mode = "workspace-write"
 
 [profiles.architect]
-model = "gpt-5.6-sol"
+model = "gpt-6.2-sol"
 model_reasoning_effort = "high"
 sandbox_mode = "read-only"
 
 [profiles.author]
-model = "gpt-5.6-sol"
+model = "gpt-6.2-sol"
 model_reasoning_effort = "high"
 sandbox_mode = "workspace-write"
 
 [profiles.builder]
-model = "gpt-5.6-terra"
+model = "gpt-6.1-terra"
 model_reasoning_effort = "medium"
 
 [profiles.quick]
-model = "gpt-5.3-codex-spark"
+model = "gpt-6-luna"
 model_reasoning_effort = "medium"
 ```
 

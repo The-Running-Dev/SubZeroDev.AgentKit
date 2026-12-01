@@ -20,10 +20,10 @@ export const options = {
 } as const;
 export const commandProfiles = { brief: 'architect', interview: 'author', design: 'author', plan: 'author', redteam: 'architect', align: 'author', next: 'builder', fix: 'builder', install: 'builder', 'install-all': 'builder', 'install-review': 'builder', 'setup-project': 'builder', sync: 'builder', memory: 'builder', conversation: 'builder' } as const;
 export const profileConfig = {
-  architect: { Model: 'gpt-5.6-sol', Effort: 'high', Approval: 'on-request', Sandbox: 'read-only' },
-  author: { Model: 'gpt-5.6-sol', Effort: 'high', Approval: 'on-request', Sandbox: 'workspace-write' },
-  builder: { Model: 'gpt-5.6-terra', Effort: 'medium', Approval: 'on-request', Sandbox: 'workspace-write' },
-  quick: { Model: 'gpt-5.3-codex-spark', Effort: 'medium', Approval: 'on-request', Sandbox: 'workspace-write' },
+  architect: { Model: 'gpt-6.2-sol', Effort: 'high', Approval: 'on-request', Sandbox: 'read-only' },
+  author: { Model: 'gpt-6.2-sol', Effort: 'high', Approval: 'on-request', Sandbox: 'workspace-write' },
+  builder: { Model: 'gpt-6.1-terra', Effort: 'medium', Approval: 'on-request', Sandbox: 'workspace-write' },
+  quick: { Model: 'gpt-6-luna', Effort: 'medium', Approval: 'on-request', Sandbox: 'workspace-write' },
 } as const;
 export const profileTiers = { architect: 'Deep reasoning', author: 'Deep reasoning', builder: 'Implementation', quick: 'Implementation' } as const;
 export function listCommands() { return Object.entries(commandProfiles).map(([name, profile]) => ({ Command: '/' + name, Profile: profile, ...profileConfig[profile], Tier: profileTiers[profile] })); }
