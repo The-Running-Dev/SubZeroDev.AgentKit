@@ -22,8 +22,10 @@ design phase (user-driven)         build phase (autonomous)            outside t
 
 ## Tracking
 
-A slice's state is its `Status: todo|done` line in `design/30-slices.md`, set to `done` in that
-slice's own pull request. A slice is a `## S<n> — <name>` heading and the lines under it.
+A slice's state is its `Status: todo|done|dropped` line in `design/30-slices.md`, set to `done` in that
+slice's own pull request. The status word may carry a note after it (`Status: done. Verified live`).
+A `dropped` slice is a decision not to build it: it is never selected and never counts as done, so a
+slice that depends on it stays waiting. A slice is a `## S<n> — <name>` heading and the lines under it.
 Anything else in the file — prose, the `## Landed` index of slices retired by earlier versions
 of the kit — is history and counts as done. Bugs and follow-ups are GitHub issues.
 

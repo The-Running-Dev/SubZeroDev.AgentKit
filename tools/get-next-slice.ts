@@ -10,6 +10,12 @@ export const options = {
   slice: { type: 'string' }, 'pull-requests-json': { type: 'string' }, quiet: { type: 'boolean' },
 } as const;
 
+// A status word may carry a note on the same line (`Status: done. Verified live`,
+// `Status: dropped (D46)`), but may not run into another word (`Status: done-ish`).
+const isDone = /^Status:[ \t]*done(?=[\s.,;:(—–]|$)/mi;
+const isDropped = /^Status:[ \t]*dropped(?=[\s.,;:(—–]|$)/mi;
+const isBlocked = /^Status:[ \t]*blocked(?=[\s.,;:(—–]|$)/mi;
+
 export function getSlicePlan(text: string) {
   const index = text.search(/^## Landed\b/m);
   const live = index < 0 ? text : text.slice(0, index);
@@ -19,10 +25,10 @@ export function getSlicePlan(text: string) {
       const body = rest.split(/^#{1,2} /m)[0];
       const dependencies = body.match(/^Depends on:(.*)$/mi)?.[1]?.trim() ?? '';
       const external = dependencies.split(/[,\s]+/).filter(t => t && !/^(?:S?\d+|none|[-—])$/i.test(t));
-      return { Id: Number(h[1]), Done: /^Status:[ \t]*done(?:\s|$)/mi.test(body),
+      return { Id: Number(h[1]), Done: isDone.test(body), Dropped: isDropped.test(body),
         BlockedBy: body.match(/^Blocked by:[ \t]*(.+)$/mi)?.[1]?.trim()
           || (external.length ? `unresolved dependencies: ${external.join(', ')}` : '')
-          || (/^Status:[ \t]*blocked(?:\s|$)/mi.test(body) ? 'Status: blocked (prerequisite not resolved)' : ''),
+          || (isBlocked.test(body) ? 'Status: blocked (prerequisite not resolved)' : ''),
         DependsOn: dependencies.split(/[,\s]+/).filter(t => /^S?\d+$/i.test(t)).map(t => Number(t.replace(/^S/i, ''))) };
     }),
     Landed: [...text.slice(live.length).matchAll(/\bS(\d+)\b/g)].map(m => Number(m[1])),
@@ -86,7 +92,8 @@ export function getNextSlice(input: NextInput = {}, runner: Runner = run) {
   if (new Set(plan.Slices.map(s => s.Id)).size !== plan.Slices.length) return complete('Blocked', 'InvalidPlan', 'Duplicate slice ids on the remote default branch.');
   if (!plan.Slices.length && !plan.Landed.length) return complete('Blocked', 'InvalidPlan', 'The remote plan contains no slices or landed history.');
   const done = [...plan.Landed, ...plan.Slices.filter(s => s.Done).map(s => s.Id)];
-  let pending = plan.Slices.filter(s => !s.Done);
+  const dropped = plan.Slices.filter(s => s.Dropped && !s.Done).map(s => s.Id);
+  let pending = plan.Slices.filter(s => !s.Done && !s.Dropped);
   if (input.slice) {
     const match = /^[Ss]?(\d+)$/.exec(input.slice);
     if (!match) return complete('Blocked', 'UnknownSlice', `'${input.slice}' is not a slice id.`);
@@ -94,9 +101,12 @@ export function getNextSlice(input: NextInput = {}, runner: Runner = run) {
     if (!wanted) return complete('Blocked', 'UnknownSlice', `S${id} is not a slice heading on ${base}.`);
     result.Slice = `S${id}`;
     if (wanted.Done) return complete('Blocked', 'AlreadyDone', `S${id} is already done on ${base}.`);
+    if (wanted.Dropped) return complete('Blocked', 'Dropped', `S${id} is dropped on ${base}; it is not built unless its status changes.`);
     pending = [wanted];
   }
-  if (!pending.length) return complete('Finished', null, `Every slice on ${base} is done.`);
+  if (!pending.length) return complete('Finished', null, dropped.length
+    ? `Every slice on ${base} is done or dropped (dropped: ${dropped.map(d => `S${d}`).join(', ')}).`
+    : `Every slice on ${base} is done.`);
   let prs: { number: number; headRefName: string; baseRefName: string; isCrossRepository: boolean; url: string }[];
   try {
     let json = input.pullRequestsJson;
@@ -146,7 +156,7 @@ export function getNextSlice(input: NextInput = {}, runner: Runner = run) {
     if (s.BlockedBy) { waiting.push(`S${s.Id} blocked by ${s.BlockedBy}`); continue; }
     const missing = s.DependsOn.filter(d => !done.includes(d));
     if (!missing.length) { result.Slice = `S${s.Id}`; return complete('Start', null, `Start S${s.Id} from ${base}.`); }
-    waiting.push(`S${s.Id} waits on ${missing.map(d => `S${d}`).join(', ')}`);
+    waiting.push(`S${s.Id} waits on ${missing.map(d => `S${d}${dropped.includes(d) ? ' (dropped)' : ''}`).join(', ')}`);
   }
   return complete('Blocked', 'NoEligibleSlice', `Slices remain but none can start: ${waiting.join('; ')}.`);
 }
