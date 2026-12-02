@@ -144,7 +144,7 @@ export function designCheck(repoRoot = process.cwd(), kitRoot = resolveKitRoot(i
     for (const h of headings) {
       const id = Number(h[1]), line = lineNumber(live, h.index!), body = live.slice(h.index! + h[0].length).split(/^#{1,2} /m)[0];
       if (seen.has(id)) add('DuplicateSlice', file, line, `S${id} is already used at line ${seen.get(id)}`); else seen.set(id, line);
-      if (!/^Status:[ \t]*(todo|done)[ \t]*\r?$/mi.test(body)) add('MissingStatus', file, line, `S${id} has no 'Status: todo' or 'Status: done' line`);
+      if (!/^Status:[ \t]*(todo|done|dropped)(?=[\s.,;:(—–]|$)/mi.test(body)) add('MissingStatus', file, line, `S${id} has no 'Status: todo', 'Status: done' or 'Status: dropped' line`);
       for (const d of (body.match(/^Depends on:(.*)$/m)?.[1] ?? '').matchAll(/\bS?(\d+)\b/g)) if (!ids.includes(Number(d[1]))) add('UnknownDependency', file, line, `S${id} depends on S${Number(d[1])}, which is neither a slice heading nor in the Landed index`);
     }
   }

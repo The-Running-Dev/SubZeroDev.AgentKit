@@ -4,8 +4,8 @@
 > are kept as the `## Landed` index at the end of this file, which is history, not a queue. Their
 > full bodies are `git show c3a9577:design/30-slices.md`.
 
-A slice is a `## S<n> — <name>` heading with a `Status: todo | done` line. `/next` takes the
-first slice whose `Status:` is not `done` and whose `Depends on:` are all done, builds it through
+A slice is a `## S<n> — <name>` heading with a `Status: todo | done | dropped` line. `/next` takes the
+first slice whose `Status:` is neither `done` nor `dropped` and whose `Depends on:` are all done, builds it through
 merge, and sets `Status: done` in that slice's own pull request. Anything that is not a `## S<n>`
 heading — this preamble, the `## Landed` table — is never a slice and is never rebuilt.
 `/plan` appends new slices after the last one; ids are never reused or renumbered.

@@ -48,7 +48,7 @@ the repository files they use, where missing, with `tools/ensure-project-files.t
 
 ```
 ## S<n> — <name>
-Status: todo | done
+Status: todo | done | dropped   (a note may follow the word: `Status: dropped (D12)`)
 Delivers: ...
 Touches: ...
 Depends on: <slice numbers, or none>

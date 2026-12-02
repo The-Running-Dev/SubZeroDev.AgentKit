@@ -57,4 +57,16 @@ test('reports finished with Landed slices', () => { const r = next(fixture('## S
 test('blocks when dependencies prevent all starts', () => { const r = next(fixture('## S1 - A\nStatus: todo\nDepends on: S2\n\n## S2 - B\nStatus: todo\nDepends on: S1\n')); assert.equal(r.Reason, 'NoEligibleSlice'); assert.match(r.Detail!, /S1 waits on S2; S2 waits on S1/); });
 test('lists and preserves dirty files and current branch', () => { const f = fixture(); put(f.work, 'notes/scratch.txt', 'user'); put(f.work, 'design/30-slices.md', plan + 'user edit'); const before = git(f.work, 'status', '--porcelain'); const r = next(f); assert.deepEqual(r.GuardedFiles.sort(), ['design/30-slices.md', 'notes/scratch.txt']); assert.deepEqual(r.OwnFiles, []); assert.equal(git(f.work, 'status', '--porcelain'), before); assert.equal(git(f.work, 'branch', '--show-current'), 'main'); });
 test('takes an explicit slice and refuses an already completed slice', () => { assert.equal(next(fixture(), [], { slice: 'S3' }).Slice, 'S3'); const r = next(fixture('## S1 - A\nStatus: done\n'), [], { slice: '1' }); assert.equal(r.State, 'Blocked'); assert.equal(r.Reason, 'AlreadyDone'); });
+test('a status word may carry punctuation or a note but not run into another word', () => {
+  for (const status of ['done.', 'done (verified live)', 'done; see D12']) assert.equal(next(fixture(`## S1 - A\nStatus: ${status}\n`)).State, 'Finished');
+  const r = next(fixture('## S1 - A\nStatus: done-ish\n'));
+  assert.equal(r.State, 'Start'); assert.equal(r.Slice, 'S1');
+});
+test('dropped slices are neither built nor counted as done', () => {
+  const finished = next(fixture('## S1 - A\nStatus: done.\n\n## S2 - B\nStatus: dropped (D46). Only part survives.\nBlocked by: dropped by D46\nDepends on: S1, owner decision\n'));
+  assert.equal(finished.State, 'Finished'); assert.match(finished.Detail!, /done or dropped \(dropped: S2\)/);
+  const f = fixture('## S1 - A\nStatus: dropped\n\n## S2 - B\nStatus: todo\nDepends on: S1\n');
+  const waiting = next(f); assert.equal(waiting.Reason, 'NoEligibleSlice'); assert.match(waiting.Detail!, /S2 waits on S1 \(dropped\)/);
+  const wanted = next(f, [], { slice: 'S1' }); assert.equal(wanted.State, 'Blocked'); assert.equal(wanted.Reason, 'Dropped');
+});
 test('accepts a single pull request object as gh and PowerShell did', () => { const f = fixture(); const r = getNextSlice({ repoRoot: f.work, pullRequestsJson: JSON.stringify(pr(42, 'slice/S3-third')) }); assert.equal(r.Reason, 'OpenPullRequest'); assert.equal(r.PullRequest, 42); });
