@@ -11,7 +11,7 @@ import { isMain, main, writeJson } from './lib/runtime.ts';
 // Gets a new AgentKit version onto claude.ai in one command. claude.ai has no upload API for a
 // personal account's plugins and syncs from GitHub only for Team and Enterprise organisations, so
 // the last step stays the user's: this builds the bundle from the installed kit, puts the path of
-// agentkit.skill on the clipboard and opens the plugin page, where "Upload new version" takes it.
+// agentkit-chat.skill on the clipboard and opens the plugin page, where "Upload new version" takes it.
 // It records what it built, so the skill reader can say when claude.ai falls behind the kit.
 export const options = {
   'kit-root': { type: 'string' },

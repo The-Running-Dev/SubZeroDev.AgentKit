@@ -7,9 +7,9 @@ import { run } from './lib/process.ts';
 import type { Runner } from './lib/process.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
 
-// Builds the claude.ai chat bundle: one `agentkit` skill holding every command core, the shared
+// Builds the claude.ai chat bundle: one `agentkit-chat` skill holding every command core, the shared
 // contract, the design templates and the model profiles, for a chat host that has no kit checkout.
-// It writes the skill as a folder and as `agentkit.skill` (the zip claude.ai's "Upload new version"
+// It writes the skill as a folder and as `agentkit-chat.skill` (the zip claude.ai's "Upload new version"
 // takes), plus a plugin folder and its zip. Nothing here runs a kit script or touches the network.
 export const options = {
   'kit-root': { type: 'string' },
@@ -26,7 +26,13 @@ export const SOURCE = 'https://github.com/The-Running-Dev/SubZeroDev.AgentKit';
 // Unquoted in the frontmatter, so it must stay a plain YAML scalar: no ': ', no ' #', no leading
 // indicator. claude.ai caps a skill description at 1024 characters.
 export const DESCRIPTION = 'SubZeroDev AgentKit — the design-first build pipeline (/interview, /design, /plan, /next, /fix, /align and the rest) plus the shared agent contract they bind to. Use when the user types one of those commands, asks to run an AgentKit command, or asks how a repository using AgentKit should be designed, planned, built, reviewed or tracked.';
-const OUTPUTS = ['agentkit', 'agentkit.skill', 'agentkit-plugin.zip'];
+// The bundle's skill and plugin name. claude.ai turns an uploaded skill into a plugin of the same
+// name and syncs it into the desktop app's Code sessions, where a plugin called `agentkit` would
+// shadow the installed kit's own `agentkit` plugin and every `/agentkit:<name>` command with it.
+export const CHAT_NAME = 'agentkit-chat';
+const OUTPUTS = [CHAT_NAME, `${CHAT_NAME}.skill`, `${CHAT_NAME}-plugin.zip`];
+// What builds before the rename wrote; --force clears them too, so the folder never holds both.
+const LEGACY_OUTPUTS = ['agentkit', 'agentkit.skill', 'agentkit-plugin.zip'];
 // Every kit path the bundle is made from, this builder included: a change under any of them makes a
 // published bundle out of date, and a change anywhere else does not.
 export const BUNDLE_INPUTS = ['skills', 'AGENTS.shared.md', 'templates', 'policy/model-profiles.json', 'LICENSE', 'tools/build-chat-bundle.ts'];
@@ -64,7 +70,7 @@ function version(kitRoot: string, runner: Runner): { tag: string; sha: string } 
 
 function skillIndex(tag: string, sha: string, rows: string[]): string {
   return `---
-name: agentkit
+name: ${CHAT_NAME}
 description: ${DESCRIPTION}
 ---
 
@@ -162,7 +168,7 @@ export function buildChatBundle(input: BundleInput): BundleResult {
   if (!existsSync(join(kit, 'skills')) || !existsSync(join(kit, 'AGENTS.shared.md'))) {
     throw new Error(`${kit} is not an AgentKit checkout: it has no skills/ or AGENTS.shared.md.`);
   }
-  const present = OUTPUTS.filter(name => existsSync(join(out, name)));
+  const present = [...OUTPUTS, ...LEGACY_OUTPUTS].filter(name => existsSync(join(out, name)));
   if (present.length && !input.force) {
     throw new Error(`${out} already holds ${present.join(', ')}. Pass --force to replace them; nothing was written.`);
   }
@@ -170,7 +176,7 @@ export function buildChatBundle(input: BundleInput): BundleResult {
   // --force removes only what this tool writes, never anything else in the output directory.
   for (const name of present) rmSync(join(out, name), { recursive: true, force: true });
 
-  const plugin = join(out, 'agentkit'), skill = join(plugin, 'skills', 'agentkit');
+  const plugin = join(out, CHAT_NAME), skill = join(plugin, 'skills', CHAT_NAME);
   mkdirSync(join(skill, 'commands'), { recursive: true });
   mkdirSync(join(skill, 'reference'), { recursive: true });
 
@@ -197,7 +203,7 @@ export function buildChatBundle(input: BundleInput): BundleResult {
 
   mkdirSync(join(plugin, '.claude-plugin'), { recursive: true });
   writeFileSync(join(plugin, '.claude-plugin', 'plugin.json'), `${JSON.stringify({
-    name: 'agentkit',
+    name: CHAT_NAME,
     version: /^v\d/.test(tag) ? tag.slice(1) : `0.0.0-dev.${sha}`,
     description: 'SubZeroDev AgentKit chat bundle: the design-first pipeline commands and the shared agent contract.',
     license: 'MIT',
@@ -205,15 +211,15 @@ export function buildChatBundle(input: BundleInput): BundleResult {
   cpSync(join(kit, 'LICENSE'), join(plugin, 'LICENSE'));
   writeFileSync(join(plugin, 'README.md'), `# AgentKit (chat bundle)
 
-The chat-usable form of SubZeroDev AgentKit ${tag} (${sha}): one \`agentkit\` skill holding
+The chat-usable form of SubZeroDev AgentKit ${tag} (${sha}): one \`${CHAT_NAME}\` skill holding
 the design-first pipeline's command cores (/interview, /design, /plan, /next, /fix, /align
 and the rest), the shared agent contract they bind to, and the design document templates.
 Kit scripts do not run in chat; in Claude Code, install the full kit instead from
 ${SOURCE}.
 `);
 
-  const skillArchive = join(out, 'agentkit.skill'), pluginArchive = join(out, 'agentkit-plugin.zip');
-  writeFileSync(skillArchive, zipFolder(skill, 'agentkit/'));
+  const skillArchive = join(out, `${CHAT_NAME}.skill`), pluginArchive = join(out, `${CHAT_NAME}-plugin.zip`);
+  writeFileSync(skillArchive, zipFolder(skill, `${CHAT_NAME}/`));
   writeFileSync(pluginArchive, zipFolder(plugin, ''));
   return {
     Tag: tag, Sha: sha, Commands: commands, Plugin: plugin, Skill: skill,

@@ -240,13 +240,15 @@ node (Join-Path $kitHome 'tools/start-agentkit-codex.ts') --command next --argum
 
 **Copilot** — the bootstrap writes one native adapter per command to `~/.copilot/skills/<name>/SKILL.md`, plus the pointer file `~/.copilot/copilot-instructions.md`. There is no routed mode: the `-routed` pair is Codex-only, because routing means launching a session under a profile and only the Codex launcher does that. Each adapter reads the same canonical skill through `get-agentkit-skill.ts` and executes it under this host's normal model policy — nothing selects a model for you, so pick one by [`AGENTS.shared.md`](AGENTS.shared.md), *Models*.
 
-**claude.ai chat** — chat has no kit checkout, so it gets a bundle instead: one `agentkit` skill holding every command core, `AGENTS.shared.md`, the design templates and the model profiles, with an index that tells the model to read the contract first and to say so, rather than pretend, wherever a core calls a kit script. Build it from the installed kit, or from this checkout when `--kit-root` is left out:
+**claude.ai chat** — chat has no kit checkout, so it gets a bundle instead: one `agentkit-chat` skill holding every command core, `AGENTS.shared.md`, the design templates and the model profiles, with an index that tells the model to read the contract first and to say so, rather than pretend, wherever a core calls a kit script. Build it from the installed kit, or from this checkout when `--kit-root` is left out:
 
 ```text
 node tools/build-chat-bundle.ts --kit-root ~/.agent-kit --out-dir <folder>
 ```
 
-It writes `agentkit.skill` — the file claude.ai's *Upload new version* takes, replacing the skill in place — plus `agentkit/`, the same skill wrapped as a plugin, and `agentkit-plugin.zip`. It refuses an output folder that already holds those three unless you pass `--force`, which replaces them and nothing else.
+It writes `agentkit-chat.skill` — the file claude.ai's *Upload new version* takes, replacing the skill in place — plus `agentkit-chat/`, the same skill wrapped as a plugin, and `agentkit-chat-plugin.zip`. It refuses an output folder that already holds those three, or the `agentkit` outputs an older build wrote, unless you pass `--force`, which replaces them and nothing else.
+
+The name is not `agentkit` on purpose. claude.ai turns an uploaded skill into a plugin of the same name, and the desktop app loads that plugin into its Code sessions too, where a plugin called `agentkit` hides the installed kit's own and every `/agentkit:<name>` command with it. If your claude.ai account still holds the bundle under the old name, upload `agentkit-chat.skill` as a new skill and remove the old `agentkit` one.
 
 To publish a new version, run one command:
 
@@ -254,7 +256,7 @@ To publish a new version, run one command:
 node ~/.agent-kit/tools/publish-chat-bundle.ts
 ```
 
-claude.ai has no upload API for a personal account's plugins, and it syncs from GitHub only for Team and Enterprise organisations, so the last click stays yours. The command builds the bundle from the installed kit into `~/.agent-kit-state/chat-bundle/` and puts the path of `agentkit.skill` on the clipboard. It then opens the plugin page, where *Upload new version* takes the path pasted into the file dialog. Pass `--url` once with your plugin's own page and it is remembered. `--no-open` skips the browser, and `--check` only reports whether claude.ai is current.
+claude.ai has no upload API for a personal account's plugins, and it syncs from GitHub only for Team and Enterprise organisations, so the last click stays yours. The command builds the bundle from the installed kit into `~/.agent-kit-state/chat-bundle/` and puts the path of `agentkit-chat.skill` on the clipboard. It then opens the plugin page, where *Upload new version* takes the path pasted into the file dialog. Pass `--url` once with your plugin's own page and it is remembered. `--no-open` skips the browser, and `--check` only reports whether claude.ai is current.
 
 The skill reader tells you when claude.ai falls behind: once per session, behind the same policy and snooze as the update card. It notices only when a bundled file has changed since the version claude.ai holds — the skills, the contract, the templates, the model profiles or the builder. It reads that version from the copy claude.ai syncs back to `~/.claude/skills/synced/`, and from the record the publish command leaves. A kit that was never published to claude.ai is never mentioned.
 

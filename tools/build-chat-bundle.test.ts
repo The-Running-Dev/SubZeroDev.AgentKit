@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { crc32, inflateRawSync } from 'node:zlib';
@@ -91,7 +91,7 @@ test('builds the skill folder, .skill archive and plugin from a tagged kit', () 
   assert.equal(result.Tag, 'v2026.01.02');
   assert.deepEqual(result.Commands, ['alpha', 'beta']);
   const index = readFileSync(join(result.Skill, 'SKILL.md'), 'utf8');
-  assert.match(index, /^---\nname: agentkit\ndescription: SubZeroDev AgentKit/);
+  assert.match(index, /^---\nname: agentkit-chat\ndescription: SubZeroDev AgentKit/);
   assert.match(index, new RegExp(`Built from \`v2026\\.01\\.02\` \\(\`${result.Sha}\`\\)`));
   assert.match(index, /\| `\/alpha` \| Alpha's \\\| first command \|/);
   assert.match(index, /\| `\/beta` \| Beta command \|/);
@@ -102,16 +102,17 @@ test('builds the skill folder, .skill archive and plugin from a tagged kit', () 
   assert.ok(!existsSync(join(result.Skill, 'commands', 'notes.md')));
   assert.deepEqual(brokenLinks(result.Plugin), []);
   const manifest = JSON.parse(readFileSync(join(result.Plugin, '.claude-plugin', 'plugin.json'), 'utf8'));
-  assert.equal(manifest.name, 'agentkit'); assert.equal(manifest.version, '2026.01.02'); assert.equal(manifest.license, 'MIT');
+  assert.equal(manifest.name, 'agentkit-chat'); assert.equal(manifest.version, '2026.01.02'); assert.equal(manifest.license, 'MIT');
   assert.equal(readFileSync(join(result.Plugin, 'LICENSE'), 'utf8'), 'MIT License\n');
 
   const skill = unzip(readFileSync(result.SkillArchive));
-  assert.ok([...skill.keys()].every(name => name.startsWith('agentkit/')));
-  assert.equal(skill.get('agentkit/SKILL.md'), index);
-  assert.ok(skill.has('agentkit/commands/beta.md'));
+  assert.ok([...skill.keys()].every(name => name.startsWith('agentkit-chat/')));
+  assert.equal(skill.get('agentkit-chat/SKILL.md'), index);
+  assert.ok(skill.has('agentkit-chat/commands/beta.md'));
   const plugin = unzip(readFileSync(result.PluginArchive));
   assert.ok(plugin.has('.claude-plugin/plugin.json'));
-  assert.equal(plugin.get('skills/agentkit/SKILL.md'), index);
+  assert.equal(plugin.get('skills/agentkit-chat/SKILL.md'), index);
+  assert.match(readFileSync(join(result.Plugin, 'README.md'), 'utf8'), /one `agentkit-chat` skill/);
 });
 
 test('an untagged kit names its commit and gets a prerelease plugin version', () => {
@@ -124,12 +125,22 @@ test('refuses existing output without --force and replaces only its own outputs 
   const root = kit('v1.0.0'), out = temp();
   buildChatBundle({ kitRoot: root, outDir: out });
   writeFileSync(join(out, 'keep.txt'), 'mine');
-  writeFileSync(join(out, 'agentkit', 'stale.md'), 'old');
-  assert.throws(() => buildChatBundle({ kitRoot: root, outDir: out }), /already holds agentkit, agentkit\.skill, agentkit-plugin\.zip\. Pass --force/);
-  assert.ok(existsSync(join(out, 'agentkit', 'stale.md')));
+  writeFileSync(join(out, 'agentkit-chat', 'stale.md'), 'old');
+  assert.throws(() => buildChatBundle({ kitRoot: root, outDir: out }), /already holds agentkit-chat, agentkit-chat\.skill, agentkit-chat-plugin\.zip\. Pass --force/);
+  assert.ok(existsSync(join(out, 'agentkit-chat', 'stale.md')));
   buildChatBundle({ kitRoot: root, outDir: out, force: true });
-  assert.ok(!existsSync(join(out, 'agentkit', 'stale.md')));
+  assert.ok(!existsSync(join(out, 'agentkit-chat', 'stale.md')));
   assert.equal(readFileSync(join(out, 'keep.txt'), 'utf8'), 'mine');
+});
+
+test('counts and clears the outputs a build before the rename left', () => {
+  const root = kit('v1.0.0'), out = temp();
+  mkdirSync(join(out, 'agentkit'));
+  writeFileSync(join(out, 'agentkit.skill'), 'old');
+  assert.throws(() => buildChatBundle({ kitRoot: root, outDir: out }), /already holds agentkit, agentkit\.skill\. Pass --force/);
+  buildChatBundle({ kitRoot: root, outDir: out, force: true });
+  assert.ok(!existsSync(join(out, 'agentkit')) && !existsSync(join(out, 'agentkit.skill')));
+  assert.ok(existsSync(join(out, 'agentkit-chat.skill')));
 });
 
 test('refuses a folder that is not a kit checkout', () => {
@@ -142,5 +153,5 @@ test('bundles every command in this checkout with no broken links', () => {
   assert.deepEqual(result.Commands, skills);
   assert.deepEqual(brokenLinks(result.Plugin), []);
   const archive = unzip(readFileSync(result.SkillArchive));
-  for (const name of skills) assert.ok(archive.has(`agentkit/commands/${name}.md`), name);
+  for (const name of skills) assert.ok(archive.has(`agentkit-chat/commands/${name}.md`), name);
 });
