@@ -35,14 +35,14 @@ function recorder(code = 0) {
 }
 
 function synced(home: string, text: string) {
-  put(home, '.claude/skills/synced/account_1/agentkit/SKILL.md', text);
+  put(home, '.claude/skills/synced/account_1/agentkit-chat/SKILL.md', text);
 }
 
 test('builds into its own state folder, records the build, copies the path and opens the plugin page', () => {
   const root = kit(), home = temp(), { calls, runner } = recorder();
   const result = publishChatBundle({ kitRoot: root, home, runner, platform: 'win32', now: new Date('2026-12-01T00:00:00Z') });
   assert.equal(result.Tag, 'v2026.01.02');
-  assert.equal(result.SkillArchive, join(home, '.agent-kit-state', 'chat-bundle', 'agentkit.skill'));
+  assert.equal(result.SkillArchive, join(home, '.agent-kit-state', 'chat-bundle', 'agentkit-chat.skill'));
   assert.ok(existsSync(result.SkillArchive));
   assert.equal(result.Url, DEFAULT_URL);
   assert.ok(result.Copied && result.Opened);
@@ -112,10 +112,10 @@ test('a bundle is current until a bundled file changes, and other changes do not
   assert.match(notice, /do not stop for this/);
 });
 
-test('reads the synced claude.ai copy, old and new wording, and only the one from this kit', () => {
+test('reads the synced claude.ai copy, old and new wording and folder name, and only the one from this kit', () => {
   const root = kit(), home = temp(), head = git(root, 'rev-parse', '--short', 'HEAD');
-  synced(home, `---\nname: agentkit\n---\n\nInstalled from \`v2026.01.02\` (\`${head}\`), source\n<${SOURCE}>.\n`);
-  put(home, '.claude/skills/synced/account_2/agentkit/SKILL.md', `Built from \`v1\` (\`${head}\`), source <https://example.com/other>.\n`);
+  put(home, '.claude/skills/synced/account_1/agentkit/SKILL.md', `---\nname: agentkit\n---\n\nInstalled from \`v2026.01.02\` (\`${head}\`), source\n<${SOURCE}>.\n`);
+  put(home, '.claude/skills/synced/account_2/agentkit-chat/SKILL.md', `Built from \`v1\` (\`${head}\`), source <https://example.com/other>.\n`);
   assert.deepEqual(syncedBundles(home), [{ Tag: 'v2026.01.02', Sha: head, From: 'synced' }]);
   assert.equal(chatBundleStatus(root, home).Current, true);
 });

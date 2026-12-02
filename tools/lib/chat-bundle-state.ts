@@ -1,11 +1,11 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { BUNDLE_INPUTS, SOURCE } from '../build-chat-bundle.ts';
+import { BUNDLE_INPUTS, CHAT_NAME, SOURCE } from '../build-chat-bundle.ts';
 import { run } from './process.ts';
 import type { Runner } from './process.ts';
 
 // What claude.ai holds of the chat bundle, from two pieces of evidence: the copy claude.ai syncs
-// back down to ~/.claude/skills/synced/<account>/agentkit/, and the record publish-chat-bundle.ts
+// back down to ~/.claude/skills/synced/<account>/agentkit-chat/, and the record publish-chat-bundle.ts
 // leaves when it hands a build over for upload. Either one matching the kit's bundled files means
 // claude.ai is current; the sync can lag an upload, which is why the record counts too.
 export interface PublishedBundle { Tag: string; Sha: string; From: 'synced' | 'publish' }
@@ -18,11 +18,12 @@ export const recordPath = (home: string) => join(home, '.agent-kit-state', 'chat
 export function syncedBundles(home: string): PublishedBundle[] {
   const root = join(home, '.claude', 'skills', 'synced'), found: PublishedBundle[] = [];
   if (!existsSync(root)) return found;
-  for (const account of readdirSync(root).sort()) {
-    const file = join(root, account, 'agentkit', 'SKILL.md');
+  // The bundle was called agentkit before it was renamed; a copy under the old name still counts.
+  for (const account of readdirSync(root).sort()) for (const name of [CHAT_NAME, 'agentkit']) {
+    const file = join(root, account, name, 'SKILL.md');
     if (!existsSync(file)) continue;
     const text = readFileSync(file, 'utf8'), match = BUILT_FROM.exec(text);
-    // Another skill can be called agentkit; only one naming this kit's source is the bundle.
+    // Another skill can have the same name; only one naming this kit's source is the bundle.
     if (match && text.includes(SOURCE)) found.push({ Tag: match[1], Sha: match[2], From: 'synced' });
   }
   return found;
