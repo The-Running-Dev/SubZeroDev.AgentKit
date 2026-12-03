@@ -6,8 +6,8 @@ import { basename, delimiter, isAbsolute, join } from 'node:path';
 // Uploads a new version of a claude.ai plugin by driving a local browser with Node's own WebSocket,
 // so the kit keeps no runtime dependency. Firefox comes first: it is driven over WebDriver BiDi on
 // the user's everyday profile, which is already signed in to claude.ai. Firefox can only be driven
-// when it starts with remote control on, so an open Firefox has to close first, and it reopens
-// normally once the upload is done. Chrome, Edge and Chromium are driven over the DevTools protocol
+// when it starts with remote control on, so an open Firefox has to close first; it is started again
+// once the upload is done, and its tabs come back only if Firefox is set to restore them. Chrome, Edge and Chromium are driven over the DevTools protocol
 // on a profile of their own under ~/.agent-kit-state, because they refuse a debugging port on the
 // everyday profile; that profile keeps its own claude.ai sign-in between runs.
 
@@ -82,13 +82,13 @@ export function firefoxRunning(profile: string, platform: NodeJS.Platform = proc
   } catch { return false; }
 }
 
-// WasOpen: a Firefox this command asked to close first, so it reopens once the upload is done.
+// WasOpen: a Firefox this command asked to close first, so it is started again once the upload is done.
 export interface BrowserEndpoint { WebSocketUrl: string; Launched: boolean; WasOpen: boolean }
 export interface ConnectInput {
   profile: string; browser: string; timeoutMs?: number;
   // Seams for tests: is an endpoint answering on this port, start the browser, and is Firefox open.
   probe?: (port: number) => Promise<boolean>;
-  launch?: (browser: string, args: string[]) => void;
+  launch?: (browser: string, args: string[], failed: (error: Error) => void) => void;
   wait?: (ms: number) => Promise<void>;
   running?: (profile: string) => boolean;
   closeMs?: number;
@@ -103,9 +103,14 @@ async function probePort(port: number): Promise<boolean> {
   } catch { return false; }
 }
 
-function launchDetached(browser: string, args: string[]): void {
-  // Detached, so a window left open for sign-in or a manual finish outlives this command.
-  spawn(browser, args, { detached: true, stdio: 'ignore', windowsHide: false }).unref();
+// Detached, so a window left open for sign-in or a manual finish outlives this command. A browser
+// that cannot start reports through failed, rather than as an uncaught error that ends the command.
+export function launchDetached(browser: string, args: string[], failed: (error: Error) => void): void {
+  try {
+    const child = spawn(browser, args, { detached: true, stdio: 'ignore', windowsHide: false });
+    child.on('error', failed);
+    child.unref();
+  } catch (error) { failed(error as Error); }
 }
 
 // Chrome writes the port it chose, and the browser endpoint's path, to DevToolsActivePort.
@@ -141,21 +146,23 @@ async function startAndConnect(input: ConnectInput, engine: Engine, args: string
   const open = input.running ?? firefoxRunning;
   const wasOpen = engine === 'firefox' && open(input.profile);
   if (wasOpen) {
-    (input.log ?? (() => {}))('Firefox is open, and it can only be driven when this command starts it. Close every Firefox window; the upload starts then, and Firefox reopens when it is done.');
+    (input.log ?? (() => {}))('Firefox is open, and it can only be driven when this command starts it. Close every Firefox window; the upload starts then, and Firefox is started again when it is done. Your tabs come back only if Firefox is set to open previous windows and tabs.');
     if (!await until(() => !open(input.profile), input.closeMs ?? 120_000, wait)) throw new Error('Firefox stayed open, so it could not be started with remote control on');
   }
   mkdirSync(input.profile, { recursive: true });
   rmSync(join(input.profile, engine === 'firefox' ? 'WebDriverBiDiServer.json' : 'DevToolsActivePort'), { force: true });
-  launch(input.browser, args);
+  let launchError: Error | undefined;
+  launch(input.browser, args, error => { launchError = error; });
   let url = '';
   const timeoutMs = input.timeoutMs ?? 20_000;
   const answering = async () => {
+    if (launchError) throw new Error(`${basename(input.browser)} could not be started: ${launchError.message}`);
     const started = portOf(input.profile);
     url = started && await probe(started.port) ? started.url : '';
     return !!url;
   };
   if (await until(answering, timeoutMs, wait)) return { WebSocketUrl: url, Launched: true, WasOpen: wasOpen };
-  const hint = engine === 'firefox' ? '; if Firefox was open, close it and run this command again' : '';
+  const hint = engine === 'firefox' ? '; the Firefox it started may still be open, so close every Firefox window and run this command again' : '';
   throw new Error(`${basename(input.browser)} did not open a remote-control port within ${Math.round(timeoutMs / 1000)} seconds${hint}`);
 }
 
@@ -170,17 +177,32 @@ export function connectFirefox(input: ConnectInput): Promise<BrowserEndpoint> {
   return startAndConnect(input, 'firefox', ['-profile', input.profile, '--remote-debugging-port=0']);
 }
 
+// The browser dropped the connection: what browser.close does on its way out, and a crash otherwise.
+export class ConnectionClosed extends Error {
+  constructor() { super('The browser closed the remote-control connection.'); }
+}
+
+// The part of a WebSocket the client uses, so a test can stand in for the browser.
+export interface WireSocket {
+  addEventListener(type: 'message' | 'close', listener: (event: any) => void): void;
+  send(data: string): void;
+  close(): void;
+}
+
 // A minimal client for both protocols: numbered commands over one socket, answers matched by id.
 // DevTools answers { id, result | error: { message, code } }; BiDi answers { type, id, result | error, message }.
+// Every command has a deadline, so a browser that stops answering ends in a failure, not a hang.
 export class Wire {
+  static readonly commandMs = 30_000;
   private next = 0;
   private pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>();
-  private socket: WebSocket;
-  private constructor(socket: WebSocket) {
+  private socket: WireSocket;
+  constructor(socket: WireSocket) {
     this.socket = socket;
     socket.addEventListener('message', event => {
-      const message = JSON.parse(String(event.data));
-      const waiting = typeof message.id === 'number' ? this.pending.get(message.id) : undefined;
+      let message: any;
+      try { message = JSON.parse(String(event.data)); } catch { return; }
+      const waiting = typeof message?.id === 'number' ? this.pending.get(message.id) : undefined;
       if (!waiting) return;
       this.pending.delete(message.id);
       if (typeof message.error === 'string') waiting.reject(new Error(`${message.error}: ${message.message}`));
@@ -188,8 +210,9 @@ export class Wire {
       else waiting.resolve(message.result ?? {});
     });
     socket.addEventListener('close', () => {
-      for (const waiting of this.pending.values()) waiting.reject(new Error('The browser closed the remote-control connection.'));
+      const waiting = [...this.pending.values()];
       this.pending.clear();
+      for (const command of waiting) command.reject(new ConnectionClosed());
     });
   }
 
@@ -201,11 +224,21 @@ export class Wire {
     });
   }
 
-  send(method: string, params: object = {}, sessionId?: string): Promise<any> {
+  send(method: string, params: object = {}, sessionId?: string, timeoutMs = Wire.commandMs): Promise<any> {
     const id = ++this.next;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.socket.send(JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params }));
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`The browser did not answer ${method} within ${Math.round(timeoutMs / 1000)} seconds.`));
+      }, timeoutMs);
+      const settle = <T>(done: (value: T) => void) => (value: T) => { clearTimeout(timer); done(value); };
+      this.pending.set(id, { resolve: settle(resolve), reject: settle(reject) });
+      try {
+        this.socket.send(JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params }));
+      } catch (error) {
+        this.pending.delete(id);
+        settle(reject)(new Error(`Could not send ${method} to the browser: ${(error as Error).message}`));
+      }
     });
   }
 
@@ -233,7 +266,8 @@ export function finders(plugin: string): Record<Probe, string> {
     menu: `[...document.querySelectorAll('button[aria-label^="More options for"]')]
       .find(b => b.getAttribute('aria-label').slice(17).toLowerCase().replace(/[^a-z0-9]/g, '') === ${name})`,
     'upload-item': `[...document.querySelectorAll('[role="menuitem"]')].find(i => i.textContent.trim() === 'Upload new version')`,
-    dialog,
+    // Any dialog at all, so one that swaps its file input for a progress state still reads as open.
+    dialog: `document.querySelector('[role="dialog"]')`,
     'file-input': `(${dialog})?.querySelector('input[type="file"]')`,
     'upload-button': `[...((${dialog})?.querySelectorAll('button') ?? [])].find(b => b.textContent.trim() === 'Upload' && !b.disabled)`,
   };
@@ -310,6 +344,7 @@ export type UploadOutcome = { Uploaded: true; Version: string } | { Uploaded: fa
 const SIGN_IN = /\/(login|signin|sign-in|logout|challenge_redirect)\b|accounts\.google\.com/;
 const onSignIn = (url: string) => { try { return SIGN_IN.test(decodeURIComponent(url)); } catch { return SIGN_IN.test(url); } };
 const versionOf = (text: string) => /Version\s*\n?\s*(v\d+)/.exec(text)?.[1] ?? '';
+const replacedCount = (text: string) => text.match(/\bReplaced\b/g)?.length ?? 0;
 
 // Upload new version, the way a person does it: the plugin's menu, the menu item, the file, Upload,
 // and then evidence that claude.ai took it.
@@ -326,7 +361,8 @@ export async function uploadNewVersion(page: UploadPage, file: string, options: 
       return { Uploaded: false, SignInNeeded: true, Reason: 'claude.ai was not signed in to in the AgentKit browser window' };
     }
   }
-  const before = versionOf(await page.text());
+  const beforeText = await page.text();
+  const before = versionOf(beforeText), replacedBefore = replacedCount(beforeText);
   await page.click('menu');
   if (!await until(() => page.has('upload-item'), stepMs, wait)) return { Uploaded: false, SignInNeeded: false, Reason: 'the plugin menu has no "Upload new version" item' };
   await page.click('upload-item');
@@ -334,17 +370,18 @@ export async function uploadNewVersion(page: UploadPage, file: string, options: 
   await page.attach(file);
   if (!await until(() => page.has('upload-button'), stepMs, wait)) return { Uploaded: false, SignInNeeded: false, Reason: 'the upload dialog did not accept the file' };
   await page.click('upload-button');
-  if (!await until(async () => !await page.has('dialog'), options.uploadMs ?? 120_000, wait)) {
-    return { Uploaded: false, SignInNeeded: false, Reason: 'the upload dialog was still open when the upload timed out' };
-  }
+  // The evidence is a "Replaced" notice that was not on the page before, or a version number that
+  // changed: whichever shows first, within the whole upload's time, dialog open or not.
   let after = '';
   const confirmed = await until(async () => {
     const text = await page.text();
     after = versionOf(text);
-    return /\bReplaced\b/.test(text) || (!!before && !!after && after !== before);
-  }, stepMs, wait);
-  if (!confirmed) return { Uploaded: false, SignInNeeded: false, Reason: 'the upload dialog closed, but claude.ai showed no sign that the new version replaced the old one' };
-  return { Uploaded: true, Version: after };
+    return replacedCount(text) > replacedBefore || (!!before && !!after && after !== before);
+  }, options.uploadMs ?? 120_000, wait);
+  if (confirmed) return { Uploaded: true, Version: after };
+  if (await page.has('dialog')) return { Uploaded: false, SignInNeeded: false, Reason: 'the upload dialog was still open when the upload timed out' };
+  const unread = before ? '' : ', and the version before the upload could not be read to compare against';
+  return { Uploaded: false, SignInNeeded: false, Reason: `the upload dialog closed, but claude.ai showed no sign that the new version replaced the old one${unread}` };
 }
 
 export interface BrowserUploadInput {
@@ -352,6 +389,14 @@ export interface BrowserUploadInput {
   // Chrome, Edge and Chromium run on this profile of AgentKit's own; Firefox runs on the user's.
   chromiumProfile: string; firefoxProfile?: string; browser?: string;
   log?: (line: string) => void;
+  // Seams for tests: reach Firefox, open the connection, start a browser, is Firefox open, and wait.
+  seams?: {
+    connect?: (input: ConnectInput) => Promise<BrowserEndpoint>;
+    open?: (url: string) => Promise<Wire>;
+    launch?: (browser: string, args: string[], failed: (error: Error) => void) => void;
+    running?: (profile: string) => boolean;
+    wait?: (ms: number) => Promise<void>;
+  };
 }
 
 // PageOpen says whether the plugin page is open in the browser window, for a fallback to reuse.
@@ -385,31 +430,43 @@ async function uploadInChromium(input: BrowserUploadInput, browser: string): Pro
 async function uploadInFirefox(input: BrowserUploadInput, browser: string): Promise<{ outcome: UploadOutcome; pageOpen: boolean }> {
   const profile = input.firefoxProfile ?? firefoxProfile();
   if (!profile) return { outcome: failure('no Firefox profile was found in profiles.ini'), pageOpen: false };
-  let endpoint: BrowserEndpoint, wire: Wire | undefined;
+  const seams = input.seams ?? {}, log = input.log ?? (() => {}), wait = seams.wait ?? sleep;
+  const running = seams.running ?? firefoxRunning, launch = seams.launch ?? launchDetached;
+  let endpoint: BrowserEndpoint | undefined, wire: Wire | undefined;
   try {
-    endpoint = await connectFirefox({ profile, browser, log: input.log });
-    wire = await Wire.connect(endpoint.WebSocketUrl);
+    endpoint = await (seams.connect ?? connectFirefox)({ profile, browser, log: input.log });
+    wire = await (seams.open ?? Wire.connect)(endpoint.WebSocketUrl);
     await wire.send('session.new', { capabilities: {} });
   } catch (error) {
     wire?.close();
-    return { outcome: failure((error as Error).message), pageOpen: false };
+    const left = endpoint?.Launched ? '; the Firefox this command started is still open under remote control, so close it and open it again' : '';
+    return { outcome: failure(`${(error as Error).message}${left}`), pageOpen: false };
   }
-  let outcome = failure('not started'), context = '', closed = false;
+  // null: this command did not close Firefox; '': it closed; otherwise why it did not.
+  let outcome = failure('not started'), context = '', closeError: string | null = null;
   try {
     ({ context } = await wire.send('browsingContext.create', { type: 'tab' }));
-    await wire.send('browsingContext.navigate', { context, url: input.url, wait: 'complete' });
+    await wire.send('browsingContext.navigate', { context, url: input.url, wait: 'complete' }, undefined, 60_000);
     await wire.send('browsingContext.activate', { context }).catch(() => {});
-    outcome = await uploadNewVersion(bidiPage(wire, context, input.plugin), input.file, { log: input.log });
+    outcome = await uploadNewVersion(bidiPage(wire, context, input.plugin), input.file, { log: input.log, wait: seams.wait });
   } catch (error) {
     outcome = failure((error as Error).message);
   } finally {
     if (outcome.Uploaded && context) await wire.send('browsingContext.close', { context }).catch(() => {});
-    // The Firefox this command started runs under remote control; it closes, and reopens as usual.
-    if (outcome.Uploaded && endpoint.Launched) closed = await wire.send('browser.close').then(() => true, () => false);
-    else await wire.send('session.end').catch(() => {});
+    // The Firefox this command started runs under remote control, so it closes. Firefox dropping the
+    // connection on its way out is browser.close doing its job, not a failure.
+    if (outcome.Uploaded && endpoint.Launched) {
+      closeError = await wire.send('browser.close').then(() => '', (error: Error) => error instanceof ConnectionClosed ? '' : error.message);
+    } else await wire.send('session.end').catch(() => {});
     wire.close();
   }
-  if (closed && endpoint.WasOpen && await until(() => !firefoxRunning(profile), 30_000, sleep)) launchDetached(browser, ['-profile', profile]);
+  if (closeError !== null && endpoint.WasOpen) {
+    if (closeError) log(`Firefox did not close after the upload (${closeError}); it is still open under remote control, so close it and open it again.`);
+    else if (await until(() => !running(profile), 30_000, wait)) {
+      launch(browser, ['-profile', profile], error => log(`Firefox could not be started again: ${error.message}`));
+      log('Started Firefox again; its tabs come back if it is set to open previous windows and tabs.');
+    } else log('Firefox had not finished closing 30 seconds after the upload, so it was not started again; open it yourself.');
+  }
   return { outcome, pageOpen: !outcome.Uploaded && !!context };
 }
 
