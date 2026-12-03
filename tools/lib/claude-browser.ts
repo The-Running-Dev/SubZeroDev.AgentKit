@@ -351,6 +351,35 @@ const BOT_CHECK_REASON = 'claude.ai showed the browser AgentKit drives a Cloudfl
 const versionOf = (text: string) => /Version\s*\n?\s*(v\d+)/.exec(text)?.[1] ?? '';
 const replacedCount = (text: string) => text.match(/\bReplaced\b/g)?.length ?? 0;
 
+const DIALOG_TRIES = 3;
+
+// The plugin's menu, then "Upload new version", until the dialog with its file input is up. A click
+// that lands while the menu is still opening, or after it has closed, opens nothing, so a missing
+// dialog is tried again from whatever the page shows: the menu still open, or the menu reopened.
+// Returns '' once the dialog is up, otherwise why it is not, naming what the page showed.
+async function openUploadDialog(page: UploadPage, stepMs: number, wait: (ms: number) => Promise<void>): Promise<string> {
+  const dialogMs = Math.min(stepMs, 5_000);
+  for (let attempt = 1; attempt <= DIALOG_TRIES; attempt++) {
+    if (!await page.has('upload-item')) {
+      await page.click('menu');
+      if (!await until(() => page.has('upload-item'), stepMs, wait)) {
+        return attempt === 1 ? 'the plugin menu has no "Upload new version" item'
+          : `the upload dialog did not open, and on try ${attempt} of ${DIALOG_TRIES} the plugin menu did not open again`;
+      }
+    }
+    await page.click('upload-item');
+    if (await until(() => page.has('file-input'), dialogMs, wait)) return '';
+    if (await page.has('dialog')) {
+      // A dialog with no file input is not one the menu can be reopened behind; wait it out once.
+      if (await until(() => page.has('file-input'), stepMs, wait)) return '';
+      return 'the upload dialog did not open: a dialog came up, but it has no file input';
+    }
+  }
+  return await page.has('upload-item')
+    ? `the upload dialog did not open: "Upload new version" was clicked ${DIALOG_TRIES} times and the menu stayed open`
+    : `the upload dialog did not open: "Upload new version" was clicked ${DIALOG_TRIES} times, and each time the menu closed with no dialog`;
+}
+
 // Upload new version, the way a person does it: the plugin's menu, the menu item, the file, Upload,
 // and then evidence that claude.ai took it.
 export async function uploadNewVersion(page: UploadPage, file: string, options: UploadOptions = {}): Promise<UploadOutcome> {
@@ -375,10 +404,8 @@ export async function uploadNewVersion(page: UploadPage, file: string, options: 
   if (blocked) return botCheck;
   const beforeText = await page.text();
   const before = versionOf(beforeText), replacedBefore = replacedCount(beforeText);
-  await page.click('menu');
-  if (!await until(() => page.has('upload-item'), stepMs, wait)) return { Uploaded: false, SignInNeeded: false, Reason: 'the plugin menu has no "Upload new version" item' };
-  await page.click('upload-item');
-  if (!await until(() => page.has('file-input'), stepMs, wait)) return { Uploaded: false, SignInNeeded: false, Reason: 'the upload dialog did not open' };
+  const unopened = await openUploadDialog(page, stepMs, wait);
+  if (unopened) return { Uploaded: false, SignInNeeded: false, Reason: unopened };
   await page.attach(file);
   if (!await until(() => page.has('upload-button'), stepMs, wait)) return { Uploaded: false, SignInNeeded: false, Reason: 'the upload dialog did not accept the file' };
   await page.click('upload-button');
@@ -459,7 +486,9 @@ async function uploadInFirefox(input: BrowserUploadInput, browser: string): Prom
   try {
     ({ context } = await wire.send('browsingContext.create', { type: 'tab' }));
     await wire.send('browsingContext.navigate', { context, url: input.url, wait: 'complete' }, undefined, 60_000);
-    await wire.send('browsingContext.activate', { context }).catch(() => {});
+    // A tab Firefox did not bring to the front takes the menu click without opening the menu.
+    await wire.send('browsingContext.activate', { context })
+      .catch((error: Error) => log(`Firefox did not bring the claude.ai tab to the front (${error.message}); its clicks may not take.`));
     outcome = await uploadNewVersion(bidiPage(wire, context, input.plugin), input.file, { log: input.log, wait: seams.wait });
   } catch (error) {
     outcome = failure((error as Error).message);
