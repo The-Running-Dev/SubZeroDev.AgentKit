@@ -156,6 +156,30 @@ test('reports, rather than guesses, when the page does not go the expected way',
   assert.ok(!silent.Uploaded && /no sign that the new version replaced the old one$/.test(silent.Reason));
 });
 
+const CLOUDFLARE = 'claude.ai\nPerforming security verification\nThis website uses a security service to protect against malicious bots.\nPerformance and Security by Cloudflare';
+
+test('names a Cloudflare bot check and leaves it alone, at once or after a sign-in', async () => {
+  const blocked = fakePage({ text: CLOUDFLARE });
+  blocked.page.has = async () => false;
+  const lines: string[] = [];
+  assert.deepEqual(await uploadNewVersion(blocked.page, 'f', { wait: now, log: line => lines.push(line) }),
+    { Uploaded: false, SignInNeeded: false, Reason: 'claude.ai showed the browser AgentKit drives a Cloudflare bot check, which AgentKit does not try to get past' });
+  assert.deepEqual(blocked.clicks, [], 'nothing on the check is clicked');
+  assert.deepEqual(lines, [], 'no sign-in is asked for');
+
+  // The check can come up behind claude.ai's sign-in redirect; it ends the sign-in wait rather than running it out.
+  const behindSignIn = fakePage({ url: 'https://claude.ai/login' });
+  let polls = 0;
+  behindSignIn.page.text = async () => ++polls > 2 ? CLOUDFLARE : 'Sign in';
+  const outcome = await uploadNewVersion(behindSignIn.page, 'f', { wait: now, stepMs: 0, signInMs: 60_000 });
+  assert.ok(!outcome.Uploaded && !outcome.SignInNeeded && /Cloudflare bot check/.test(outcome.Reason));
+
+  // Cloudflare named on an ordinary page is not a check.
+  const footer = fakePage({ text: 'Agentkit chat\nVersion\nv3\nPerformance by Cloudflare' });
+  footer.page.has = async () => false;
+  assert.match((await uploadNewVersion(footer.page, 'f', { wait: now, stepMs: 0 }) as { Reason: string }).Reason, /has no menu for this plugin/);
+});
+
 test('counts only a "Replaced" that the upload put there, or a changed version', async () => {
   // A notice already on the page before the upload is not evidence of this one.
   const stale = await uploadNewVersion(fakePage({ text: 'Replaced Agentkit chat\nVersion\nv3' }).page, 'f', { wait: now, stepMs: 0, uploadMs: 0 });
@@ -280,7 +304,7 @@ test('drives a Chromium page over DevTools: scripts in the session, mouse events
 });
 
 // claude.ai's plugin page over BiDi, from the menu to the "Replaced" notice, for the whole Firefox run.
-function claudeOverBidi(closeAnswer: object | 'drop', sessionAnswer: object = { type: 'success', result: {} }) {
+function claudeOverBidi(closeAnswer: object | 'drop', sessionAnswer: object = { type: 'success', result: {} }, botCheck = false) {
   const find = finders('agentkit-chat');
   const state = { menu: false, dialog: false, file: false, uploaded: false, aimed: '' as Probe | '' };
   const probeOf = (expression: string) => (['upload-button', 'file-input', 'upload-item', 'menu', 'dialog'] as Probe[]).find(probe => expression.includes(find[probe]));
@@ -298,6 +322,7 @@ function claudeOverBidi(closeAnswer: object | 'drop', sessionAnswer: object = { 
     const expression: string = params.expression, probe = probeOf(expression);
     let value: unknown;
     if (expression === 'location.href') value = 'https://claude.ai/plugins/id/agentkit-chat%40My%20Uploads';
+    else if (botCheck) value = expression.includes('innerText') ? CLOUDFLARE : false;
     else if (expression.includes('innerText')) value = state.uploaded ? 'Agentkit chat\nVersion\nv4\nReplaced Agentkit chat' : 'Agentkit chat\nVersion\nv3';
     else if (expression.includes('getBoundingClientRect')) { state.aimed = probe ?? ''; value = JSON.stringify({ x: 5, y: 5 }); }
     else if (probe === 'file-input' && !expression.startsWith('!!')) return { type: 'success', result: { type: 'success', result: { type: 'node', sharedId: 'n1' } } };
@@ -343,6 +368,21 @@ test('says so, rather than starting a second Firefox, when the one it drove did 
   const closed = firefoxRun(claudeOverBidi('drop'), { WebSocketUrl: 'ws://fake/session', Launched: true, WasOpen: false });
   assert.equal((await closed.run).Uploaded, true);
   assert.deepEqual(closed.launches, []);
+});
+
+test('a bot check in the Firefox it started leaves the page open and says Firefox is still under remote control', async () => {
+  const browser = claudeOverBidi('drop', undefined, true);
+  const { run, launches } = firefoxRun(browser);
+  const outcome = await run;
+  assert.ok(!outcome.Uploaded && outcome.PageOpen);
+  assert.ok(!outcome.Uploaded && /^claude\.ai showed the browser AgentKit drives a Cloudflare bot check, which AgentKit does not try to get past; the Firefox AgentKit started is still open under remote control/.test(outcome.Reason));
+  assert.ok(!browser.methods().includes('input.performActions'), 'nothing on the check is clicked');
+  assert.ok(browser.methods().includes('session.end') && !browser.methods().includes('browser.close'));
+  assert.deepEqual(launches, []);
+
+  // A Firefox that was already remote-controlled and only reused is not named.
+  const reused = await firefoxRun(claudeOverBidi('drop', undefined, true), { WebSocketUrl: 'ws://fake/session', Launched: false, WasOpen: false }).run;
+  assert.ok(!reused.Uploaded && !/still open under remote control/.test(reused.Reason));
 });
 
 test('a Firefox that started but would not take a session is named in the reason', async () => {
