@@ -92,9 +92,11 @@ test('waits for an open Firefox to close, starts it under remote control, and sa
 });
 
 // A page that walks claude.ai's states as the steps act on it.
-function fakePage(start: { url?: string; signInAfter?: number; closes?: boolean; text?: string } = {}) {
-  let url = start.url ?? 'https://claude.ai/plugins/id/agentkit-chat%40My%20Uploads', checks = 0;
-  const state = { menuOpen: false, dialog: false, file: '', uploaded: false };
+// misses: how many "Upload new version" clicks open no dialog, and what each leaves behind instead —
+// the menu closed, the menu still open, or a dialog with no file input.
+function fakePage(start: { url?: string; signInAfter?: number; closes?: boolean; text?: string; misses?: number; miss?: 'closes' | 'stays' | 'bare'; menuReopens?: boolean } = {}) {
+  let url = start.url ?? 'https://claude.ai/plugins/id/agentkit-chat%40My%20Uploads', checks = 0, misses = start.misses ?? 0, menuClicks = 0;
+  const state = { menuOpen: false, dialog: false, bareDialog: false, file: '', uploaded: false };
   const clicks: Probe[] = [];
   const page: UploadPage = {
     location: async () => {
@@ -105,13 +107,18 @@ function fakePage(start: { url?: string; signInAfter?: number; closes?: boolean;
       if (/login/.test(url)) return false;
       if (probe === 'menu') return true;
       if (probe === 'upload-item') return state.menuOpen;
-      if (probe === 'file-input' || probe === 'dialog') return state.dialog;
+      if (probe === 'file-input') return state.dialog;
+      if (probe === 'dialog') return state.dialog || state.bareDialog;
       return state.dialog && !!state.file;
     },
     click: async probe => {
       clicks.push(probe);
-      if (probe === 'menu') state.menuOpen = true;
-      if (probe === 'upload-item') { state.menuOpen = false; state.dialog = true; }
+      if (probe === 'menu' && (++menuClicks === 1 || start.menuReopens !== false)) state.menuOpen = true;
+      if (probe === 'upload-item' && misses > 0) {
+        misses--;
+        if (start.miss === 'bare') { state.menuOpen = false; state.bareDialog = true; }
+        else if (start.miss !== 'stays') state.menuOpen = false;
+      } else if (probe === 'upload-item') { state.menuOpen = false; state.dialog = true; }
       if (probe === 'upload-button') { state.uploaded = true; state.dialog = start.closes === false; }
     },
     attach: async file => { state.file = file; },
@@ -154,6 +161,36 @@ test('reports, rather than guesses, when the page does not go the expected way',
 
   const silent = await uploadNewVersion(fakePage({ text: 'Agentkit chat\nVersion\nv3' }).page, 'f', { wait: now, stepMs: 0, uploadMs: 0 });
   assert.ok(!silent.Uploaded && /no sign that the new version replaced the old one$/.test(silent.Reason));
+});
+
+test('tries the upload dialog again when a click on "Upload new version" opens nothing (#550)', async () => {
+  // The menu closed under the click: it is reopened and the item clicked again.
+  const closed = fakePage({ misses: 1 });
+  assert.deepEqual(await uploadNewVersion(closed.page, 'f', { wait: now, stepMs: 0 }), { Uploaded: true, Version: 'v4' });
+  assert.deepEqual(closed.clicks, ['menu', 'upload-item', 'menu', 'upload-item', 'upload-button']);
+
+  // The click landed while the menu was still opening: the item is clicked again, the menu left as it is.
+  const opening = fakePage({ misses: 2, miss: 'stays' });
+  assert.deepEqual(await uploadNewVersion(opening.page, 'f', { wait: now, stepMs: 0 }), { Uploaded: true, Version: 'v4' });
+  assert.deepEqual(opening.clicks, ['menu', 'upload-item', 'upload-item', 'upload-item', 'upload-button']);
+});
+
+test('names what the page showed when the upload dialog never opens', async () => {
+  const reason = async (start: Parameters<typeof fakePage>[0]) => {
+    const { page, clicks } = fakePage(start);
+    const outcome = await uploadNewVersion(page, 'f', { wait: now, stepMs: 0 });
+    assert.ok(!outcome.Uploaded && !outcome.SignInNeeded);
+    assert.ok(!clicks.includes('upload-button'), 'nothing is uploaded');
+    return outcome.Reason;
+  };
+  assert.equal(await reason({ misses: 9 }),
+    'the upload dialog did not open: "Upload new version" was clicked 3 times, and each time the menu closed with no dialog');
+  assert.equal(await reason({ misses: 9, miss: 'stays' }),
+    'the upload dialog did not open: "Upload new version" was clicked 3 times and the menu stayed open');
+  assert.equal(await reason({ misses: 9, miss: 'bare' }),
+    'the upload dialog did not open: a dialog came up, but it has no file input');
+  assert.equal(await reason({ misses: 9, menuReopens: false }),
+    'the upload dialog did not open, and on try 2 of 3 the plugin menu did not open again');
 });
 
 const CLOUDFLARE = 'claude.ai\nPerforming security verification\nThis website uses a security service to protect against malicious bots.\nPerformance and Security by Cloudflare';

@@ -262,6 +262,7 @@ claude.ai has no upload API for a personal account's plugins, and it syncs from 
 - **Otherwise Chrome, Edge or Chromium**, on a profile of AgentKit's own in `~/.agent-kit-state/claude-browser/`. The first run waits five minutes for you to sign in to claude.ai in the window it opens; later runs reuse that sign-in.
 - `--browser <path>` picks the browser. When the upload cannot finish, the command says why, puts the path of `agentkit-chat.skill` on the clipboard and opens the plugin page for you to finish by hand, and exits non-zero. `--manual` does only that, without a browser of its own, and `--no-open` does it without opening the page.
 - **A Cloudflare bot check** in front of claude.ai ("Performing security verification") is named as the reason, and the upload is left to you; the command never tries to get past it. The check comes and goes, so a later run may go through. A Firefox the command started stays under remote control after a failed upload, and the reason says so: close it when you are done there and open it again.
+- **A click on *Upload new version* that opens no dialog** is tried again up to three times, reopening the menu if it closed. If the dialog still does not open, the reason names what the page showed: the menu still open, the menu closed with no dialog, or a dialog with no file input.
 
 Pass `--url` once with your plugin's own page and it is remembered. `--check` only reports whether claude.ai is current.
 
