@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { SOURCE } from './build-chat-bundle.ts';
 import { chatBundleNotice, chatBundleStatus, readRecord, syncedBundles } from './lib/chat-bundle-state.ts';
 import { run } from './lib/process.ts';
 import type { ProcessOptions, Runner } from './lib/process.ts';
-import { DEFAULT_URL, copyToClipboard, openUrl, publishChatBundle } from './publish-chat-bundle.ts';
+import type { BrowserUploadInput } from './lib/claude-browser.ts';
+import { DEFAULT_URL, copyToClipboard, openUrl, publishChatBundle, uploadChatBundle } from './publish-chat-bundle.ts';
 import { git, put, repo, temp } from './lib/fixtures.ts';
 
 function kit() {
@@ -129,4 +130,46 @@ test('a synced copy from an unknown commit is out of date, and a current publish
   publishChatBundle({ kitRoot: root, home, runner: recorder().runner, platform: 'linux' });
   assert.equal(chatBundleStatus(root, home).Current, true);
   assert.equal(JSON.parse(readFileSync(join(home, '.agent-kit-state', 'chat-bundle.json'), 'utf8')).Tag, 'v2026.01.02');
+});
+
+test('uploads the built bundle in the browser and reports the new version', async () => {
+  const root = kit(), home = temp(), { calls, runner } = recorder(), seen: BrowserUploadInput[] = [];
+  const result = await uploadChatBundle({
+    kitRoot: root, home, runner, platform: 'win32', browser: 'C:\ff\firefox.exe',
+    upload: async input => { seen.push(input); return { Uploaded: true, Version: 'v7', Browser: 'firefox.exe', PageOpen: false }; },
+  });
+  assert.equal(result.Uploaded, true);
+  assert.match(result.Next, /^Nothing — claude\.ai now has AgentKit v2026\.01\.02 as v7\.$/);
+  assert.deepEqual(seen.map(input => [input.url, input.file, input.plugin, input.browser]), [[DEFAULT_URL, result.SkillArchive, 'agentkit-chat', 'C:\ff\firefox.exe']]);
+  assert.equal(seen[0].chromiumProfile, join(home, '.agent-kit-state', 'claude-browser'));
+  assert.deepEqual(calls, [], 'nothing is copied or opened when the upload finishes');
+});
+
+test('falls back to the hand-over when the upload does not finish, without a second tab when the page is open', async () => {
+  const root = kit(), home = temp(), { calls, runner } = recorder();
+  const result = await uploadChatBundle({
+    kitRoot: root, home, runner, platform: 'win32',
+    upload: async () => ({ Uploaded: false, Reason: 'claude.ai was not signed in to in the AgentKit browser window', SignInNeeded: true, Browser: 'msedge.exe', PageOpen: true }),
+  });
+  assert.equal(result.Uploaded, false);
+  assert.match(result.Next, /^The upload did not finish: claude\.ai was not signed in to/);
+  assert.match(result.Next, /sign in to claude\.ai in the AgentKit browser window and run this command again/);
+  assert.deepEqual(calls.map(c => c.command), ['powershell.exe'], 'the path is copied; the open page is reused');
+
+  const closed = recorder();
+  await uploadChatBundle({ kitRoot: root, home, runner: closed.runner, platform: 'win32',
+    upload: async () => ({ Uploaded: false, Reason: 'no browser', SignInNeeded: false, Browser: '', PageOpen: false }) });
+  assert.deepEqual(closed.calls.map(c => c.command), ['powershell.exe', 'rundll32.exe']);
+});
+
+test('replaces the remembered plugin-list URL from before the upload was automated', async () => {
+  const root = kit(), home = temp();
+  publishChatBundle({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux' });
+  const record = join(home, '.agent-kit-state', 'chat-bundle.json');
+  writeFileSync(record, JSON.stringify({ ...readRecord(home), Url: 'https://claude.ai/customize/plugins' }));
+  const urls: string[] = [];
+  await uploadChatBundle({ kitRoot: root, home, runner: recorder().runner, platform: 'linux',
+    upload: async input => { urls.push(input.url); return { Uploaded: true, Version: '', Browser: 'firefox', PageOpen: false }; } });
+  assert.deepEqual(urls, [DEFAULT_URL]);
+  assert.equal(readRecord(home).Url, DEFAULT_URL);
 });
