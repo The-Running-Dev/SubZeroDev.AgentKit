@@ -12,9 +12,13 @@ export const options = {
 
 // A status word may carry a note on the same line (`Status: done. Verified live`,
 // `Status: dropped (D46)`), but may not run into another word (`Status: done-ish`).
-const isDone = /^Status:[ \t]*done(?=[\s.,;:(—–]|$)/mi;
-const isDropped = /^Status:[ \t]*dropped(?=[\s.,;:(—–]|$)/mi;
-const isBlocked = /^Status:[ \t]*blocked(?=[\s.,;:(—–]|$)/mi;
+/** A `Label:` line in a slice body, written plain or bold (`**Label:**`, or `**Label: value**`), as a regex source. */
+export const sliceField = (label: string) => `^(?:\\*\\*)?${label}:(?:\\*\\*)?[ \\t]*`;
+/** A `Status:` line whose word is one of `words`, which may carry a note but not run into another word. */
+export const sliceStatus = (words: string) => new RegExp(`${sliceField('Status')}(?:${words})(?=[\\s.,;:(—–*]|$)`, 'mi');
+const isDone = sliceStatus('done|shipped');
+const isDropped = sliceStatus('dropped');
+const isBlocked = sliceStatus('blocked');
 
 export function getSlicePlan(text: string) {
   const index = text.search(/^## Landed\b/m);
@@ -23,13 +27,17 @@ export function getSlicePlan(text: string) {
     Slices: [...live.matchAll(/^## S(\d+)\b/gm)].map(h => {
       const rest = live.slice(h.index! + h[0].length);
       const body = rest.split(/^#{1,2} /m)[0];
-      const dependencies = body.match(/^Depends on:(.*)$/mi)?.[1]?.trim() ?? '';
-      const external = dependencies.split(/[,\s]+/).filter(t => t && !/^(?:S?\d+|none|[-—])$/i.test(t));
+      const dependencies = body.match(new RegExp(`${sliceField('Depends on')}(.*)$`, 'mi'))?.[1]?.trim() ?? '';
+      // A closing full stop ends the sentence, not the token: `S1.` is S1 and `none.` is none.
+      const tokens = dependencies.split(/[,\s]+/).map(t => t.replace(/[.;]+$/, '')).filter(Boolean);
+      // Prose dependencies ("the owner's decision, and S18") are named as phrases, not word by word.
+      const external = dependencies.split(/\s*(?:[,;]|\band\b)\s*/i).map(p => p.replace(/[.;]+$/, '').trim())
+        .filter(p => p && !p.split(/\s+/).every(t => /^(?:S?\d+|none|[-—])$/i.test(t)));
       return { Id: Number(h[1]), Done: isDone.test(body), Dropped: isDropped.test(body),
-        BlockedBy: body.match(/^Blocked by:[ \t]*(.+)$/mi)?.[1]?.trim()
+        BlockedBy: body.match(new RegExp(`${sliceField('Blocked by')}(.+)$`, 'mi'))?.[1]?.trim()
           || (external.length ? `unresolved dependencies: ${external.join(', ')}` : '')
           || (isBlocked.test(body) ? 'Status: blocked (prerequisite not resolved)' : ''),
-        DependsOn: dependencies.split(/[,\s]+/).filter(t => /^S?\d+$/i.test(t)).map(t => Number(t.replace(/^S/i, ''))) };
+        DependsOn: tokens.filter(t => /^S?\d+$/i.test(t)).map(t => Number(t.replace(/^S/i, ''))) };
     }),
     Landed: [...text.slice(live.length).matchAll(/\bS(\d+)\b/g)].map(m => Number(m[1])),
   };
