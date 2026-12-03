@@ -70,3 +70,18 @@ test('dropped slices are neither built nor counted as done', () => {
   const wanted = next(f, [], { slice: 'S1' }); assert.equal(wanted.State, 'Blocked'); assert.equal(wanted.Reason, 'Dropped');
 });
 test('accepts a single pull request object as gh and PowerShell did', () => { const f = fixture(); const r = getNextSlice({ repoRoot: f.work, pullRequestsJson: JSON.stringify(pr(42, 'slice/S3-third')) }); assert.equal(r.Reason, 'OpenPullRequest'); assert.equal(r.PullRequest, 42); });
+test('a bold status label and shipped read as done, with or without a note', () => {
+  for (const status of ['**Status:** shipped', '**Status:** shipped — acceptance met by #369', '**Status:** shipped. Live since 2026-11-26', '**Status: done**', 'Status: shipped'])
+    assert.equal(next(fixture(`## S1 - A\n${status}\n`)).State, 'Finished', status);
+  const r = next(fixture('## S1 - A\n**Status:** shipped-ish\n'));
+  assert.equal(r.State, 'Start'); assert.equal(r.Slice, 'S1');
+});
+test('bold labels and a closing full stop do not hide a dependency or a block', () => {
+  const f = fixture('## S1 - A\n**Status:** shipped\nDepends on: none.\n\n## S2 - B\n**Status:** todo\n**Depends on:** S1.\n\n## S3 - C\nStatus: todo\n**Blocked by:** owner decision\n');
+  assert.equal(next(f).Slice, 'S2');
+  assert.match(next(f, [], { slice: 'S3' }).Detail!, /owner decision/);
+});
+test('a slice in progress with a prose dependency still fails closed once the rest has shipped', () => {
+  const r = next(fixture('## S1 - A\n**Status:** shipped\nDepends on: S0, and the contract amendment.\n\n## S2 - B\n**Status:** in progress. Blocked: the owner decides first\nDepends on: the owner\'s decision, and S1.\n\n## Landed\n| S0 | old |\n'));
+  assert.equal(r.Reason, 'NoEligibleSlice'); assert.match(r.Detail!, /^Slices remain but none can start: S2 blocked by unresolved dependencies: the owner's decision\.$/);
+});
