@@ -2,8 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { browserCandidates, connectBrowser, connectFirefox, engineOf, finders, findBrowser, firefoxProfile, firefoxRunning, uploadNewVersion } from './claude-browser.ts';
-import type { Probe, UploadPage } from './claude-browser.ts';
+import { bidiPage, browserCandidates, cdpPage, connectBrowser, connectFirefox, ConnectionClosed, engineOf, finders, findBrowser, firefoxProfile, firefoxRunning,
+  launchDetached, uploadInBrowser, uploadNewVersion, Wire } from './claude-browser.ts';
+import type { Probe, UploadPage, WireSocket } from './claude-browser.ts';
 import { temp } from './fixtures.ts';
 
 const now = async () => {};
@@ -61,6 +62,13 @@ test('reuses a browser already running on the profile and launches one when none
   assert.ok(launches[0].includes('--remote-debugging-port=0'));
 
   await assert.rejects(connectBrowser({ profile: temp(), browser: 'edge', probe: async () => false, launch: () => {}, wait: now, timeoutMs: 1 }), /did not open a remote-control port/);
+});
+
+test('a browser that cannot start fails the connect instead of ending the command', async () => {
+  await assert.rejects(connectFirefox({ profile: temp(), browser: 'firefox.exe', running: () => false, wait: now, probe: async () => false,
+    launch: (_, __, failed) => failed(new Error('spawn EACCES')) }), /firefox\.exe could not be started: spawn EACCES/);
+  const missing = await new Promise<Error>(done => launchDetached(join(temp(), 'missing-browser.exe'), [], done));
+  assert.equal((missing as NodeJS.ErrnoException).code, 'ENOENT');
 });
 
 test('waits for an open Firefox to close, starts it under remote control, and says it was open', async () => {
@@ -141,11 +149,24 @@ test('reports, rather than guesses, when the page does not go the expected way',
   assert.equal(noMenu.Uploaded, false);
   assert.ok(!noMenu.Uploaded && !noMenu.SignInNeeded && /has no menu for this plugin/.test(noMenu.Reason));
 
-  const stuck = await uploadNewVersion(fakePage({ closes: false }).page, 'f', { wait: now, stepMs: 0, uploadMs: 0 });
+  const stuck = await uploadNewVersion(fakePage({ closes: false, text: 'Agentkit chat\nVersion\nv3' }).page, 'f', { wait: now, stepMs: 0, uploadMs: 0 });
   assert.ok(!stuck.Uploaded && /still open/.test(stuck.Reason));
 
-  const silent = await uploadNewVersion(fakePage({ text: 'Agentkit chat\nVersion\nv3' }).page, 'f', { wait: now, stepMs: 0 });
-  assert.ok(!silent.Uploaded && /no sign that the new version replaced/.test(silent.Reason));
+  const silent = await uploadNewVersion(fakePage({ text: 'Agentkit chat\nVersion\nv3' }).page, 'f', { wait: now, stepMs: 0, uploadMs: 0 });
+  assert.ok(!silent.Uploaded && /no sign that the new version replaced the old one$/.test(silent.Reason));
+});
+
+test('counts only a "Replaced" that the upload put there, or a changed version', async () => {
+  // A notice already on the page before the upload is not evidence of this one.
+  const stale = await uploadNewVersion(fakePage({ text: 'Replaced Agentkit chat\nVersion\nv3' }).page, 'f', { wait: now, stepMs: 0, uploadMs: 0 });
+  assert.ok(!stale.Uploaded && /no sign/.test(stale.Reason));
+
+  // With no version to compare, the failure says so rather than guessing.
+  const unread = await uploadNewVersion(fakePage({ text: 'Agentkit chat' }).page, 'f', { wait: now, stepMs: 0, uploadMs: 0 });
+  assert.ok(!unread.Uploaded && /could not be read to compare/.test(unread.Reason));
+
+  // A dialog that stays open in a progress state still succeeds once the evidence shows.
+  assert.deepEqual(await uploadNewVersion(fakePage({ closes: false }).page, 'f', { wait: now, stepMs: 0 }), { Uploaded: true, Version: 'v4' });
 });
 
 test('finds the plugin\'s own menu, not a chat\'s, and only an enabled Upload button', () => {
@@ -163,4 +184,170 @@ test('finds the plugin\'s own menu, not a chat\'s, and only an enabled Upload bu
   assert.equal(evaluate(find['upload-button']), upload);
   upload.disabled = true;
   assert.equal(evaluate(find['upload-button']), undefined);
+});
+
+// Stands in for the browser's end of the socket: each command gets the answer the test gives it,
+// 'drop' closes the connection instead, and undefined leaves the command unanswered.
+class FakeBrowser implements WireSocket {
+  sent: { id: number; method: string; params: any; sessionId?: string }[] = [];
+  answer: (command: { method: string; params: any }) => object | 'drop' | undefined;
+  failSend = false;
+  private listeners: Record<string, ((event: any) => void)[]> = {};
+  constructor(answer: FakeBrowser['answer']) { this.answer = answer; }
+  addEventListener(type: string, listener: (event: any) => void) { (this.listeners[type] ??= []).push(listener); }
+  emit(type: string, event: object = {}) { for (const listener of this.listeners[type] ?? []) listener(event); }
+  send(data: string) {
+    if (this.failSend) throw new Error('socket is not open');
+    const command = JSON.parse(data);
+    this.sent.push(command);
+    const reply = this.answer(command);
+    if (reply === 'drop') queueMicrotask(() => this.close());
+    else if (reply) queueMicrotask(() => this.emit('message', { data: JSON.stringify({ id: command.id, ...reply }) }));
+  }
+  close() { this.emit('close'); }
+  methods() { return this.sent.map(command => command.method); }
+}
+
+test('matches answers to commands, and fails a command on an error, a deadline or a dropped connection', async () => {
+  const browser = new FakeBrowser(({ method }) => method === 'ok' ? { result: { value: 1 } }
+    : method === 'bidi-error' ? { type: 'error', error: 'no such frame', message: 'gone' }
+      : method === 'cdp-error' ? { error: { message: 'Not found', code: -32000 } } : undefined);
+  const wire = new Wire(browser);
+  assert.deepEqual(await wire.send('ok', { a: 1 }, 'S1'), { value: 1 });
+  assert.deepEqual(browser.sent[0], { id: 1, method: 'ok', params: { a: 1 }, sessionId: 'S1' });
+  await assert.rejects(wire.send('bidi-error'), /^Error: no such frame: gone$/);
+  await assert.rejects(wire.send('cdp-error'), /^Error: Not found \(-32000\)$/);
+  browser.emit('message', { data: 'not json' });
+
+  await assert.rejects(wire.send('silent', {}, undefined, 5), /did not answer silent within 0 seconds/);
+  // The answer that comes after the deadline finds nothing waiting for it.
+  browser.emit('message', { data: JSON.stringify({ id: browser.sent.at(-1)!.id, result: {} }) });
+
+  browser.failSend = true;
+  await assert.rejects(wire.send('ok'), /Could not send ok to the browser: socket is not open/);
+  browser.failSend = false;
+
+  const waiting = wire.send('silent');
+  browser.close();
+  await assert.rejects(waiting, error => error instanceof ConnectionClosed);
+});
+
+// Answers script.evaluate the way claude.ai's plugin page would, by which finder the script holds.
+function pageScript(expression: string, plugin = 'agentkit-chat'): { value?: unknown; node?: boolean } {
+  const find = finders(plugin);
+  if (expression === 'location.href') return { value: 'https://claude.ai/plugins/id/agentkit-chat%40My%20Uploads' };
+  if (expression.includes('innerText')) return { value: 'Agentkit chat\nVersion\nv3' };
+  if (expression.includes('getBoundingClientRect')) return { value: JSON.stringify({ x: 10, y: 20 }) };
+  if (expression === find['file-input']) return { node: true };
+  return { value: true };
+}
+
+test('drives a Firefox page over BiDi: scripts in the tab, a real pointer click, and the file by node', async () => {
+  const browser = new FakeBrowser(({ method, params }) => {
+    if (method !== 'script.evaluate') return { type: 'success', result: {} };
+    if (params.expression === 'throw') return { type: 'success', result: { type: 'exception', exceptionDetails: { text: 'boom' } } };
+    const { value, node } = pageScript(params.expression);
+    return { type: 'success', result: { type: 'success', result: node ? { type: 'node', sharedId: 'node-7' } : { type: typeof value, value } } };
+  });
+  const page = bidiPage(new Wire(browser), 'ctx', 'agentkit-chat');
+  assert.match(await page.location(), /agentkit-chat/);
+  assert.equal(await page.has('menu'), true);
+  await page.click('menu');
+  await page.attach('C:\\x\\agentkit-chat.skill');
+  const evaluate = browser.sent[0];
+  assert.deepEqual({ ...evaluate.params, expression: undefined }, { expression: undefined, target: { context: 'ctx' }, awaitPromise: true, resultOwnership: 'none' });
+  const click = browser.sent.find(command => command.method === 'input.performActions')!;
+  assert.deepEqual(click.params.actions[0].actions, [{ type: 'pointerMove', x: 10, y: 20 }, { type: 'pointerDown', button: 0 }, { type: 'pointerUp', button: 0 }]);
+  assert.equal(click.params.context, 'ctx');
+  assert.deepEqual(browser.sent.at(-1), { id: browser.sent.at(-1)!.id, method: 'input.setFiles',
+    params: { context: 'ctx', element: { sharedId: 'node-7' }, files: ['C:\\x\\agentkit-chat.skill'] } });
+});
+
+test('drives a Chromium page over DevTools: scripts in the session, mouse events, and the file by object', async () => {
+  const browser = new FakeBrowser(({ method, params }) => {
+    if (method !== 'Runtime.evaluate') return { result: {} };
+    const { value, node } = pageScript(params.expression);
+    return { result: { result: node ? { type: 'object', objectId: 'obj-3' } : { type: typeof value, value } } };
+  });
+  const page = cdpPage(new Wire(browser), 'S1', 'agentkit-chat');
+  await page.click('upload-button');
+  await page.attach('f.skill');
+  assert.ok(browser.sent.every(command => command.sessionId === 'S1'));
+  const mouse = browser.sent.filter(command => command.method === 'Input.dispatchMouseEvent').map(command => command.params.type);
+  assert.deepEqual(mouse, ['mouseMoved', 'mousePressed', 'mouseReleased']);
+  assert.deepEqual(browser.sent.at(-1)!.params, { files: ['f.skill'], objectId: 'obj-3' });
+  assert.equal(browser.sent.find(command => command.method === 'Runtime.evaluate')!.params.returnByValue, true);
+});
+
+// claude.ai's plugin page over BiDi, from the menu to the "Replaced" notice, for the whole Firefox run.
+function claudeOverBidi(closeAnswer: object | 'drop', sessionAnswer: object = { type: 'success', result: {} }) {
+  const find = finders('agentkit-chat');
+  const state = { menu: false, dialog: false, file: false, uploaded: false, aimed: '' as Probe | '' };
+  const probeOf = (expression: string) => (['upload-button', 'file-input', 'upload-item', 'menu', 'dialog'] as Probe[]).find(probe => expression.includes(find[probe]));
+  return new FakeBrowser(({ method, params }) => {
+    if (method === 'session.new') return sessionAnswer;
+    if (method === 'browsingContext.create') return { type: 'success', result: { context: 'ctx' } };
+    if (method === 'browser.close') return closeAnswer;
+    if (method === 'input.setFiles') state.file = true;
+    if (method === 'input.performActions') {
+      if (state.aimed === 'menu') state.menu = true;
+      if (state.aimed === 'upload-item') { state.menu = false; state.dialog = true; }
+      if (state.aimed === 'upload-button') { state.dialog = false; state.uploaded = true; }
+    }
+    if (method !== 'script.evaluate') return { type: 'success', result: {} };
+    const expression: string = params.expression, probe = probeOf(expression);
+    let value: unknown;
+    if (expression === 'location.href') value = 'https://claude.ai/plugins/id/agentkit-chat%40My%20Uploads';
+    else if (expression.includes('innerText')) value = state.uploaded ? 'Agentkit chat\nVersion\nv4\nReplaced Agentkit chat' : 'Agentkit chat\nVersion\nv3';
+    else if (expression.includes('getBoundingClientRect')) { state.aimed = probe ?? ''; value = JSON.stringify({ x: 5, y: 5 }); }
+    else if (probe === 'file-input' && !expression.startsWith('!!')) return { type: 'success', result: { type: 'success', result: { type: 'node', sharedId: 'n1' } } };
+    else value = probe === 'menu' ? true : probe === 'upload-item' ? state.menu : probe === 'file-input' || probe === 'dialog' ? state.dialog
+      : probe === 'upload-button' ? state.dialog && state.file : false;
+    return { type: 'success', result: { type: 'success', result: { type: typeof value, value } } };
+  });
+}
+
+function firefoxRun(browser: FakeBrowser, endpoint = { WebSocketUrl: 'ws://fake/session', Launched: true, WasOpen: true }) {
+  const dir = temp(), executable = join(dir, 'firefox.exe'), launches: string[][] = [], lines: string[] = [];
+  writeFileSync(executable, '');
+  const run = uploadInBrowser({
+    url: 'https://claude.ai/plugins/id/agentkit-chat%40My%20Uploads', file: 'C:\\x\\agentkit-chat.skill', plugin: 'agentkit-chat',
+    chromiumProfile: join(dir, 'chromium'), firefoxProfile: join(dir, 'profile'), browser: executable, log: line => lines.push(line),
+    seams: { connect: async () => endpoint, open: async () => new Wire(browser), launch: (_, args) => launches.push(args), running: () => false, wait: now },
+  });
+  return { run, launches, lines, profile: join(dir, 'profile') };
+}
+
+test('uploads in Firefox, closes the Firefox it started, and starts it again when it was open before', async () => {
+  // Firefox drops the connection as it closes, before answering browser.close: that still counts as closed.
+  const browser = claudeOverBidi('drop');
+  const { run, launches, lines, profile } = firefoxRun(browser);
+  const outcome = await run;
+  assert.deepEqual({ Uploaded: outcome.Uploaded, PageOpen: outcome.PageOpen }, { Uploaded: true, PageOpen: false });
+  assert.ok(outcome.Uploaded && outcome.Version === 'v4');
+  assert.deepEqual(browser.methods().filter(method => method !== 'script.evaluate'), [
+    'session.new', 'browsingContext.create', 'browsingContext.navigate', 'browsingContext.activate',
+    'input.performActions', 'input.performActions', 'input.setFiles', 'input.performActions', 'browsingContext.close', 'browser.close',
+  ]);
+  assert.deepEqual(launches, [['-profile', profile]]);
+  assert.match(lines.at(-1)!, /Started Firefox again; its tabs come back if it is set to open previous windows and tabs/);
+});
+
+test('says so, rather than starting a second Firefox, when the one it drove did not close', async () => {
+  const { run, launches, lines } = firefoxRun(claudeOverBidi({ type: 'error', error: 'unknown error', message: 'cannot close' }));
+  assert.equal((await run).Uploaded, true);
+  assert.deepEqual(launches, []);
+  assert.match(lines.at(-1)!, /Firefox did not close after the upload \(unknown error: cannot close\); it is still open under remote control/);
+
+  // A Firefox that was not open before stays closed after the upload.
+  const closed = firefoxRun(claudeOverBidi('drop'), { WebSocketUrl: 'ws://fake/session', Launched: true, WasOpen: false });
+  assert.equal((await closed.run).Uploaded, true);
+  assert.deepEqual(closed.launches, []);
+});
+
+test('a Firefox that started but would not take a session is named in the reason', async () => {
+  const { run } = firefoxRun(claudeOverBidi('drop', { type: 'error', error: 'session not created', message: 'busy' }));
+  const outcome = await run;
+  assert.ok(!outcome.Uploaded && !outcome.PageOpen);
+  assert.ok(!outcome.Uploaded && /session not created: busy; the Firefox this command started is still open under remote control/.test(outcome.Reason));
 });
