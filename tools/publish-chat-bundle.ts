@@ -1,6 +1,8 @@
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { buildChatBundle } from './build-chat-bundle.ts';
+import { CHAT_NAME, buildChatBundle } from './build-chat-bundle.ts';
+import { uploadInBrowser } from './lib/claude-browser.ts';
+import type { BrowserUploadInput, BrowserUploadOutcome } from './lib/claude-browser.ts';
 import { chatBundleStatus, readRecord, writeRecord } from './lib/chat-bundle-state.ts';
 import { resolveKitRoot } from './lib/kit-root.ts';
 import { parseOptions } from './lib/options.ts';
@@ -10,19 +12,32 @@ import { isMain, main, writeJson } from './lib/runtime.ts';
 
 // Gets a new AgentKit version onto claude.ai in one command. claude.ai has no upload API for a
 // personal account's plugins and syncs from GitHub only for Team and Enterprise organisations, so
-// the last step stays the user's: this builds the bundle from the installed kit, puts the path of
-// agentkit-chat.skill on the clipboard and opens the plugin page, where "Upload new version" takes it.
-// It records what it built, so the skill reader can say when claude.ai falls behind the kit.
+// this builds the bundle from the installed kit and uploads agentkit-chat.skill through the plugin
+// page's own "Upload new version", in a local browser it drives (lib/claude-browser.ts): Firefox on
+// your own signed-in profile when it is installed, else Chrome or Edge on a profile of AgentKit's own,
+// where the first run waits for you to sign in.
+// When the upload cannot finish, or with --manual, the last step is yours: the path of the file goes
+// on the clipboard and the plugin page opens. It records what it built, so the skill reader can say
+// when claude.ai falls behind the kit.
 export const options = {
   'kit-root': { type: 'string' },
   url: { type: 'string' },
+  browser: { type: 'string' },
+  manual: { type: 'boolean' },
   'no-open': { type: 'boolean' },
   check: { type: 'boolean' },
 } as const;
-export const DEFAULT_URL = 'https://claude.ai/customize/plugins';
+export const DEFAULT_URL = `https://claude.ai/plugins/id/${encodeURIComponent(`${CHAT_NAME}@My Uploads`)}`;
+// The default before the upload was automated: the plugin list, which has no Upload new version.
+const LEGACY_URL = 'https://claude.ai/customize/plugins';
 export interface PublishInput {
   kitRoot: string; home: string; url?: string; open?: boolean;
   runner?: Runner; platform?: NodeJS.Platform; now?: Date;
+}
+export interface AutoPublishInput extends PublishInput {
+  browser?: string;
+  upload?: (input: BrowserUploadInput) => Promise<BrowserUploadOutcome>;
+  log?: (line: string) => void;
 }
 
 export function copyToClipboard(text: string, runner: Runner = run, platform = process.platform): boolean {
@@ -47,28 +62,64 @@ function pasteHint(platform: NodeJS.Platform): string {
   return 'press Ctrl+L, paste the path and press Enter';
 }
 
-export function publishChatBundle(input: PublishInput) {
-  const runner = input.runner ?? run, platform = input.platform ?? process.platform;
+function buildAndRecord(input: PublishInput) {
+  const runner = input.runner ?? run;
   const previous = readRecord(input.home);
-  const url = input.url ?? (typeof previous.Url === 'string' ? previous.Url : DEFAULT_URL);
+  const remembered = typeof previous.Url === 'string' && previous.Url !== LEGACY_URL ? previous.Url : undefined;
+  const url = input.url ?? remembered ?? DEFAULT_URL;
   if (!/^https:\/\/claude\.ai\//.test(url)) throw new Error(`--url must be a https://claude.ai/ page; got ${url}. Nothing was built.`);
   // The output folder belongs to this tool, so the previous build in it is always replaced.
   const bundle = buildChatBundle({ kitRoot: input.kitRoot, outDir: join(input.home, '.agent-kit-state', 'chat-bundle'), force: true, runner });
   writeRecord(input.home, { Tag: bundle.Tag, Sha: bundle.Sha, SkillArchive: bundle.SkillArchive, Url: url, BuiltAt: (input.now ?? new Date()).toISOString() });
-  const copied = copyToClipboard(bundle.SkillArchive, runner, platform);
+  return { bundle, url };
+}
+
+function handOver(input: PublishInput, archive: string, url: string) {
+  const runner = input.runner ?? run, platform = input.platform ?? process.platform;
+  const copied = copyToClipboard(archive, runner, platform);
   const opened = input.open === false ? false : openUrl(url, runner, platform);
   const steps = [
     opened ? `The plugin page is open (${url}).` : `Open ${url}.`,
-    `Choose AgentKit, then Upload new version, and in the file dialog ${pasteHint(platform)}.`,
-    copied ? 'The path is on the clipboard.' : `Copying to the clipboard failed, so copy the path yourself: ${bundle.SkillArchive}`,
+    `Open the plugin's menu (…), choose Upload new version, and in the file dialog ${pasteHint(platform)}.`,
+    copied ? 'The path is on the clipboard.' : `Copying to the clipboard failed, so copy the path yourself: ${archive}`,
   ];
-  return { Tag: bundle.Tag, Sha: bundle.Sha, SkillArchive: bundle.SkillArchive, Url: url, Copied: copied, Opened: opened, Next: steps.join(' ') };
+  return { Copied: copied, Opened: opened, Next: steps.join(' ') };
 }
 
-if (isMain(import.meta.url)) await main(() => {
+// Builds and hands the upload to the user: the path on the clipboard, the plugin page open.
+export function publishChatBundle(input: PublishInput) {
+  const { bundle, url } = buildAndRecord(input);
+  return { Tag: bundle.Tag, Sha: bundle.Sha, SkillArchive: bundle.SkillArchive, Url: url, ...handOver(input, bundle.SkillArchive, url) };
+}
+
+// Builds and uploads; the hand-over above is the fallback when the upload does not finish.
+export async function uploadChatBundle(input: AutoPublishInput) {
+  const { bundle, url } = buildAndRecord(input);
+  const upload = input.upload ?? uploadInBrowser;
+  const outcome = await upload({
+    url, file: bundle.SkillArchive, plugin: CHAT_NAME, browser: input.browser,
+    chromiumProfile: join(input.home, '.agent-kit-state', 'claude-browser'), log: input.log,
+  });
+  const built = { Tag: bundle.Tag, Sha: bundle.Sha, SkillArchive: bundle.SkillArchive, Url: url, Browser: outcome.Browser };
+  if (outcome.Uploaded) {
+    return { ...built, Uploaded: true, Version: outcome.Version, Next: `Nothing — claude.ai now has AgentKit ${bundle.Tag}${outcome.Version ? ` as ${outcome.Version}` : ''}.` };
+  }
+  // When the AgentKit window is already on the plugin page, the fallback uses it rather than a second tab.
+  const fallback = handOver({ ...input, open: input.open !== false && !outcome.PageOpen }, bundle.SkillArchive, url);
+  const retry = outcome.SignInNeeded ? ' Or sign in to claude.ai in the AgentKit browser window and run this command again.' : '';
+  return { ...built, Uploaded: false, Reason: outcome.Reason, ...fallback, Next: `The upload did not finish: ${outcome.Reason}. ${fallback.Next}${retry}` };
+}
+
+if (isMain(import.meta.url)) await main(async () => {
   const values = parseOptions(options);
   const home = process.env.HOME || process.env.USERPROFILE || homedir();
   const kitRoot = resolve(values['kit-root'] ?? resolveKitRoot(import.meta.url));
-  if (values.check) writeJson(chatBundleStatus(kitRoot, home));
-  else writeJson(publishChatBundle({ kitRoot, home, url: values.url, open: !values['no-open'] }));
+  if (values.check) return writeJson(chatBundleStatus(kitRoot, home));
+  if (values.manual || values['no-open']) return writeJson(publishChatBundle({ kitRoot, home, url: values.url, open: !values['no-open'] }));
+  const result = await uploadChatBundle({
+    kitRoot, home, url: values.url, browser: values.browser,
+    log: line => process.stderr.write(`${line}\n`),
+  });
+  writeJson(result);
+  if (!result.Uploaded) process.exitCode = 1;
 });

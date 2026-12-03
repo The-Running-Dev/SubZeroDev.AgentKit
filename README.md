@@ -256,7 +256,13 @@ To publish a new version, run one command:
 node ~/.agent-kit/tools/publish-chat-bundle.ts
 ```
 
-claude.ai has no upload API for a personal account's plugins, and it syncs from GitHub only for Team and Enterprise organisations, so the last click stays yours. The command builds the bundle from the installed kit into `~/.agent-kit-state/chat-bundle/` and puts the path of `agentkit-chat.skill` on the clipboard. It then opens the plugin page, where *Upload new version* takes the path pasted into the file dialog. Pass `--url` once with your plugin's own page and it is remembered. `--no-open` skips the browser, and `--check` only reports whether claude.ai is current.
+claude.ai has no upload API for a personal account's plugins, and it syncs from GitHub only for Team and Enterprise organisations, so the command drives a browser through the plugin page's own *Upload new version*. It builds the bundle from the installed kit into `~/.agent-kit-state/chat-bundle/`, then uploads `agentkit-chat.skill` and reports the version claude.ai now shows.
+
+- **Firefox comes first**, on the profile it opens by default, so an existing claude.ai sign-in is used. Firefox accepts remote control only from a start that asked for it, so when it is open the command asks you to close it, waits up to two minutes, and reopens it when the upload is done.
+- **Otherwise Chrome, Edge or Chromium**, on a profile of AgentKit's own in `~/.agent-kit-state/claude-browser/`. The first run waits five minutes for you to sign in to claude.ai in the window it opens; later runs reuse that sign-in.
+- `--browser <path>` picks the browser. When the upload cannot finish, the command says why, puts the path of `agentkit-chat.skill` on the clipboard and opens the plugin page for you to finish by hand, and exits non-zero. `--manual` does only that, without a browser of its own, and `--no-open` does it without opening the page.
+
+Pass `--url` once with your plugin's own page and it is remembered. `--check` only reports whether claude.ai is current.
 
 The skill reader tells you when claude.ai falls behind: once per session, behind the same policy and snooze as the update card. It notices only when a bundled file has changed since the version claude.ai holds — the skills, the contract, the templates, the model profiles or the builder. It reads that version from the copy claude.ai syncs back to `~/.claude/skills/synced/`, and from the record the publish command leaves. A kit that was never published to claude.ai is never mentioned.
 
