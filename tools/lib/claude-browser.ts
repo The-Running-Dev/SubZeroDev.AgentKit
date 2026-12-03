@@ -343,6 +343,11 @@ export type UploadOutcome = { Uploaded: true; Version: string } | { Uploaded: fa
 // is read decoded and the redirect counts as a sign-in page too.
 const SIGN_IN = /\/(login|signin|sign-in|logout|challenge_redirect)\b|accounts\.google\.com/;
 const onSignIn = (url: string) => { try { return SIGN_IN.test(decodeURIComponent(url)); } catch { return SIGN_IN.test(url); } };
+// Cloudflare's interstitial ("Just a moment...") in front of claude.ai. AgentKit never tries to get
+// past it: it names it and leaves the upload to you.
+const BOT_CHECK = /security verification|verify you are human|checking your browser/i;
+export const isBotCheck = (text: string) => BOT_CHECK.test(text) && /cloudflare/i.test(text);
+const BOT_CHECK_REASON = 'claude.ai showed the browser AgentKit drives a Cloudflare bot check, which AgentKit does not try to get past';
 const versionOf = (text: string) => /Version\s*\n?\s*(v\d+)/.exec(text)?.[1] ?? '';
 const replacedCount = (text: string) => text.match(/\bReplaced\b/g)?.length ?? 0;
 
@@ -351,16 +356,23 @@ const replacedCount = (text: string) => text.match(/\bReplaced\b/g)?.length ?? 0
 export async function uploadNewVersion(page: UploadPage, file: string, options: UploadOptions = {}): Promise<UploadOutcome> {
   const wait = options.wait ?? sleep, log = options.log ?? (() => {});
   const stepMs = options.stepMs ?? 15_000;
-  const signedIn = async () => !onSignIn(await page.location()) && await page.has('menu');
-  if (!await until(signedIn, stepMs, wait)) {
+  // Ready is the plugin's menu on a page that is not a sign-in; a bot check ends the wait as well.
+  let blocked = false;
+  const ready = async () => {
+    if (!onSignIn(await page.location()) && await page.has('menu')) return true;
+    return blocked = isBotCheck(await page.text());
+  };
+  const botCheck = { Uploaded: false, SignInNeeded: false, Reason: BOT_CHECK_REASON } as const;
+  if (!await until(ready, stepMs, wait)) {
     if (!onSignIn(await page.location())) {
       return { Uploaded: false, SignInNeeded: false, Reason: `the plugin page (${await page.location()}) has no menu for this plugin` };
     }
     log('Sign in to claude.ai in the browser window AgentKit opened; the upload continues once you have.');
-    if (!await until(signedIn, options.signInMs ?? 300_000, wait)) {
+    if (!await until(ready, options.signInMs ?? 300_000, wait)) {
       return { Uploaded: false, SignInNeeded: true, Reason: 'claude.ai was not signed in to in the AgentKit browser window' };
     }
   }
+  if (blocked) return botCheck;
   const beforeText = await page.text();
   const before = versionOf(beforeText), replacedBefore = replacedCount(beforeText);
   await page.click('menu');
@@ -459,6 +471,11 @@ async function uploadInFirefox(input: BrowserUploadInput, browser: string): Prom
       closeError = await wire.send('browser.close').then(() => '', (error: Error) => error instanceof ConnectionClosed ? '' : error.message);
     } else await wire.send('session.end').catch(() => {});
     wire.close();
+  }
+  // A Firefox started for this upload stays under remote control until it is closed, whatever the
+  // failure, so the outcome says so.
+  if (!outcome.Uploaded && endpoint.Launched) {
+    outcome = { ...outcome, Reason: `${outcome.Reason}; the Firefox AgentKit started is still open under remote control, so close it when you are done there and open it again` };
   }
   if (closeError !== null && endpoint.WasOpen) {
     if (closeError) log(`Firefox did not close after the upload (${closeError}); it is still open under remote control, so close it and open it again.`);
