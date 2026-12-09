@@ -1,6 +1,8 @@
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { readLogFiles } from './decisions.ts';
 import { sliceField, sliceStatus } from './get-next-slice.ts';
+import { DecisionLogError, LIVE_PATH, logProblems } from './lib/decision-log.ts';
 import { resolveKitRoot } from './lib/kit-root.ts';
 import { parseOptions } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
@@ -149,7 +151,19 @@ export function designCheck(repoRoot = process.cwd(), kitRoot = resolveKitRoot(i
       for (const d of (body.match(new RegExp(`${sliceField('Depends on')}(.*)$`, 'm'))?.[1] ?? '').matchAll(/\bS?(\d+)\b/g)) if (!ids.includes(Number(d[1]))) add('UnknownDependency', file, line, `S${id} depends on S${Number(d[1])}, which is neither a slice heading nor in the Landed index`);
     }
   }
-  return { State: findings.length ? 'Failed' : 'Passed', Findings: findings, Checked: files };
+  if (existsSync(join(root, LIVE_PATH))) {
+    try {
+      const problems = logProblems(readLogFiles(root));
+      if (problems.StaleIndexLine !== null) add('DecisionIndexStale', LIVE_PATH, problems.StaleIndexLine, `${LIVE_PATH}'s ## Index does not match its entries; run node tools/decisions.ts --rotate to regenerate it`);
+      for (const d of problems.Duplicates) add('DecisionDuplicated', LIVE_PATH, 1, `'${d.Heading}' is in ${d.Paths.join(' and ')}; remove the copy from ${LIVE_PATH}`);
+    } catch (error) {
+      if (!(error instanceof DecisionLogError)) throw error;
+      add('DecisionLogUnreadable', error.Path, error.Line, error.message);
+    }
+  }
+  // The decision-log findings report and never gate (20-contract.md, Round 2026-12-09).
+  const failing = findings.some(f => !f.Check.startsWith('Decision'));
+  return { State: failing ? 'Failed' : 'Passed', Findings: findings, Checked: files };
 }
 export const designExitCode = (state: string) => state === 'Passed' ? 0 : state === 'Failed' ? 1 : 2;
 if (isMain(import.meta.url)) await main(() => {

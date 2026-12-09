@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { designCheck } from './test-design.ts';
 import { temp, put, git } from './lib/fixtures.ts';
+import { rotate } from './lib/decision-log.ts';
 import { run } from './lib/process.ts';
 
 const base: Record<string, string> = {
@@ -65,3 +66,51 @@ test('accepts Landed dependencies and ignores headings below it', () => assert.d
 test('CLI exits zero and preserves git status', () => { const root = fixture({ 'skills/next/SKILL.md': 'Run `/next`.' }); git(root, 'init', '-q'); git(root, 'add', 'AGENTS.md', 'design', 'skills', 'tools'); git(root, 'commit', '-qm', 'fixture'); put(root, 'scratch.txt', 'uncommitted'); const before = git(root, 'status', '--porcelain'); const r = child(root); assert.equal(r.code, 0, r.stderr + r.stdout); assert.equal(JSON.parse(r.stdout).State, 'Passed'); assert.equal(git(root, 'status', '--porcelain'), before); });
 test('CLI exits one with findings', () => { const r = child(fixture({ 'AGENTS.md': '`/track`\n' })); assert.equal(r.code, 1); assert.equal(JSON.parse(r.stdout).State, 'Failed'); });
 test('CLI exits two without design', () => assert.equal(child(temp()).code, 2));
+
+// S39: the decision log's index and archives, read through tools/lib/decision-log.ts.
+const LOG_HEAD = '# Decision log\n\nAppend-only. Newest at the top.\n';
+const decision = (date: string, title: string) => `### ${date} — ${title}\nContext: c\nChosen: ${title}\n`;
+function rotatedLog() {
+  const live = [LOG_HEAD, decision('2026-03-03', 'third'), decision('2026-02-02', 'second'), decision('2026-01-01', 'first')].join('\n');
+  const r = rotate({ Live: live, Archives: [] }, 120);
+  return { 'design/90-decisions.md': r.Live, ...Object.fromEntries(r.Archives.map(a => [a.Path, a.Text])) };
+}
+const decisionChecks = (r: ReturnType<typeof check>) => r.Findings.filter(f => f.Check.startsWith('Decision'));
+test('S39 a rotated log with a current index yields no decision finding', () => {
+  const files = rotatedLog(); assert.ok(Object.keys(files).some(p => p.startsWith('design/decisions/')));
+  const r = check(fixture(files)); assert.deepEqual(r.Findings, []); assert.equal(r.State, 'Passed');
+});
+test('S39.1 a stale index yields one DecisionIndexStale at the index line and State stays Passed', () => {
+  const files = rotatedLog(), live = files['design/90-decisions.md'];
+  const stale = live.replace(/^- 2026-01-01 — first.*$/m, '- 2026-01-01 — renamed by hand');
+  assert.notEqual(stale, live);
+  const r = check(fixture({ ...files, 'design/90-decisions.md': stale })), f = decisionChecks(r);
+  assert.deepEqual(f.map(x => x.Check), ['DecisionIndexStale']);
+  assert.equal(f[0].File, 'design/90-decisions.md');
+  assert.equal(f[0].Line, stale.split('\n').indexOf('## Index') + 1);
+  assert.equal(r.State, 'Passed');
+  assert.equal(child(fixture({ ...files, 'design/90-decisions.md': stale })).code, 0);
+});
+test('S39.1 an entry appended without rotating makes the index stale', () => {
+  const files = rotatedLog(), live = files['design/90-decisions.md'];
+  const appended = live.replace(/^### /m, `${decision('2026-04-04', 'fourth')}\n### `);
+  assert.deepEqual(decisionChecks(check(fixture({ ...files, 'design/90-decisions.md': appended }))).map(x => x.Check), ['DecisionIndexStale']);
+});
+test('S39.2 an entry in two files yields DecisionDuplicated naming both paths', () => {
+  const files = rotatedLog(), [archive] = Object.keys(files).filter(p => p.startsWith('design/decisions/'));
+  const copied = files['design/90-decisions.md'].replace(/^### /m, `${decision('2026-01-01', 'first')}\n### `);
+  const f = check(fixture({ ...files, 'design/90-decisions.md': copied })).Findings.filter(x => x.Check === 'DecisionDuplicated');
+  assert.equal(f.length, 1);
+  assert.equal(f[0].File, 'design/90-decisions.md');
+  assert.ok(f[0].Message.includes('design/90-decisions.md') && f[0].Message.includes(archive), f[0].Message);
+  assert.match(f[0].Message, /2026-01-01 — first/);
+});
+test('S39.3 a log with no index and nothing archived yields neither finding', () => {
+  const r = check(fixture({ 'design/90-decisions.md': [LOG_HEAD, decision('2026-01-01', 'first')].join('\n') }));
+  assert.deepEqual(decisionChecks(r), []); assert.equal(r.State, 'Passed');
+  assert.deepEqual(decisionChecks(check(fixture())), []);
+});
+test('S39 an unreadable log is reported, not thrown, and leaves State Passed', () => {
+  const r = check(fixture({ 'design/90-decisions.md': `${LOG_HEAD}\n### 2026-01-01 — open\n\`\`\`\nnever closed\n` }));
+  assert.deepEqual(decisionChecks(r).map(f => [f.Check, f.Line]), [['DecisionLogUnreadable', 6]]); assert.equal(r.State, 'Passed');
+});
