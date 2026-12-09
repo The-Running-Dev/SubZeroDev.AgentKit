@@ -22,7 +22,7 @@ const ok = <T>(Data: T): GhResult<T> => ({ Ok: true, Code: 0, Data, Stdout: JSON
 const bad: GhResult<never> = { Ok: false, Code: 1, Data: null, Stdout: '', Failure: 'Failed', Detail: 'gh exited 1. gh said: HTTP 502' };
 
 // gh answers by the call's shape; every call is recorded.
-function fakeGh(state: { pulls?: unknown; headPulls?: unknown; trees?: Record<string, string>; parents?: unknown[]; behind?: unknown; runs?: unknown; fail?: RegExp } = {}) {
+function fakeGh(state: { pulls?: unknown; headPulls?: unknown; trees?: Record<string, string>; parents?: unknown[]; behind?: unknown; behindBy?: Record<string, number>; runs?: unknown; fail?: RegExp } = {}) {
   const calls: string[][] = [];
   const trees = state.trees ?? { [merge]: 't1', [head]: 't1' };
   const gh: Gh = {
@@ -36,6 +36,8 @@ function fakeGh(state: { pulls?: unknown; headPulls?: unknown; trees?: Record<st
       if (commit) return ok({ commit: { tree: { sha: trees[commit[1]] } }, parents: state.parents ?? [{ sha: parent }] } as T);
       // Only main before the push against the head: the other way round would always read 0 (#581).
       if (path === `repos/${repository}/compare/${parent}...${head}`) return ok({ behind_by: 'behind' in state ? state.behind : 0 } as T);
+      const other = new RegExp(`^repos/${repository}/compare/([0-9a-f]{40})\.\.\.${head}$`).exec(path);
+      if (other && state.behindBy && other[1] in state.behindBy) return ok({ behind_by: state.behindBy[other[1]] } as T);
       if (args[0] === 'run') return ok((state.runs ?? [run()]) as T);
       throw new Error('unexpected gh call: ' + args.join(' '));
     },
@@ -64,6 +66,8 @@ test('S45.2 each failed condition is not verified, with its own reason', () => {
     ['a different tree', { trees: { [merge]: 't1', [head]: 't2' } }, 'TreeDiffers'],
     ['main before the push is not in the head', { behind: 2 }, 'BaseNotInHead'],
     ['the pushed commit has no parent', { parents: [] }, 'GhFailed'],
+    ['a parent is unreadable', { parents: [{ sha: parent }, {}] }, 'GhFailed'],
+    ['a merge pushed straight to main, the head first and main not in it', { parents: [{ sha: head }, { sha: parent }], behind: 2, behindBy: { [head]: 0 } }, 'BaseNotInHead'],
     ['the comparison has no distance', { behind: undefined }, 'GhFailed'],
     ['the comparison fails', { fail: /\/compare\// }, 'GhFailed'],
     ['a green run on another branch only', { runs: [{ ...run(), headBranch: 'other' }] }, 'VerifyNotSucceeded'],

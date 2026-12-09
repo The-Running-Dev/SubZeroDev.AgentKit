@@ -29,13 +29,14 @@ function failed(r: GhResult<unknown>, what: string): string {
   return `${what}: ${r.Detail || 'gh failed'}`;
 }
 
-function treeOf(gh: Gh, repository: string, sha: string): { Tree: string; Parent: string; Detail: string } {
+function treeOf(gh: Gh, repository: string, sha: string): { Tree: string; Parents: string[] | null; Detail: string } {
   const r = gh.json<{ commit?: { tree?: { sha?: unknown } }; parents?: { sha?: unknown }[] }>(['api', `repos/${repository}/commits/${sha}`], { TimeoutMs: TIMEOUT_MS });
-  if (!r.Ok) return { Tree: '', Parent: '', Detail: failed(r, `Could not read commit ${sha}`) };
+  if (!r.Ok) return { Tree: '', Parents: null, Detail: failed(r, `Could not read commit ${sha}`) };
   const tree = r.Data?.commit?.tree?.sha;
-  if (typeof tree !== 'string' || !tree) return { Tree: '', Parent: '', Detail: `Commit ${sha} has no readable tree.` };
-  const parent = Array.isArray(r.Data?.parents) ? r.Data.parents[0]?.sha : undefined;
-  return { Tree: tree, Parent: typeof parent === 'string' ? parent : '', Detail: '' };
+  if (typeof tree !== 'string' || !tree) return { Tree: '', Parents: null, Detail: `Commit ${sha} has no readable tree.` };
+  const parents = Array.isArray(r.Data?.parents) ? r.Data.parents.map(p => p?.sha) : [];
+  const readable = parents.length > 0 && parents.every(p => typeof p === 'string' && /^[0-9a-f]{40}$/i.test(p));
+  return { Tree: tree, Parents: readable ? parents as string[] : null, Detail: '' };
 }
 
 export function reusePrVerification(input: ReuseInput, gh: Gh = createGh()): ReuseResult {
@@ -70,12 +71,16 @@ export function reusePrVerification(input: ReuseInput, gh: Gh = createGh()): Reu
   // before this push is an ancestor of the head, every earlier main is too, and the tested merge is
   // the head itself. Without it, main could have changed and changed back, a commit and its revert,
   // between the head's base and the merge, and the tested tree would not be this one (#581).
-  if (!/^[0-9a-f]{40}$/i.test(pushed.Parent)) return result('GhFailed', `Commit ${input.Sha} has no readable parent.`, number, head);
-  const compare = gh.json<{ behind_by?: unknown }>(['api', `repos/${input.Repository}/compare/${pushed.Parent}...${head}`], { TimeoutMs: TIMEOUT_MS });
-  if (!compare.Ok) return result('GhFailed', failed(compare, `Could not compare ${pushed.Parent} with ${head}`), number, head);
-  if (typeof compare.Data?.behind_by !== 'number') return result('GhFailed', `The comparison of ${pushed.Parent} with ${head} has no readable distance.`, number, head);
-  if (compare.Data.behind_by !== 0) {
-    return result('BaseNotInHead', `Main before the push, ${pushed.Parent}, is not an ancestor of #${number}'s head ${head}.`, number, head);
+  // Every parent is checked, not only the first: a merge commit pushed straight to main can carry
+  // the head as its first parent and main before the push as another (#588).
+  if (!pushed.Parents) return result('GhFailed', `Commit ${input.Sha} has no readable parents.`, number, head);
+  for (const parent of pushed.Parents) {
+    const compare = gh.json<{ behind_by?: unknown }>(['api', `repos/${input.Repository}/compare/${parent}...${head}`], { TimeoutMs: TIMEOUT_MS });
+    if (!compare.Ok) return result('GhFailed', failed(compare, `Could not compare ${parent} with ${head}`), number, head);
+    if (typeof compare.Data?.behind_by !== 'number') return result('GhFailed', `The comparison of ${parent} with ${head} has no readable distance.`, number, head);
+    if (compare.Data.behind_by !== 0) {
+      return result('BaseNotInHead', `${input.Sha}'s parent ${parent} is not an ancestor of #${number}'s head ${head}.`, number, head);
+    }
   }
 
   // A run is matched by head SHA and branch, which another pull request of the same head, say against

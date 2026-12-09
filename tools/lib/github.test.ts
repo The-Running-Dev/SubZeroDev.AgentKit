@@ -87,11 +87,16 @@ const GH_CALL = new RegExp([
   String.raw`[\w$.\]]\s*(?:<[^<>()]*>\s*)?\(\s*${GH}\1\s*(?:as\s+const\s*)?[,)]`,
   String.raw`\b(?:exec|execSync|execFile|execFileSync|spawn|spawnSync)\s*\(\s*${GH}\s[^'"\x60]*\2`,
   String.raw`\b(?:const|let|var)\s+[\w$]+\s*(?::\s*[\w$]+\s*)?=\s*${GH}\3`,
-].join('|')); // each alternative closes its own quote group: \1, \2, \3
+  // gh as a branch of a ternary argument, gh with more joined on, and gh leading an argv array (#588).
+  String.raw`[?:]\s*${GH}\4\s*[,)]`,
+  String.raw`${GH}\5\s*\+`,
+  String.raw`\[\s*${GH}\6\s*,`,
+].join('|')); // each alternative closes its own quote group: \1 to \6
 
 test('the scan finds a gh call and ignores a comparison with gh', () => {
   for (const call of ["runner('gh', ['pr'])", 'spawnSync("gh", args)', 'run(`gh`, [])', "this.runner ( 'gh' )",
-    "spawnSync('gh.exe', args)", "execSync('gh pr list')", "runner('gh' as const, [])", "runner<X>('gh', [])", "const GH = 'gh'; runner(GH, args)"]) {
+    "spawnSync('gh.exe', args)", "execSync('gh pr list')", "runner('gh' as const, [])", "runner<X>('gh', [])", "const GH = 'gh'; runner(GH, args)",
+    "spawnSync(win ? 'gh.exe' : 'gh', a)", "execSync('gh pr view ' + n)", 'execSync(`gh pr view ${n}`)', "spawn('gh' + ext, a)", "const argv = ['gh', 'pr']"]) {
     assert.match(call, GH_CALL, call);
   }
   for (const other of ["command !== 'gh' ? run(command, args) : x", "if (command === 'gh') return", "runner('git', ['gh'])", "runner('ghq', [])",
