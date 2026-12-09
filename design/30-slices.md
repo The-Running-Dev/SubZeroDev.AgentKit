@@ -204,7 +204,7 @@ Acceptance:
 Out of scope: `test-design.ts` findings; rewriting any existing decision entry; a CI job or hook.
 
 ## S39 — The design check names a stale or duplicated decision index
-Status: todo
+Status: done
 Delivers: Someone running the design check learns when the decision index has fallen behind
 or an entry sits in two files, before it confuses a lookup.
 Touches: `tools/test-design.ts`, `tools/test-design.test.ts`, `design/20-contract.md`.

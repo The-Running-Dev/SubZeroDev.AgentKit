@@ -230,6 +230,28 @@ export function indexIsCurrent(files: LogFiles): boolean {
   return index.Text === renderIndex(ordered(live, archives));
 }
 
+export interface LogProblems {
+  StaleIndexLine: number | null;                     // the `## Index` heading's line, 1 when it is missing; null when current
+  Duplicates: { Heading: string; Paths: string[] }[]; // entry texts found in more than one file
+}
+// Read-only checks for the design check: never throws for a duplicate, unlike rotate.
+export function logProblems(files: LogFiles): LogProblems {
+  const { live, archives } = scanAll(files);
+  const at = live.Blocks.findIndex(isIndex);
+  const index = at >= 0 ? live.Blocks[at] : undefined;
+  const current = !index || index.Kind !== 'section' ? archives.length === 0 : index.Text === renderIndex(ordered(live, archives));
+  const paths = new Map<string, { Heading: string; Paths: string[] }>();
+  for (const file of [live, ...archives]) for (const entry of entriesIn(file)) {
+    const seen = paths.get(entry.Text) ?? { Heading: entry.Heading, Paths: [] };
+    if (!seen.Paths.includes(file.Path)) seen.Paths.push(file.Path);
+    paths.set(entry.Text, seen);
+  }
+  return {
+    StaleIndexLine: current ? null : at >= 0 ? live.Lines[at] : 1,
+    Duplicates: [...paths.values()].filter(d => d.Paths.length > 1),
+  };
+}
+
 export function findEntries(files: LogFiles, words: string): DecisionEntry[] {
   const wanted = words.toLowerCase().split(/\s+/).filter(Boolean);
   return allEntries(files).filter(e => { const h = e.Heading.toLowerCase(); return wanted.every(w => h.includes(w)); });
