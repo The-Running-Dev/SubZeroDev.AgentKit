@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SOURCE } from './build-chat-bundle.ts';
 import { chatBundleNotice, chatBundleStatus, readRecord, recordPath, settlePending, settledPending, syncedBundles } from './lib/chat-bundle-state.ts';
@@ -311,6 +312,43 @@ test('S46.2 no synced copy within the wait hands over and leaves the build pendi
   const done = confirmChatBundle({ home, now: new Date('2026-12-10T00:00:00Z') });
   assert.deepEqual(done, { Tag: 'v2026.01.03', Sha: none.Sha, UploadedAt: '2026-12-10T00:00:00.000Z', Next: 'Nothing — AgentKit now records claude.ai as having v2026.01.03.' });
   assert.throws(() => confirmChatBundle({ home }), /No build is waiting to be recorded as uploaded/);
+});
+
+test('a synced copy already there confirms at once and says no upload happened in this run (#583)', async () => {
+  const { root, home, full } = await movedOn();
+  synced(home, copyOf('v2026.01.03', full));
+  const c = clock();
+  const result = await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux', waitSeconds: DEFAULT_WAIT_SECONDS, now: c.now, sleep: c.sleep });
+  assert.equal(result.Status, 'Confirmed');
+  assert.deepEqual(c.sleeps, []);
+  assert.equal(result.Next, 'Nothing — claude.ai now has AgentKit v2026.01.03. It already did before this run, so no upload was needed.');
+  assert.equal(readRecord(home).Pending, undefined);
+});
+
+// The command itself, as a process: exit 0 and one JSON line on stdout for a hand-over, exit 1 and
+// nothing on stdout for an invalid --url. PATH loses every folder holding a clipboard tool, so the run
+// never touches the real clipboard, and --no-open keeps the browser shut (#583).
+test('the command exits 0 with one JSON line for a hand-over, and 1 with no stdout for a bad --url (#583)', () => {
+  const root = kit(), home = temp();
+  const clipboard = ['powershell.exe', 'pbcopy', 'wl-copy', 'xclip'];
+  const PATH = (process.env.PATH ?? '').split(delimiter).filter(dir => dir && !clipboard.some(tool => existsSync(join(dir, tool)))).join(delimiter);
+  const script = fileURLToPath(new URL('./publish-chat-bundle.ts', import.meta.url));
+  const command = (...args: string[]) => spawnSync(process.execPath, [script, '--kit-root', root, '--no-open', ...args],
+    { encoding: 'utf8', env: { ...process.env, PATH, HOME: home, USERPROFILE: home }, timeout: 60_000 });
+
+  const handed = command('--wait-seconds', '0');
+  assert.equal(handed.status, 0, handed.stderr);
+  const lines = handed.stdout.trimEnd().split('\n');
+  assert.equal(lines.length, 1, handed.stdout);
+  const result = JSON.parse(lines[0]);
+  assert.deepEqual([result.Status, result.Tag, result.Opened, result.Copied], ['HandedOver', 'v2026.01.02', false, false]);
+  assert.match(result.Next, /--uploaded$/);
+  assert.equal(readRecord(home).Pending?.Tag, 'v2026.01.02');
+
+  const refused = command('--wait-seconds', '0', '--url', 'https://example.com/');
+  assert.equal(refused.status, 1);
+  assert.equal(refused.stdout, '');
+  assert.match(refused.stderr, /--url must be a https:\/\/claude\.ai\/ page/);
 });
 
 test('S46.3 a synced copy carrying a different SHA does not confirm the run', async () => {

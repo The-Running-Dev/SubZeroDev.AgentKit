@@ -97,10 +97,13 @@ export async function publishChatBundle(input: PublishInput): Promise<PublishRes
   log(wait > 0 ? `${steps} AgentKit watches for claude.ai's synced copy for up to ${minutes(wait)} and records the upload when it appears.` : steps);
   const result = { Tag: bundle.Tag, Sha: bundle.Sha, SkillArchive: bundle.SkillArchive, Url: url, Copied: copied, Opened: opened };
   const deadline = now().getTime() + wait * 1000;
-  while (wait > 0) {
+  for (let polls = 0; wait > 0; polls++) {
     // Only this build's own copy confirms it: another commit's copy is evidence of nothing here.
     if (settledPending(input.home)?.Sha === bundle.Sha && settlePending(input.home, now().toISOString())) {
-      return { ...result, Status: 'Confirmed', Next: `Nothing — claude.ai now has AgentKit ${bundle.Tag}.` };
+      // Seen before the first sleep, the copy was there before the hand-over: claude.ai already had
+      // this commit, and nothing was uploaded in this run (#583).
+      const before = polls === 0 ? ` It already did before this run, so no upload was needed.` : '';
+      return { ...result, Status: 'Confirmed', Next: `Nothing — claude.ai now has AgentKit ${bundle.Tag}.${before}` };
     }
     const left = deadline - now().getTime();
     if (left <= 0) break;
