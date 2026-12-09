@@ -94,13 +94,15 @@ surface is `git show v2026.09.24:design/20-contract.md`.
 | `decisions.ts` | one of `--rotate`, `--show <words>`, `--since <YYYY-MM-DD>`; `[--repo-root --limit]` | `--rotate`: `State` Rotated / Unchanged / Refused with `Moved`, `Written` (paths) and `Refusal` (`Code`, `Path`, `Line`, `Message`); moves the oldest entries of `design/90-decisions.md` into `design/decisions/` and rewrites its `## Index`; exit 0, 1 when Refused. `--show`, `--since`: `State` Found / NotFound with `Entries`, read-only; exit 1 when NotFound |
 | `adopt-project.ts` | `--plan`, `[--repo-root --brief --design --contract]` | Writes the prepared plan and the missing design documents into a repository on a feature branch, then ensures its project files; `State` Publish with `Branch`, `Written`, `Project`, `Detail`. Throws on the default branch, a plan without unique `## S<n>` headings, or an occupied or divergent `design/`; never overwrites |
 | `build-chat-bundle.ts` | `--out-dir`, `[--kit-root --force]` | Builds the `agentkit-chat` skill folder and plugin and their `.skill` and `-plugin.zip` archives, with `Tag`, `Sha`, `Commands`, `Plugin`, `Skill`, `SkillArchive`, `PluginArchive`, `DescriptionLength` |
-| `publish-chat-bundle.ts` | `[--kit-root --url --browser --manual --no-open --check --uploaded]` | `--check`: the chat-bundle status, read-only. `--uploaded`: records the pending build as uploaded. `--manual` / `--no-open`: builds and hands the upload over. Otherwise builds, uploads through the browser within `totalMs`, and on failure hands over and watches; `Uploaded` with `By` or `Next`; exit 1 when not uploaded |
+| `publish-chat-bundle.ts` | `[--kit-root --url --wait-seconds --no-open --manual --check --uploaded]` | `--check`: the chat-bundle status, read-only. `--uploaded`: records the pending build as uploaded. Otherwise builds, copies the archive path, opens the plugin page unless `--no-open`, prints the steps to stderr and watches the synced copy for `--wait-seconds` (600); `Status` Confirmed / HandedOver with `Next`. `--manual` is accepted and ignored; exit 0, 1 when the build or `--url` fails |
 | `publish-release.ts` | `[--repo-root --default-branch --repository --workflow --allowed-signers --out-dir --dry-run --skip-unready]` | `State` Released / DryRun / Refused / Skipped / Failed / TagPushed with `Refusal`, `Tag`, `PreviousTag`, `HeadSha`, `Signature`, `Archive`, `Checksum`, `Sha256`, `Pushed`, `ReleaseUrl`, `TagRemoved`; refuses unless `main` is clean, equals `origin/main` and `verify` passed on HEAD; signs the tag with SSH and keeps it only if it verifies against `.github/allowed_signers`; `--dry-run` stops before the push; `--skip-unready` (the release after each `verify` run on `main`) reports the not-ready refusals — head already tagged, head not `origin/main`, `verify` not run or pending — as `Skipped`; exit 0 / 1 / 2 (TagPushed) |
 | `memorykit.ts` | `--action`, `[--project --namespace --kind --content --reason --evidence --statement --accept --id --expected-revision --verification --text --limit --include-candidates --max-bytes --host --hook --filter-kind --cursor --preview-chars --select]` | Project memories through MemoryKit's CLI: `remember` / `recall` / `show` / `correct` / `accept` / `context`, plus an interactive browse flow: `capabilities` (installed version and whether `browse` is supported / unsupported / unknown, from `setup --help`), `browse` (one bounded page of summaries, each with a preview of at most 256 characters that is unfenced untrusted data, candidate previews only with `--include-candidates`) and `select` (`--select <id>@<revision>`, the only step that inserts text: each id is re-read and inserted only if still this project's, active, unsuperseded, accepted and at that revision, else listed in `Rejected`). Browse and select are never run by a hook; an authorization or provider failure is reported as it is with no fallback read, and only an unknown `browse` command is `BrowseUnsupported`. `State` Persisted / Replayed / Unchanged / Found / Context / Omitted / Empty / Capabilities / Browsed / Selected / Rejected / Failed / NotConfigured; exit 0 / 1 (Failed) / 2 (NotConfigured). With `--hook` it reads the host's event on stdin: `context` (SessionStart) prints only `hookSpecificOutput.additionalContext` JSON or nothing; `checkpoint` (PreCompact, hook only) records the transcript's last assistant message as a candidate `handoff` and prints nothing; a failure (including an unreadable transcript, `TranscriptUnavailable`) is stderr and exit 1, never exit 2; without a config it does nothing and writes nothing; otherwise every run appends one line to `memorykit.log` beside the config |
 | `model-profile.ts` | `[--profile --provider --model --effort --list --set-override --clear-override --verify-active]` | Resolves a task profile from `policy/model-profiles.json` and the user's overrides to a model and effort per provider, and checks it against what the host would use (Claude Code's user and managed model settings, the Codex model cache): `Validation` verified / unverified / refused; never substitutes a fallback. `--list`, `--set-override`, `--clear-override` and `--verify-active` (the executing transcript's active model against the request — the subagent's own when one is running it) are mutually exclusive; exit 1 when any provider is refused |
 | `conversation.ts` | `--archive-root`, `--request-file` | Fork / attach / return of a conversation branch in a private Notes archive: `State` Forked / Attached / Returned with `BranchId`, `Revision`, `Manifest`, `Note`, `Sources`, `Packet`, `Persistence` |
 | `conversation-host.ts` | `--archive-root`, `--request-file`; see the script | Prepares, dispatches, reconciles and records a native-chat operation for a branch, keeping its receipts in the archive (`90-decisions.md`, 2026-10-27) |
 | `conversation-memory.ts` | `--archive-root`, `--request-file`, `[--project --namespace]` | `propose` writes a review of a branch's attributed statements beside the archive (`State` Proposed); `store` submits the selected ones through MemoryKit as candidates (`State` Stored / Failed / NotConfigured); exit 0 / 1 (Failed) / 2 (NotConfigured) |
+| `test-runner.ts` | see § *Round 2026-12-09 — parallel accounted tests* | Runs each test file as its own process, in parallel, and passes only when every listed file reported a test and none failed, crashed or timed out; a line per file not passed, then the totals; `--changed` runs only the files a change can affect; exit 0 / 1 / 2 (bad argument) |
+| `reuse-pr-verification.ts` | `--repository`, `--sha`, `[--github-output]` | `Verified`, `PullRequest`, `HeadSha`, `Reason`, `Detail`: whether a push to main may skip the Node matrix because its one merged pull request's head has the same tree and a successful `pull_request` verify run; appends `verified=` to `--github-output`; exit 0, 2 on a bad argument |
 | `measure-session.ts` | `[--project --transcript-path --session-id --idle-threshold-minutes --detail --human --hook]` | Per-session cost report; `--hook` appends a row on `SessionEnd` |
 
 `RepoAliases.ps1` is gone; there is no by-hand wrapper.
@@ -132,8 +134,8 @@ private Notes archive the user names, outside the repository (`90-decisions.md`,
 
 ## Round 2026-12-09 — rolling decision log and self-confirming upload
 
-Specified here and not yet built; `design/10-design.md` § *Round 2026-12-09* is the design. Until
-the slices land, the tables above describe the shipped surface.
+Built by S37–S41; `design/10-design.md` § *Round 2026-12-09* is the design. S46 (the next round)
+removed `tools/lib/claude-browser.ts`: the chat-bundle upload below is superseded there.
 
 ### Invariants
 
@@ -150,12 +152,10 @@ the slices land, the tables above describe the shipped surface.
   to the live file only, as now. Maintained by the skills' text, checked by
   `test-shared-contract.test.ts`.
 - **An archive file other than the newest is never written again.** Maintained by `rotate`.
-- **A chat-bundle build is recorded as uploaded only on evidence**: a "Replaced" notice or version
-  change the driver saw on the page after this run took its baseline, a synced copy carrying the
-  build's SHA, or the user's `--uploaded`. Maintained by `tools/lib/claude-browser.ts` and
-  `tools/lib/chat-bundle-state.ts`.
-- **The automated upload never runs longer than `totalMs` after the page is ready.** The sign-in
-  wait and the hand-over watch are outside it. Maintained by `uploadNewVersion`.
+- ~~A chat-bundle build is recorded as uploaded only on evidence, including what the driver saw on
+  the page.~~ Replaced by the next round's invariant (S46).
+- ~~The automated upload never runs longer than `totalMs` after the page is ready.~~ Removed with
+  `tools/lib/claude-browser.ts` (S46).
 - **A status read never writes the record.** Maintained by `chatBundleStatus`.
 
 ### Public surface
@@ -220,7 +220,8 @@ Exactly one of `--rotate`, `--show` and `--since`. `--show` and `--since` are re
 `DecisionLogUnreadable` (a `DecisionLogError`'s path and line) to `Findings`; none changes `State`
 from Passed, since `test-design.ts` reports and never gates (`90-decisions.md`, 2026-12-09 — S39).
 
-`tools/lib/claude-browser.ts`, changes only:
+`tools/lib/claude-browser.ts`, changes only (the module was removed by S46; this is the record of
+what S40 built):
 
 ```ts
 export interface UploadOptions {
@@ -317,8 +318,6 @@ Files order by name, the `-<n>` suffix numerically, oldest file first.
 | `decision-log.ts` | `DecisionLogError` `Duplicated` | An entry's text appears in two files (an interrupted rotation) | no | `decisions.ts` refuses; the copy in the live file is removed by hand and `--rotate` run again |
 | `decisions.ts` | exit 1, `NotFound` | No entry matches `--show` or `--since` | — | The decision is treated as not recorded |
 | `decisions.ts` | a file-system error | A write or rename fails | yes | Rerun `--rotate`; the temporary files are replaced, and a half-finished rename is caught as `Duplicated` |
-| `claude-browser.ts` | `Uploaded: false` with `Step` | Any automated step fails, or `totalMs` runs out | no, within the run | `publish-chat-bundle.ts` hands over and watches |
-| `claude-browser.ts` | `Confirmed: false` | `watchMs` runs out, the window closes, or the connection drops | no | The build stays pending; the run exits 1 with the reason and the `--uploaded` step |
 | `chat-bundle-state.ts` | none | an unreadable synced copy counts as absent | — | — |
 
 ### Unresolved
@@ -329,9 +328,8 @@ Files order by name, the `-<n>` suffix numerically, oldest file first.
 
 ## Round 2026-12-09 — parallel accounted tests, hand-guided upload, one gh adapter
 
-This section is specified here and not yet built. `design/10-design.md` § *Round 2026-12-09 — a
-parallel, self-counting test run* is the design. Until the slices land, the tables above and the
-previous round describe the shipped surface. Where this section conflicts with the previous round on
+Built by S42–S46. `design/10-design.md` § *Round 2026-12-09 — a parallel, self-counting test run*
+is the design; the entries in `90-decisions.md` named below record where the build departed from it. Where this section conflicts with the previous round on
 the chat-bundle upload, this section wins.
 
 ### Invariants
@@ -368,7 +366,7 @@ the chat-bundle upload, this section wins.
 
 ```ts
 export const SERIAL_MARKER = '// test-runner: serial'; // within a file's first five lines
-export const FILE_TIMEOUT_MS = 300_000;
+export const FILE_TIMEOUT_MS = 900_000; // `90-decisions.md`, 2026-12-09 — S42
 export type FileOutcome = 'passed' | 'failed' | 'empty' | 'crashed' | 'timed-out';
 export interface TestFile { Path: string; Serial: boolean }
 export interface RunPlan { Parallel: string[]; Serial: string[]; Concurrency: number; FileTimeoutMs: number }
@@ -389,22 +387,28 @@ export function formatVerdict(verdict: RunVerdict): string; // a line per file n
 ```
 
 A listed file with no `end` event is `crashed`. An `end` event for a file that was not listed is
-ignored.
+ignored. The runner starts each file as `node <file>` with its own reporters and, at the limit, ends
+the file's whole process tree (`90-decisions.md`, 2026-12-09 — S42).
 
 `tools/lib/test-selection.ts` — pure:
 
 ```ts
-export const SELECT_ALL_PATHS: readonly string[]; // package.json, package-lock.json, tsconfig.json,
-                                                   // tools/test-runner.ts, tools/lib/test-run.ts, tools/lib/test-selection.ts
+export const SELECT_ALL_PATHS: readonly string[]; // package.json, package-lock.json, tsconfig.json, tools/package.json,
+                                                   // tools/test-runner.ts, tools/lib/test-run.ts, tools/lib/test-reporter.ts,
+                                                   // tools/lib/test-selection.ts
 export interface SelectionInput {
   TestFiles: string[];                  // repo-relative, forward slashes
   Sources: ReadonlyMap<string, string>; // every .ts file under tools/: path → text
   Changed: string[] | null;             // null when the diff could not be read
 }
 export type Selection = { All: true; Reason: string } | { All: false; Files: string[] }; // Files sorted
-export function importsOf(path: string, text: string): string[]; // relative specifiers, resolved repo-relative
+export function importsOf(path: string, text: string): string[]; // relative specifiers of static imports, `import()`
+                                                                 // and `new URL(…, import.meta.url)`, resolved repo-relative
 export function selectTests(input: SelectionInput): Selection;
 ```
+
+A test is also selected when its text names a changed path, or a folder holding one at least two
+levels deep with its trailing slash (`90-decisions.md`, 2026-12-09 — S43).
 
 `tools/test-runner.ts`:
 
@@ -442,9 +446,12 @@ It prints the `ReuseResult` as JSON and appends `verified=true` or `verified=fal
 `--github-output`. It exits 0 whether or not the commit is verified, and 2 on a bad argument.
 
 `.github/workflows/verify.yml`: a `reuse` job runs only on `push`. It needs `contents: read`,
-`actions: read` and `pull-requests: read`, and it writes the output `verified`. The `node` job needs
-`reuse` and runs when the event is `pull_request` or `verified` is not `true`. Its `node / Result`
-check, which the ruleset requires on pull requests, is unchanged.
+`actions: read` and `pull-requests: read`, and it writes the output `verified`. The job and its proof
+step are both `continue-on-error`, so a failure leaves `verified` unset. The `node` job needs
+`reuse` and has
+`if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.reuse.outputs.verified != 'true') }}`.
+Only a pull request with `merged_at` counts toward the proof (`90-decisions.md`, 2026-12-09 — S45).
+Its `node / Result` check, which the ruleset requires on pull requests, is unchanged.
 
 `tools/lib/github.ts`:
 
@@ -467,7 +474,10 @@ export function classifyFailure(found: boolean, code: number | null, timedOut: b
 ```
 
 `wait-pull-request-check.ts` loses `ghJson`, `ghText`, `ghFailure` and `ghDetail`. Every exported
-function of the gh callers keeps its result shape and failure names.
+function of the gh callers keeps its result shape and failure names. `classifyFailure` reports exit 4
+with unrecognised wording as `AuthRequired`; `ghEnvironment` drops an `AGENT_ENV` name whatever its
+case; the callers map failures to their refusals by exit code and failure, as before
+(`90-decisions.md`, 2026-12-09 — S44).
 
 `tools/publish-chat-bundle.ts`:
 
@@ -482,6 +492,7 @@ export const DEFAULT_WAIT_SECONDS = 600;
 export interface PublishInput {
   kitRoot: string; home: string; url?: string; open?: boolean; waitSeconds?: number;
   runner?: Runner; platform?: NodeJS.Platform; now?: () => Date; sleep?: (ms: number) => Promise<void>;
+  log?: (line: string) => void; // the steps; the command writes them to stderr
 }
 export interface PublishResult {
   Tag: string; Sha: string; SkillArchive: string; Url: string;
@@ -489,7 +500,11 @@ export interface PublishResult {
 }
 export function publishChatBundle(input: PublishInput): Promise<PublishResult>;
 export function confirmChatBundle(input: { home: string; now?: Date }): { Tag: string; Sha: string; UploadedAt: string; Next: string }; // unchanged
+export function runCli(args: string[], base: Omit<PublishInput, 'kitRoot' | 'url' | 'open' | 'waitSeconds'>, out?: (value: object) => void): Promise<void>;
 ```
+
+The watch checks for a synced copy every 5 seconds, its last sleep cut to what is left of
+`--wait-seconds` (`90-decisions.md`, 2026-12-09 — S46).
 
 - Exit 0 on `Confirmed` or `HandedOver`, and 1 on a build or URL failure.
 - `--manual` is accepted and ignored. `--browser` fails as an unknown option.
@@ -525,6 +540,7 @@ No other file is added. The test runner, the selection and the reuse proof persi
   the matrix.~~ Settled by S42: it does not on Node 26, so the runner starts each file itself as
   `node <file>` with its own reporters and ends the whole process tree at the limit. The surface
   above is unchanged.
-- The final list of serial test files.
+- ~~The final list of serial test files.~~ Settled by S42: none. The slow files run in parallel under
+  the 900 s limit.
 - How long claude.ai takes to sync a new version back, and so whether 600 seconds catches most
   uploads.
