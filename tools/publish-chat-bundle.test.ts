@@ -1,14 +1,30 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { SOURCE } from './build-chat-bundle.ts';
 import { chatBundleNotice, chatBundleStatus, readRecord, recordPath, settlePending, settledPending, syncedBundles } from './lib/chat-bundle-state.ts';
 import { run } from './lib/process.ts';
 import type { ProcessOptions, Runner } from './lib/process.ts';
-import type { BrowserUploadInput } from './lib/claude-browser.ts';
-import { DEFAULT_URL, WATCHING, confirmChatBundle, copyToClipboard, openUrl, publishChatBundle, uploadChatBundle } from './publish-chat-bundle.ts';
+import * as publisher from './publish-chat-bundle.ts';
+import { DEFAULT_URL, DEFAULT_WAIT_SECONDS, confirmChatBundle, copyToClipboard, openUrl, publishChatBundle, runCli } from './publish-chat-bundle.ts';
+import type { PublishInput } from './publish-chat-bundle.ts';
 import { git, put, repo, temp } from './lib/fixtures.ts';
+
+// A publish run that does not watch, unless the test asks it to.
+const publish = (input: PublishInput) => publishChatBundle({ waitSeconds: 0, ...input });
+
+// A clock the watch's sleeps advance; onSleep runs after each sleep, as the user's upload would.
+function clock(onSleep: (count: number) => void = () => {}) {
+  let at = Date.parse('2026-12-09T00:00:00Z');
+  const sleeps: number[] = [];
+  return {
+    sleeps,
+    now: () => new Date(at),
+    sleep: async (ms: number) => { sleeps.push(ms); at += ms; onSleep(sleeps.length); },
+  };
+}
 
 function kit() {
   const root = repo();
@@ -39,9 +55,9 @@ function synced(home: string, text: string) {
   put(home, '.claude/skills/synced/account_1/agentkit-chat/SKILL.md', text);
 }
 
-test('builds into its own state folder, records the build as pending, copies the path and opens the plugin page', () => {
+test('builds into its own state folder, records the build as pending, copies the path and opens the plugin page', async () => {
   const root = kit(), home = temp(), { calls, runner } = recorder();
-  const result = publishChatBundle({ kitRoot: root, home, runner, platform: 'win32', now: new Date('2026-12-01T00:00:00Z') });
+  const result = await publish({ kitRoot: root, home, runner, platform: 'win32', now: () => new Date('2026-12-01T00:00:00Z') });
   assert.equal(result.Tag, 'v2026.01.02');
   assert.equal(result.SkillArchive, join(home, '.agent-kit-state', 'chat-bundle', 'agentkit-chat.skill'));
   assert.ok(existsSync(result.SkillArchive));
@@ -57,28 +73,28 @@ test('builds into its own state folder, records the build as pending, copies the
   // Handed over is not uploaded: the build is only pending until an upload of it is confirmed.
   assert.deepEqual(readRecord(home), { Url: DEFAULT_URL, Pending: { Tag: 'v2026.01.02', Sha: result.Sha, SkillArchive: result.SkillArchive, BuiltAt: '2026-12-01T00:00:00.000Z' } });
   // A second run replaces the previous build without --force: the folder is the tool's own.
-  assert.equal(publishChatBundle({ kitRoot: root, home, runner, platform: 'win32' }).Sha, result.Sha);
+  assert.equal((await publish({ kitRoot: root, home, runner, platform: 'win32' })).Sha, result.Sha);
 });
 
-test('remembers a plugin page URL and refuses one that is not on claude.ai', () => {
+test('remembers a plugin page URL and refuses one that is not on claude.ai', async () => {
   const root = kit(), home = temp(), { calls, runner } = recorder();
   const url = 'https://claude.ai/plugins/id/plugin_123';
-  publishChatBundle({ kitRoot: root, home, runner, url, open: false, platform: 'darwin' });
+  await publish({ kitRoot: root, home, runner, url, open: false, platform: 'darwin' });
   assert.deepEqual(calls.map(c => c.command), ['pbcopy']);
-  assert.equal(publishChatBundle({ kitRoot: root, home, runner, platform: 'linux' }).Url, url);
-  assert.throws(() => publishChatBundle({ kitRoot: root, home, runner, url: 'https://example.com/upload' }), /must be a https:\/\/claude\.ai\/ page/);
+  assert.equal((await publish({ kitRoot: root, home, runner, platform: 'linux' })).Url, url);
+  await assert.rejects(publish({ kitRoot: root, home, runner, url: 'https://example.com/upload' }), /must be a https:\/\/claude\.ai\/ page/);
 });
 
-test('reports a clipboard or browser failure with the path instead of failing', () => {
+test('reports a clipboard or browser failure with the path instead of failing', async () => {
   const { runner } = recorder(1);
-  const result = publishChatBundle({ kitRoot: kit(), home: temp(), runner, platform: 'linux' });
+  const result = await publish({ kitRoot: kit(), home: temp(), runner, platform: 'linux' });
   assert.equal(result.Copied, false);
   assert.equal(result.Opened, false);
   assert.match(result.Next, new RegExp(`copy the path yourself: ${result.SkillArchive.replace(/[\\.]/g, '\\$&')}`));
   assert.match(result.Next, /^Open https:\/\/claude\.ai\//);
 });
 
-test('uses each platform\'s clipboard and opener', () => {
+test('uses each platform\'s clipboard and opener', async () => {
   const { calls, runner } = recorder(1);
   assert.equal(copyToClipboard('x', runner, 'linux'), false);
   assert.equal(openUrl('https://claude.ai/', runner, 'darwin'), false);
@@ -86,15 +102,15 @@ test('uses each platform\'s clipboard and opener', () => {
   assert.equal(calls[0].options?.input, 'x');
 });
 
-test('stays silent when claude.ai was never published to', () => {
+test('stays silent when claude.ai was never published to', async () => {
   const root = kit(), home = temp();
   assert.deepEqual(chatBundleStatus(root, home), { Known: false, Current: true, Published: null, Pending: null, Installed: '', Changed: [] });
   assert.equal(chatBundleNotice(root, home), '');
 });
 
-test('a bundle is current until a bundled file changes, and other changes do not count', () => {
+test('a bundle is current until a bundled file changes, and other changes do not count', async () => {
   const root = kit(), home = temp();
-  publishChatBundle({ kitRoot: root, home, runner: recorder().runner, platform: 'linux' });
+  await publish({ kitRoot: root, home, runner: recorder().runner, platform: 'linux' });
   confirmChatBundle({ home });
   put(root, 'tools/other.ts', '// changed, still not bundled\n');
   git(root, 'commit', '-qam', 'tools only');
@@ -116,7 +132,7 @@ test('a bundle is current until a bundled file changes, and other changes do not
   assert.match(notice, /do not stop for this/);
 });
 
-test('reads the synced claude.ai copy, old and new wording and folder name, and only the one from this kit', () => {
+test('reads the synced claude.ai copy, old and new wording and folder name, and only the one from this kit', async () => {
   const root = kit(), home = temp(), head = git(root, 'rev-parse', '--short', 'HEAD');
   put(home, '.claude/skills/synced/account_1/agentkit/SKILL.md', `---\nname: agentkit\n---\n\nInstalled from \`v2026.01.02\` (\`${head}\`), source\n<${SOURCE}>.\n`);
   put(home, '.claude/skills/synced/account_2/agentkit-chat/SKILL.md', `Built from \`v1\` (\`${head}\`), source <https://example.com/other>.\n`);
@@ -124,95 +140,22 @@ test('reads the synced claude.ai copy, old and new wording and folder name, and 
   assert.equal(chatBundleStatus(root, home).Current, true);
 });
 
-test('a synced copy from an unknown commit is out of date, and a confirmed current upload outranks it', () => {
+test('a synced copy from an unknown commit is out of date, and a confirmed current upload outranks it', async () => {
   const root = kit(), home = temp();
   synced(home, `Built from \`v2025.01.01\` (\`abcdef1\`), source <${SOURCE}>.\n`);
   const stale = chatBundleStatus(root, home);
   assert.equal(stale.Current, false);
   assert.match(stale.Changed[0], /commit abcdef1 is not in/);
-  publishChatBundle({ kitRoot: root, home, runner: recorder().runner, platform: 'linux' });
+  await publish({ kitRoot: root, home, runner: recorder().runner, platform: 'linux' });
   assert.equal(chatBundleStatus(root, home).Current, false, 'a hand-over alone is not an upload');
   confirmChatBundle({ home });
   assert.equal(chatBundleStatus(root, home).Current, true);
   assert.equal(JSON.parse(readFileSync(join(home, '.agent-kit-state', 'chat-bundle.json'), 'utf8')).Tag, 'v2026.01.02');
 });
 
-test('uploads the built bundle in the browser and reports the new version', async () => {
-  const root = kit(), home = temp(), { calls, runner } = recorder(), seen: BrowserUploadInput[] = [];
-  const result = await uploadChatBundle({
-    kitRoot: root, home, runner, platform: 'win32', browser: 'C:\ff\firefox.exe',
-    upload: async input => { seen.push(input); return { Uploaded: true, Version: 'v7', By: 'automation', Browser: 'firefox.exe', PageOpen: false }; },
-  });
-  assert.equal(result.Uploaded, true);
-  assert.match(result.Next, /^Nothing — claude\.ai now has AgentKit v2026\.01\.02 as v7\.$/);
-  assert.deepEqual(seen.map(input => [input.url, input.file, input.plugin, input.browser]), [[DEFAULT_URL, result.SkillArchive, 'agentkit-chat', 'C:\ff\firefox.exe']]);
-  assert.equal(seen[0].chromiumProfile, join(home, '.agent-kit-state', 'claude-browser'));
-  assert.deepEqual(calls, [], 'nothing is copied or opened when the upload finishes');
-});
-
-test('falls back to the hand-over when the upload does not finish, without a second tab when the page is open', async () => {
-  const root = kit(), home = temp(), { calls, runner } = recorder();
-  const result = await uploadChatBundle({
-    kitRoot: root, home, runner, platform: 'win32',
-    upload: async () => ({ Uploaded: false, Reason: 'claude.ai was not signed in to in the AgentKit browser window', SignInNeeded: true, Step: 'sign-in', Baseline: null, Browser: 'msedge.exe', PageOpen: true }),
-  });
-  assert.equal(result.Uploaded, false);
-  assert.match(result.Next, /^The upload did not finish: claude\.ai was not signed in to/);
-  assert.match(result.Next, /sign in to claude\.ai in the AgentKit browser window and run this command again/);
-  assert.deepEqual(calls.map(c => c.command), ['powershell.exe'], 'the path is copied; the open page is reused');
-
-  const closed = recorder();
-  await uploadChatBundle({ kitRoot: root, home, runner: closed.runner, platform: 'win32',
-    upload: async () => ({ Uploaded: false, Reason: 'no browser', SignInNeeded: false, Step: 'page', Baseline: null, Browser: '', PageOpen: false }) });
-  assert.deepEqual(closed.calls.map(c => c.command), ['powershell.exe', 'rundll32.exe']);
-});
-
-test('replaces the remembered plugin-list URL from before the upload was automated', async () => {
+test('a build that was only handed over, with no upload confirmed, is not current', async () => {
   const root = kit(), home = temp();
-  publishChatBundle({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux' });
-  const record = join(home, '.agent-kit-state', 'chat-bundle.json');
-  writeFileSync(record, JSON.stringify({ ...readRecord(home), Url: 'https://claude.ai/customize/plugins' }));
-  const urls: string[] = [];
-  await uploadChatBundle({ kitRoot: root, home, runner: recorder().runner, platform: 'linux',
-    upload: async input => { urls.push(input.url); return { Uploaded: true, Version: '', By: 'automation', Browser: 'firefox', PageOpen: false }; } });
-  assert.deepEqual(urls, [DEFAULT_URL]);
-  assert.equal(readRecord(home).Url, DEFAULT_URL);
-});
-
-test('a failed upload keeps the confirmed version, and the notice offers to record a manual upload', async () => {
-  const root = kit(), home = temp(), first = new Date('2026-12-01T00:00:00Z');
-  const uploaded = await uploadChatBundle({ kitRoot: root, home, runner: recorder().runner, platform: 'linux', now: first,
-    upload: async () => ({ Uploaded: true, Version: 'v1', By: 'automation', Browser: 'firefox', PageOpen: false }) });
-  assert.deepEqual(readRecord(home), { Tag: 'v2026.01.02', Sha: uploaded.Sha, SkillArchive: uploaded.SkillArchive, BuiltAt: first.toISOString(), UploadedAt: first.toISOString(), Url: DEFAULT_URL });
-
-  put(root, 'skills/alpha/SKILL.md', '---\nname: alpha\ndescription: Alpha command\n---\n\nNew body.\n');
-  git(root, 'commit', '-qam', 'skill change');
-  git(root, 'tag', 'v2026.01.03');
-  const failed = await uploadChatBundle({ kitRoot: root, home, runner: recorder().runner, platform: 'linux', open: false,
-    upload: async () => ({ Uploaded: false, Reason: 'no such frame', SignInNeeded: false, Step: 'confirm', Baseline: null, Browser: 'firefox', PageOpen: false }) });
-  assert.equal(failed.Uploaded, false);
-  const record = readRecord(home);
-  assert.equal(record.Tag, 'v2026.01.02', 'the failed build is not recorded as what claude.ai has');
-  assert.equal(record.Pending?.Tag, 'v2026.01.03');
-  const status = chatBundleStatus(root, home);
-  assert.equal(status.Current, false);
-  assert.equal(status.Published?.Tag, 'v2026.01.02');
-  assert.deepEqual(status.Pending, { Tag: 'v2026.01.03', Sha: failed.Sha });
-  const notice = chatBundleNotice(root, home);
-  assert.match(notice, /claude\.ai has AgentKit v2026\.01\.02/);
-  assert.match(notice, /AgentKit v2026\.01\.03 \([0-9a-f]+\) was built for upload, but the upload was not confirmed\. If it is on claude\.ai, record that: node ".*" --uploaded/);
-
-  // Confirming promotes the pending build and clears it; a second confirmation has nothing to promote.
-  const done = confirmChatBundle({ home, now: new Date('2026-12-02T00:00:00Z') });
-  assert.deepEqual(done, { Tag: 'v2026.01.03', Sha: failed.Sha, UploadedAt: '2026-12-02T00:00:00.000Z', Next: 'Nothing — AgentKit now records claude.ai as having v2026.01.03.' });
-  assert.equal(readRecord(home).Pending, undefined);
-  assert.equal(chatBundleStatus(root, home).Current, true);
-  assert.throws(() => confirmChatBundle({ home }), /No build is waiting to be recorded as uploaded/);
-});
-
-test('a build that was only handed over, with no upload confirmed, is not current', () => {
-  const root = kit(), home = temp();
-  publishChatBundle({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux' });
+  await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux' });
   const status = chatBundleStatus(root, home);
   assert.deepEqual([status.Known, status.Current, status.Published], [true, false, null]);
   const notice = chatBundleNotice(root, home);
@@ -221,60 +164,17 @@ test('a build that was only handed over, with no upload confirmed, is not curren
   assert.match(notice, /Publish the new version: node ".*\/tools\/publish-chat-bundle\.ts"/);
 });
 
-test('a failed upload is handed over in the same window and watched, and a confirmed watch is recorded (S40.4)', async () => {
-  const root = kit(), home = temp(), { calls, runner } = recorder(), lines: string[] = [];
-  const at = new Date('2026-12-09T00:00:00Z');
-  let pendingDuringWatch: string | undefined;
-  const result = await uploadChatBundle({
-    kitRoot: root, home, runner, platform: 'win32', now: at, log: line => lines.push(line),
-    upload: async input => {
-      input.handOver?.('the upload dialog did not accept the file');
-      pendingDuringWatch = readRecord(home).Pending?.Tag;
-      return { Uploaded: true, Version: 'v9', By: 'hand-over', Browser: 'firefox.exe', PageOpen: false };
-    },
-  });
-  assert.equal(pendingDuringWatch, 'v2026.01.02', 'the build is pending while the watch runs');
-  assert.equal(lines.length, 1);
-  assert.match(lines[0], /^The upload did not finish: the upload dialog did not accept the file\. In the browser window AgentKit opened on the plugin page/);
-  assert.ok(lines[0].endsWith(WATCHING), lines[0]);
-  assert.doesNotMatch(lines[0], /--uploaded/);
-  assert.deepEqual(calls.map(c => c.command), ['powershell.exe'], 'the path is copied; no second page is opened');
-  assert.equal(result.Uploaded, true);
-  assert.ok(result.Uploaded && result.By === 'hand-over' && result.Version === 'v9');
-  const record = readRecord(home);
-  assert.deepEqual([record.Tag, record.UploadedAt, record.Pending], ['v2026.01.02', at.toISOString(), undefined]);
-  assert.equal(chatBundleStatus(root, home).Current, true);
-});
-
-test('a hand-over watch that fails leaves the build pending and falls back to --uploaded (S40.4)', async () => {
-  const root = kit(), home = temp(), lines: string[] = [];
-  const result = await uploadChatBundle({
-    kitRoot: root, home, runner: recorder().runner, platform: 'linux', open: false, log: line => lines.push(line),
-    upload: async input => {
-      input.handOver?.('the upload dialog did not accept the file');
-      return { Uploaded: false, Reason: 'the upload dialog did not accept the file; then claude.ai showed no new version in the 15 minutes AgentKit watched the window',
-        SignInNeeded: false, Step: 'file', Baseline: { Version: 'v8', Replaced: 0 }, Browser: 'firefox', PageOpen: false };
-    },
-  });
-  assert.ok(lines[0].endsWith(WATCHING));
-  assert.equal(result.Uploaded, false);
-  assert.match(result.Next, /^The upload did not finish: the upload dialog did not accept the file; then claude\.ai showed no new version in the 15 minutes/);
-  assert.match(result.Next, /record it: node ".*" --uploaded$/);
-  assert.equal(readRecord(home).Pending?.Tag, 'v2026.01.02');
-  assert.equal(chatBundleStatus(root, home).Current, false);
-});
-
 // A build handed over and never recorded, which claude.ai has since synced back: full SHA in the copy.
-function handedOverAndSynced() {
+async function handedOverAndSynced() {
   const root = kit(), home = temp();
-  const built = publishChatBundle({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux' });
+  const built = await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux' });
   const full = git(root, 'rev-parse', 'HEAD').trim();
   synced(home, `Built from \`${built.Tag}\` (\`${full}\`), source <${SOURCE}>.\n`);
   return { root, home, built };
 }
 
-test('a pending build a synced copy carries is settled, and the status stops reporting it pending without writing (S41.1)', () => {
-  const { root, home, built } = handedOverAndSynced();
+test('a pending build a synced copy carries is settled, and the status stops reporting it pending without writing (S41.1)', async () => {
+  const { root, home, built } = await handedOverAndSynced();
   const before = readFileSync(recordPath(home));
   assert.deepEqual(settledPending(home), readRecord(home).Pending);
   assert.equal(settledPending(home)?.Sha, built.Sha);
@@ -284,8 +184,8 @@ test('a pending build a synced copy carries is settled, and the status stops rep
   assert.deepEqual(readFileSync(recordPath(home)), before, 'the record file is byte-identical');
 });
 
-test('settlePending promotes a settled build and writes nothing otherwise (S41.2)', () => {
-  const { home, built } = handedOverAndSynced();
+test('settlePending promotes a settled build and writes nothing otherwise (S41.2)', async () => {
+  const { home, built } = await handedOverAndSynced();
   const settled = settlePending(home, '2026-12-09T00:00:00.000Z');
   assert.equal(settled?.Sha, built.Sha);
   const record = readRecord(home);
@@ -297,7 +197,7 @@ test('settlePending promotes a settled build and writes nothing otherwise (S41.2
 
   // A pending build the synced copies do not carry stays pending.
   const root = kit(), other = temp();
-  publishChatBundle({ kitRoot: root, home: other, runner: recorder().runner, open: false, platform: 'linux' });
+  await publish({ kitRoot: root, home: other, runner: recorder().runner, open: false, platform: 'linux' });
   synced(other, `Built from \`v2025.01.01\` (\`abcdef1\`), source <${SOURCE}>.\n`);
   const untouched = readFileSync(recordPath(other));
   assert.equal(settledPending(other), null);
@@ -310,21 +210,21 @@ test('settlePending promotes a settled build and writes nothing otherwise (S41.2
   assert.equal(existsSync(recordPath(empty)), false);
 });
 
-test('a publish run settles the synced pending build before it builds, even when the new build is handed over (S41.3)', () => {
-  const { root, home, built } = handedOverAndSynced();
+test('a publish run settles the synced pending build before it builds, even when the new build is handed over (S41.3)', async () => {
+  const { root, home, built } = await handedOverAndSynced();
   put(root, 'skills/alpha/SKILL.md', '---\nname: alpha\ndescription: Alpha command, changed\n---\n\nBody.\n');
   git(root, 'commit', '-qam', 'change');
   git(root, 'tag', 'v2026.01.03');
-  const next = publishChatBundle({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux', now: new Date('2026-12-09T00:00:00Z') });
+  const next = await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux', now: () => new Date('2026-12-09T00:00:00Z') });
   assert.notEqual(next.Sha, built.Sha);
   const record = readRecord(home);
   assert.deepEqual([record.Tag, record.Sha, record.UploadedAt], [built.Tag, built.Sha, '2026-12-09T00:00:00.000Z']);
   assert.deepEqual([record.Pending?.Tag, record.Pending?.Sha], ['v2026.01.03', next.Sha]);
 });
 
-test('an unreadable synced copy counts as absent: no error, and nothing settles (S41.4)', () => {
+test('an unreadable synced copy counts as absent: no error, and nothing settles (S41.4)', async () => {
   const root = kit(), home = temp();
-  publishChatBundle({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux' });
+  await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux' });
   // A SKILL.md that is a folder cannot be read.
   mkdirSync(join(home, '.claude/skills/synced/account_1/agentkit-chat/SKILL.md'), { recursive: true });
   assert.deepEqual(syncedBundles(home), []);
@@ -335,4 +235,142 @@ test('an unreadable synced copy counts as absent: no error, and nothing settles 
   const flat = temp();
   put(flat, '.claude/skills/synced', 'not a folder\n');
   assert.deepEqual(syncedBundles(flat), []);
+});
+
+// A kit whose HEAD has moved on from a build that was handed over and synced back.
+async function movedOn() {
+  const { root, home, built } = await handedOverAndSynced();
+  put(root, 'skills/alpha/SKILL.md', '---\nname: alpha\ndescription: Alpha command, changed\n---\n\nBody.\n');
+  git(root, 'commit', '-qam', 'change');
+  git(root, 'tag', 'v2026.01.03');
+  return { root, home, earlier: built, full: git(root, 'rev-parse', 'HEAD').trim() };
+}
+const copyOf = (tag: string, sha: string) => `Built from \`${tag}\` (\`${sha}\`), source <${SOURCE}>.\n`;
+
+test('S46.1 a publish run validates the URL, settles, builds, records it pending, copies, opens and prints the steps, in that order', async () => {
+  const { root, home, earlier } = await movedOn();
+  // An invalid URL stops the run before anything else: the settleable pending build stays as it was.
+  const before = readFileSync(recordPath(home));
+  await assert.rejects(publish({ kitRoot: root, home, runner: recorder().runner, url: 'https://example.com/' }), /must be a https:\/\/claude\.ai\/ page/);
+  assert.deepEqual(readFileSync(recordPath(home)), before);
+
+  const events: string[] = [];
+  const runner: Runner = (command, args, options) => {
+    if (command === 'git') return run(command, args, options);
+    const record = readRecord(home);
+    events.push(`${command}: published ${record.Tag}, pending ${record.Pending?.Tag}`);
+    return { code: 0, stdout: '', stderr: '', found: true };
+  };
+  const result = await publish({ kitRoot: root, home, runner, platform: 'win32', log: line => events.push(`log: ${line}`) });
+  // Settled (published) and built and recorded pending before the copy; the steps printed last.
+  assert.deepEqual(events.slice(0, 2), [
+    `powershell.exe: published ${earlier.Tag}, pending v2026.01.03`,
+    `rundll32.exe: published ${earlier.Tag}, pending v2026.01.03`,
+  ]);
+  assert.equal(events.length, 3);
+  assert.match(events[2], /^log: The plugin page is open \(.*\)\. Open the plugin's menu \(…\), choose Upload new version, .*Ctrl\+V.*The path is on the clipboard\.$/);
+  assert.deepEqual([result.Status, result.Copied, result.Opened, result.Tag], ['HandedOver', true, true, 'v2026.01.03']);
+
+  // --no-open: nothing is opened, and the steps name the URL.
+  const quiet = recorder(), lines: string[] = [];
+  const skipped = await publish({ kitRoot: root, home, runner: quiet.runner, open: false, platform: 'linux', log: line => lines.push(line) });
+  assert.deepEqual(quiet.calls.map(c => c.command), ['wl-copy']);
+  assert.equal(skipped.Opened, false);
+  assert.ok(lines[0].startsWith(`Open ${DEFAULT_URL}.`), lines[0]);
+});
+
+test('S46.2 a synced copy of the build within the wait confirms the run and records it published', async () => {
+  const { root, home, full } = await movedOn();
+  const lines: string[] = [];
+  const c = clock(count => { if (count === 2) synced(home, copyOf('v2026.01.03', full)); });
+  const result = await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux', waitSeconds: DEFAULT_WAIT_SECONDS, now: c.now, sleep: c.sleep, log: line => lines.push(line) });
+  assert.equal(result.Status, 'Confirmed');
+  assert.equal(result.Next, 'Nothing — claude.ai now has AgentKit v2026.01.03.');
+  assert.deepEqual(c.sleeps, [5000, 5000]);
+  assert.match(lines[0], /watches for claude\.ai's synced copy for up to 10 minutes/);
+  const record = readRecord(home);
+  assert.deepEqual([record.Tag, record.Sha, record.UploadedAt, record.Pending], ['v2026.01.03', result.Sha, '2026-12-09T00:00:10.000Z', undefined]);
+  assert.equal(chatBundleStatus(root, home).Current, true);
+});
+
+test('S46.2 no synced copy within the wait hands over and leaves the build pending; a wait of 0 does not poll', async () => {
+  const { root, home } = await movedOn();
+  const c = clock();
+  const result = await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux', waitSeconds: 12, now: c.now, sleep: c.sleep });
+  assert.equal(result.Status, 'HandedOver');
+  assert.deepEqual(c.sleeps, [5000, 5000, 2000]);
+  assert.match(result.Next, /No synced copy of v2026\.01\.03 appeared within 12 seconds\. Once claude\.ai shows the new version, record it: node ".*\/tools\/publish-chat-bundle\.ts" --uploaded$/);
+  assert.equal(readRecord(home).Pending?.Tag, 'v2026.01.03');
+
+  const none = await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux', waitSeconds: 0,
+    sleep: async () => assert.fail('a wait of 0 does not poll') });
+  assert.equal(none.Status, 'HandedOver');
+  assert.doesNotMatch(none.Next, /appeared within/);
+  assert.match(none.Next, /--uploaded$/);
+  // The record step still works by hand.
+  const done = confirmChatBundle({ home, now: new Date('2026-12-10T00:00:00Z') });
+  assert.deepEqual(done, { Tag: 'v2026.01.03', Sha: none.Sha, UploadedAt: '2026-12-10T00:00:00.000Z', Next: 'Nothing — AgentKit now records claude.ai as having v2026.01.03.' });
+  assert.throws(() => confirmChatBundle({ home }), /No build is waiting to be recorded as uploaded/);
+});
+
+test('S46.3 a synced copy carrying a different SHA does not confirm the run', async () => {
+  const { root, home } = await movedOn();
+  const c = clock(count => { if (count === 1) synced(home, copyOf('v2026.01.02', 'abcdef1')); });
+  const result = await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux', waitSeconds: 15, now: c.now, sleep: c.sleep });
+  assert.equal(result.Status, 'HandedOver');
+  assert.equal(c.sleeps.length, 3);
+  assert.equal(readRecord(home).Pending?.Tag, 'v2026.01.03');
+});
+
+test('replaces the remembered plugin-list URL from before the plugin page was known', async () => {
+  const root = kit(), home = temp();
+  await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux' });
+  writeFileSync(recordPath(home), JSON.stringify({ ...readRecord(home), Url: 'https://claude.ai/customize/plugins' }));
+  assert.equal((await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux' })).Url, DEFAULT_URL);
+  assert.equal(readRecord(home).Url, DEFAULT_URL);
+});
+
+test('S46.4 --manual gives the same result as no flag, the old browser flag is an unknown option, and the browser upload is gone', async () => {
+  const root = kit(), at = () => new Date('2026-12-09T00:00:00Z');
+  const results: object[] = [];
+  for (const flags of [[], ['--manual']]) {
+    const home = temp();
+    await runCli(['--kit-root', root, '--wait-seconds', '0', '--no-open', ...flags], { home, runner: recorder().runner, platform: 'linux', now: at },
+      value => results.push({ ...value, SkillArchive: '' }));
+  }
+  assert.equal(results.length, 2);
+  assert.deepEqual(results[1], results[0]);
+  const flag = ['-', '-', 'browser'].join('');
+  await assert.rejects(runCli([flag, 'x'], { home: temp() }, () => assert.fail('printed a result')), new RegExp(`Unknown option '${flag}'`));
+  await assert.rejects(runCli(['--wait-seconds', 'soon'], { home: temp() }, () => assert.fail('printed a result')), /--wait-seconds requires an integer/);
+  for (const name of ['uploadChatBundle', 'WATCHING']) assert.equal(name in publisher, false, name);
+  const source = readFileSync(fileURLToPath(new URL('./publish-chat-bundle.ts', import.meta.url)), 'utf8');
+  assert.doesNotMatch(source, /\bAutoPublishInput\b/);
+});
+
+test('S46.5 the browser driver is gone, nothing in tools, skills or the README names it, and its old profile is left alone', async () => {
+  const kitRoot = fileURLToPath(new URL('..', import.meta.url));
+  const driver = ['claude', 'browser'].join('-');
+  for (const file of [`${driver}.ts`, `${driver}.test.ts`]) assert.equal(existsSync(join(kitRoot, 'tools', 'lib', file)), false, file);
+  // Built from pieces, so this file does not name what it looks for.
+  const banned = [new RegExp(driver), new RegExp(`--${'browser'}\\b`), new RegExp(`clos(e|ing)\\s+(it\\b.*)?${'fire'}${'fox'}`, 'i'), new RegExp(`${'fire'}${'fox'}`, 'i')];
+  const files: string[] = [join(kitRoot, 'README.md')];
+  const walk = (dir: string) => {
+    for (const name of readdirSync(dir)) {
+      if (name === 'node_modules' || name.startsWith('.')) continue;
+      const path = join(dir, name);
+      if (statSync(path).isDirectory()) walk(path);
+      else if (/\.(ts|md|json)$/.test(name)) files.push(path);
+    }
+  };
+  walk(join(kitRoot, 'tools'));
+  walk(join(kitRoot, 'skills'));
+  const named = files.flatMap(file => banned.filter(re => re.test(readFileSync(file, 'utf8'))).map(re => `${file}: ${re}`));
+  assert.deepEqual(named, []);
+
+  // A publish run does not touch the old profile folder.
+  const root = kit(), home = temp();
+  put(home, `.agent-kit-state/${driver}/prefs.js`, 'kept\n');
+  await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux' });
+  assert.equal(readFileSync(join(home, '.agent-kit-state', driver, 'prefs.js'), 'utf8'), 'kept\n');
 });
