@@ -5,6 +5,7 @@ import { account, FILE_TIMEOUT_MS, formatVerdict, isSerial, planRun, SERIAL_MARK
 const end = (File: string, Code: number | null = 0, TimedOut = false): TestEvent => ({ Kind: 'end', File, Code, TimedOut, DurationMs: 10 });
 const pass = (File: string, Suite = false): TestEvent => ({ Kind: 'pass', File, Suite });
 const fail = (File: string, Suite = false): TestEvent => ({ Kind: 'fail', File, Suite });
+const done = (File: string): TestEvent => ({ Kind: 'done', File });
 
 test('a listed file with no test and a clean exit is empty', () => {
   const verdict = account(['a.test.ts'], [end('a.test.ts')]);
@@ -25,7 +26,7 @@ test('a time-out wins over every count', () => {
 });
 
 test('a listed file that never reported its end crashed', () => {
-  const verdict = account(['a.test.ts', 'b.test.ts'], [pass('a.test.ts'), end('a.test.ts')]);
+  const verdict = account(['a.test.ts', 'b.test.ts'], [pass('a.test.ts'), done('a.test.ts'), end('a.test.ts')]);
   assert.deepEqual(verdict.Files.map(file => [file.Path, file.Outcome]), [['a.test.ts', 'passed'], ['b.test.ts', 'crashed']]);
   assert.equal(verdict.Passed, false);
 });
@@ -41,11 +42,17 @@ test('a failed or cancelled test fails its file whatever the exit code', () => {
 test('suite events are not counted, and unlisted files are ignored', () => {
   const verdict = account(['a.test.ts'], [
     pass('a.test.ts', true), fail('a.test.ts', true), pass('a.test.ts'), { Kind: 'skip', File: 'a.test.ts', Suite: false },
-    end('a.test.ts'), pass('other.test.ts'), end('other.test.ts'),
+    done('a.test.ts'), end('a.test.ts'), pass('other.test.ts'), end('other.test.ts'),
   ]);
   assert.deepEqual(verdict.Files.map(file => [file.Path, file.Outcome, file.Passed, file.Failed, file.Skipped]), [['a.test.ts', 'passed', 1, 0, 1]]);
   assert.deepEqual(verdict.Totals, { Files: 1, Tests: 2, Passed: 1, Failed: 0, Skipped: 1 });
   assert.equal(verdict.Passed, true);
+});
+
+test('a clean exit before the last plan crashed, even with passing tests', () => {
+  const verdict = account(['a.test.ts'], [pass('a.test.ts'), end('a.test.ts')]);
+  assert.equal(verdict.Files[0]!.Outcome, 'crashed');
+  assert.equal(verdict.Passed, false);
 });
 
 test('isSerial reads the marker only within the first five lines', () => {
@@ -72,7 +79,7 @@ test('concurrency is one fewer than the parallelism, at least one, unless overri
 });
 
 test('formatVerdict names each file that came up short, then the totals', () => {
-  const text = formatVerdict(account(['a.test.ts', 'b.test.ts'], [pass('a.test.ts'), end('a.test.ts'), end('b.test.ts')]));
+  const text = formatVerdict(account(['a.test.ts', 'b.test.ts'], [pass('a.test.ts'), done('a.test.ts'), end('a.test.ts'), end('b.test.ts')]));
   assert.equal(text, 'empty      b.test.ts  (0 passed, 0 failed, 0 cancelled, 0.0 s)\n'
     + 'Files: 2  Tests: 1  Passed: 1  Failed: 0  Skipped: 0  Result: failed\n');
 });

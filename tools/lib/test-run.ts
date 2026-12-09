@@ -16,6 +16,7 @@ export interface RunTotals { Files: number; Tests: number; Passed: number; Faile
 export interface RunVerdict { Passed: boolean; Files: FileRecord[]; Totals: RunTotals } // Files sorted by Path
 export type TestEvent =
   | { Kind: 'pass' | 'fail' | 'skip' | 'cancel'; File: string; Suite: boolean } // suites are not counted as tests
+  | { Kind: 'done'; File: string } // every test in the file has run
   | { Kind: 'end'; File: string; Code: number | null; TimedOut: boolean; DurationMs: number };
 
 const MARKER_LINES = 5;
@@ -45,11 +46,11 @@ export function planRun(files: TestFile[], parallelism: number, concurrency?: nu
 }
 
 export function account(listed: string[], events: TestEvent[]): RunVerdict {
-  const records = new Map<string, FileRecord & { Ended: boolean; Code: number | null; TimedOut: boolean }>();
+  const records = new Map<string, FileRecord & { Ended: boolean; Done: boolean; Code: number | null; TimedOut: boolean }>();
   for (const path of listed) {
     if (!records.has(path)) records.set(path, {
       Path: path, Outcome: 'crashed', Passed: 0, Failed: 0, Skipped: 0, Cancelled: 0, DurationMs: 0,
-      Ended: false, Code: null, TimedOut: false,
+      Ended: false, Done: false, Code: null, TimedOut: false,
     });
   }
   for (const event of events) {
@@ -60,6 +61,10 @@ export function account(listed: string[], events: TestEvent[]): RunVerdict {
       record.Code = event.Code;
       record.TimedOut = event.TimedOut;
       record.DurationMs = event.DurationMs;
+      continue;
+    }
+    if (event.Kind === 'done') {
+      record.Done = true;
       continue;
     }
     if (event.Suite) continue;
@@ -75,6 +80,8 @@ export function account(listed: string[], events: TestEvent[]): RunVerdict {
       : record.Failed + record.Cancelled > 0 ? 'failed'
       : record.Code !== 0 ? 'crashed'
       : tests === 0 ? 'empty'
+      // A clean exit before node:test reported its last plan stopped partway: process.exit(0).
+      : !record.Done ? 'crashed'
       : 'passed';
     return {
       Path: record.Path, Outcome: outcome, Passed: record.Passed, Failed: record.Failed,

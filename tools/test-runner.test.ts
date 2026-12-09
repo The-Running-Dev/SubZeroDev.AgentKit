@@ -114,6 +114,24 @@ test('a file with no test and a file that exits before its tests fail the run by
   assert.match(verdict[2]!, /^Files: 3 {2}Tests: 1 {2}Passed: 1 {2}Failed: 0 {2}Skipped: 0 {2}Result: failed$/);
 });
 
+test('a file that exits with code 0 partway through its tests is crashed, not passed', t => {
+  const tests = Array.from({ length: 30 }, (_, index) => `test('before ${index}', () => new Promise(done => setTimeout(done, 5)));`).join('\n');
+  const root = tree(t, {
+    'tools/quits.test.ts': `import { test } from 'node:test';
+${tests}
+test('quits', () => process.exit(0));
+test('after', () => { throw new Error('never runs'); });
+`,
+  });
+  const result = runner(root, ['--json']);
+  assert.equal(result.code, 1, result.stdout + result.stderr);
+  const verdict = JSON.parse(result.stdout) as RunVerdict;
+  // The tests that ran are counted, and the file still did not finish.
+  assert.equal(verdict.Files[0]!.Outcome, 'crashed');
+  assert.ok(verdict.Files[0]!.Passed > 0, JSON.stringify(verdict.Files[0]));
+  assert.equal(verdict.Passed, false);
+});
+
 test('a file that never finishes is ended at the per-file limit while the rest still pass', t => {
   const root = tree(t, {
     'tools/pass.test.ts': passing(),

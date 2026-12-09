@@ -96,8 +96,8 @@ function runFile(path: string, name: string, eventsDir: string, index: number, t
         for (const line of readFileSync(eventsPath, 'utf8').split('\n')) {
           if (!line.trim()) continue;
           try {
-            const parsed = JSON.parse(line) as { Kind: 'pass' | 'fail' | 'skip' | 'cancel'; Suite: boolean };
-            events.push({ Kind: parsed.Kind, File: name, Suite: parsed.Suite });
+            const parsed = JSON.parse(line) as { Kind: 'pass' | 'fail' | 'skip' | 'cancel' | 'done'; Suite: boolean };
+            events.push(parsed.Kind === 'done' ? { Kind: 'done', File: name } : { Kind: parsed.Kind, File: name, Suite: parsed.Suite });
           } catch { /* a line cut short by a time-out */ }
         }
       }
