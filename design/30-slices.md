@@ -353,7 +353,7 @@ Acceptance:
 Out of scope: changing any caller's refusal names or retry policy; a CI job running the real gh.
 
 ## S45 — Main does not test again a tree its pull request already tested
-Status: todo
+Status: done
 Delivers: After a pull request merges, the release goes out in a few minutes instead of waiting
 for the whole test matrix to run a second time on identical code.
 Touches: `tools/reuse-pr-verification.ts` (new), `tools/reuse-pr-verification.test.ts` (new),
