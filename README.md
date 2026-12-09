@@ -41,7 +41,8 @@ design/                       the kit's own design. Never installed
   10-design.md                /design
   20-contract.md              /design
   30-slices.md                /plan; each slice's Status: line is the tracker
-  90-decisions.md             append-only
+  90-decisions.md             append-only; an index and the newest entries
+  decisions/                  older entries, moved word for word by tools/decisions.ts --rotate
   redteam/                    /redteam reports
   cost.md                     measured session and output costs
 ```

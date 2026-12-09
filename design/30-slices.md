@@ -141,7 +141,7 @@ Acceptance:
 Out of scope: Copilot hooks (none verified); automatic acceptance of checkpoints.
 
 ## S37 — The decision log rotates into archive files, word for word
-Status: todo
+Status: done
 Delivers: An agent opening this repository's decision log reads an index and the newest
 decisions instead of half a megabyte, and no decision's wording changes on the way.
 Touches: `tools/lib/decision-log.ts` (new), `tools/decisions.ts` (new, `--rotate` only),
