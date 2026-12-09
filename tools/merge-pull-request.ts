@@ -2,7 +2,8 @@ import { run } from './lib/process.ts';
 import type { Runner } from './lib/process.ts';
 import { parseOptions } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
-import { ghDetail, ghFailure, ghJson, ghText, invokeWait, repositoryArgs, waitOptions } from './wait-pull-request-check.ts';
+import { createGh } from './lib/github.ts';
+import { ghRefusal, hasFields, invokeWait, repositoryArgs, unreadable, waitOptions } from './wait-pull-request-check.ts';
 import type { CheckRun, WaitOptions, WaitResult } from './wait-pull-request-check.ts';
 
 export const options = {
@@ -33,14 +34,12 @@ export function mergeExitCode(state: string): number {
   }
 }
 export function getPullRequestState(input: MergeOptions, runner: Runner = run) {
-  const result = runner('gh', ['pr', 'view', String(input.pullRequest), '--json', 'state,isDraft,headRefOid', ...repositoryArgs(input.repository)]);
-  const failure = ghFailure(result);
-  if (failure) return { Failure: failure, Detail: ghDetail(result) };
-  try {
-    const parsed = ghJson(result);
-    for (const key of ['state', 'isDraft', 'headRefOid']) if (!Object.hasOwn(parsed, key)) throw new Error('Missing ' + key);
-    return { State: parsed.state as string, IsDraft: Boolean(parsed.isDraft), HeadSha: parsed.headRefOid as string, Failure: null };
-  } catch (error) { return { Failure: 'GhUnavailable', Detail: ghDetail(result, error) }; }
+  const result = createGh(runner).json(['pr', 'view', String(input.pullRequest), '--json', 'state,isDraft,headRefOid', ...repositoryArgs(input.repository)]);
+  const failure = ghRefusal(result);
+  if (failure) return { Failure: failure, Detail: result.Detail };
+  const missing = ['state', 'isDraft', 'headRefOid'].find(key => !hasFields(result.Data, key));
+  if (missing || !hasFields(result.Data)) return { Failure: 'GhUnavailable', Detail: unreadable('Missing ' + (missing ?? 'state')) };
+  return { State: result.Data.state as string, IsDraft: Boolean(result.Data.isDraft), HeadSha: result.Data.headRefOid as string, Failure: null };
 }
 export function getUnresolvedReviewThreads(input: MergeOptions, runner: Runner = run): { Threads?: ReviewThread[]; Failure: string | null; Detail?: string } {
   let owner: string, repo: string;
@@ -49,14 +48,12 @@ export function getUnresolvedReviewThreads(input: MergeOptions, runner: Runner =
     owner = slash < 0 ? input.repository : input.repository.slice(0, slash);
     repo = slash < 0 ? '' : input.repository.slice(slash + 1);
   } else {
-    const lookup = runner('gh', ['repo', 'view', '--json', 'owner,name']);
-    const failure = ghFailure(lookup);
-    if (failure) return { Failure: failure, Detail: ghDetail(lookup) };
-    try {
-      const parsed = ghJson(lookup);
-      if (!Object.hasOwn(parsed.owner, 'login') || !Object.hasOwn(parsed, 'name')) throw new Error('Missing repository');
-      owner = parsed.owner.login; repo = parsed.name;
-    } catch (error) { return { Failure: 'GhUnavailable', Detail: ghDetail(lookup, error) }; }
+    const lookup = createGh(runner).json(['repo', 'view', '--json', 'owner,name']);
+    const failure = ghRefusal(lookup);
+    if (failure) return { Failure: failure, Detail: lookup.Detail };
+    const parsed = lookup.Data;
+    if (!hasFields(parsed, 'owner', 'name') || !hasFields(parsed.owner, 'login')) return { Failure: 'GhUnavailable', Detail: unreadable('Missing repository') };
+    owner = parsed.owner.login; repo = parsed.name;
   }
   const query = `query($endCursor: String, $owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
@@ -68,11 +65,11 @@ export function getUnresolvedReviewThreads(input: MergeOptions, runner: Runner =
     }
   }
 }`;
-  const response = runner('gh', ['api', 'graphql', '--paginate', '--slurp', '-f', 'query=' + query, '-f', 'owner=' + owner, '-f', 'repo=' + repo, '-F', 'number=' + input.pullRequest]);
-  const failure = ghFailure(response);
-  if (failure) return { Failure: failure, Detail: ghDetail(response) };
+  const response = createGh(runner).json(['api', 'graphql', '--paginate', '--slurp', '-f', 'query=' + query, '-f', 'owner=' + owner, '-f', 'repo=' + repo, '-F', 'number=' + input.pullRequest]);
+  const failure = ghRefusal(response);
+  if (failure) return { Failure: failure, Detail: response.Detail };
   try {
-    const parsed = ghJson(response);
+    const parsed: any = response.Data;
     const threads: ReviewThread[] = [];
     for (const page of Array.isArray(parsed) ? parsed : [parsed]) {
       const nodes = page.data.repository.pullRequest.reviewThreads.nodes;
@@ -84,7 +81,7 @@ export function getUnresolvedReviewThreads(input: MergeOptions, runner: Runner =
       }
     }
     return { Threads: threads, Failure: null };
-  } catch (error) { return { Failure: 'GhUnavailable', Detail: ghDetail(response, error) }; }
+  } catch (error) { return { Failure: 'GhUnavailable', Detail: unreadable(error instanceof Error ? error.message : String(error)) }; }
 }
 type Waiter = (input: WaitOptions, runner: Runner) => Promise<WaitResult> | WaitResult;
 export async function invokeMerge(input: MergeOptions, runner: Runner = run, waitForChecks: Waiter = invokeWait): Promise<MergeResult> {
@@ -110,9 +107,9 @@ export async function invokeMerge(input: MergeOptions, runner: Runner = run, wai
   if (input.dryRun) return result('WouldMerge', { Passed });
   const args = ['pr', 'merge', String(input.pullRequest), '--' + method, '--match-head-commit', input.headSha, ...repositoryArgs(input.repository)];
   if (input.deleteBranch) args.push('--delete-branch');
-  const merge = runner('gh', args);
-  if (!merge.found) return result('NotEvaluated', { Refusal: 'GhUnavailable', Passed, Detail: ghDetail(merge) });
-  if (merge.code !== 0) return result('Refused', { Refusal: 'MergeRejected', Passed, Detail: ghText(merge).trim() });
+  const merge = createGh(runner).run(args);
+  if (merge.Failure === 'GhMissing') return result('NotEvaluated', { Refusal: 'GhUnavailable', Passed, Detail: merge.Detail });
+  if (!merge.Ok) return result('Refused', { Refusal: 'MergeRejected', Passed, Detail: merge.Detail });
   return result('Merged', { Passed });
 }
 if (isMain(import.meta.url)) await main(async () => {

@@ -327,7 +327,7 @@ Out of scope: CI's own selection, since CI always runs everything; caching test 
 runs.
 
 ## S44 — Every script calls gh one way, and gh's warnings can no longer break a merge
-Status: todo
+Status: done
 Delivers: Someone merging or releasing with the kit is not stopped by a note a new gh version
 prints. Every script reads gh's data the same way and treats its failures the same way.
 Touches: `tools/lib/github.ts` (new), `tools/lib/github.test.ts` (new),

@@ -5,6 +5,8 @@ export interface ProcessResult {
   stdout: string;
   stderr: string;
   found: boolean;
+  // Present, and true, only when the timeout option stopped the process.
+  timedOut?: boolean;
 }
 export interface ProcessOptions {
   cwd?: string;
@@ -29,5 +31,6 @@ export const run: Runner = (command, args, options = {}) => {
     stdout: result.stdout ?? '',
     stderr: result.stderr || result.error?.message || '',
     found: (result.error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT',
+    ...((result.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT' ? { timedOut: true } : {}),
   };
 };

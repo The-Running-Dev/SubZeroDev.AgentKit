@@ -1,4 +1,5 @@
 import type { Runner } from './process.ts';
+import { createGh } from './github.ts';
 
 export interface MergedPr { url: string; headRefOid?: string; mergeCommit?: { oid: string } | null; isCrossRepository?: boolean }
 export interface PrEvidence { prs: MergedPr[]; complete: boolean; reason?: string }
@@ -7,15 +8,15 @@ const oid = (value: unknown): value is string => typeof value === 'string' && /^
 
 // A bounded query must never turn a truncated/error response into proof of absence.
 export function mergedPrEvidence(root: string, branch: string, ghArgs: string[], runner: Runner): PrEvidence {
-  const r = runner('gh', ['pr', 'list', ...ghArgs, '--state', 'merged', '--head', branch, '--limit', '1000',
-    '--json', 'number,url,mergeCommit,headRefOid,isCrossRepository'], { cwd: root });
-  if (r.code) return { prs: [], complete: false, reason: `GitHub evidence unavailable: ${r.stderr || r.stdout || 'gh failed'}` };
-  try {
-    const data: unknown = JSON.parse(r.stdout);
-    if (!Array.isArray(data) || data.some(p => !p || typeof p.url !== 'string' || typeof p.isCrossRepository !== 'boolean')) throw new Error('invalid PR response');
-    return { prs: data.filter(p => !p.isCrossRepository), complete: data.length < 1000,
-      reason: data.length >= 1000 ? 'Merged PR query reached its 1000-result limit.' : undefined };
-  } catch { return { prs: [], complete: false, reason: 'GitHub returned malformed merged PR evidence.' }; }
+  const r = createGh(runner).json(['pr', 'list', ...ghArgs, '--state', 'merged', '--head', branch, '--limit', '1000',
+    '--json', 'number,url,mergeCommit,headRefOid,isCrossRepository'], { Cwd: root });
+  if (!r.Ok && r.Failure !== 'Unparseable') return { prs: [], complete: false, reason: `GitHub evidence unavailable: ${r.Detail || 'gh failed'}` };
+  const data = r.Data;
+  if (!Array.isArray(data) || data.some(p => !p || typeof p.url !== 'string' || typeof p.isCrossRepository !== 'boolean')) {
+    return { prs: [], complete: false, reason: 'GitHub returned malformed merged PR evidence.' };
+  }
+  return { prs: data.filter(p => !p.isCrossRepository), complete: data.length < 1000,
+    reason: data.length >= 1000 ? 'Merged PR query reached its 1000-result limit.' : undefined };
 }
 
 // `settled` names a ref whose commits are already kept elsewhere (the default branch):
