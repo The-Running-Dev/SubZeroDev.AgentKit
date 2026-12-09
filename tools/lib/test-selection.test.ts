@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { importsOf, SELECT_ALL_PATHS, selectTests, type SelectionInput } from './test-selection.ts';
+import { existsSync } from 'node:fs';
+import { FOLDER_TESTS, importsOf, SELECT_ALL_PATHS, selectTests, type SelectionInput } from './test-selection.ts';
 
 function input(changed: string[] | null, files: Record<string, string> = {}): SelectionInput {
   const sources: Record<string, string> = {
@@ -106,4 +107,19 @@ test('a test naming a folder two levels deep that holds the changed path is sele
   };
   assert.deepEqual(selected(['.github/workflows/verify.yml'], files), ['tools/workflows.test.ts']);
   assert.deepEqual(selected(['videos/styles/tokens.css'], files), []);
+});
+
+test('a change under skills/ selects the tests that walk that folder, which no literal path names (#577)', () => {
+  const files = {
+    'tools/build-chat-bundle.test.ts': "for (const name of readdirSync(join(repoRoot, 'skills'))) check(name);\n",
+    'tools/model-profile.test.ts': "const text = read(join(root, 'skills', name, 'SKILL.md'));\n",
+  };
+  assert.deepEqual(selected(['skills/plan/SKILL.md'], files), ['tools/build-chat-bundle.test.ts', 'tools/model-profile.test.ts']);
+  assert.deepEqual(selected(['skillset/plan.md'], files), []);
+});
+
+test('every folder test named exists, so a rename cannot silently drop it from selection', () => {
+  for (const tests of Object.values(FOLDER_TESTS)) {
+    for (const path of tests) assert.ok(existsSync(new URL(`../../${path}`, import.meta.url)), path);
+  }
 });

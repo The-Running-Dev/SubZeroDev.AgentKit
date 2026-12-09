@@ -98,12 +98,32 @@ function select(change: ChangeSet, testFiles: string[]): Selection {
 
 interface FileRun { Events: TestEvent[]; Output: string }
 
+// How long a file whose tree was ended may take to report its exit before it is settled anyway.
+const KILL_GRACE_MS = 5_000;
+// The process of every file still running, ended if the runner itself is interrupted (#574).
+const live = new Set<number>();
+
+// Ends a running file and everything it started. Only for a process that has not been seen to exit,
+// since the plain-PID fallback must not reach a reused PID.
 function endTree(pid: number): void {
+  let ended = false;
   try {
     if (process.platform === 'win32') {
-      spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-    } else process.kill(-pid, 'SIGKILL');
-  } catch { /* already gone */ }
+      const result = spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      ended = !result.error && result.status === 0;
+    } else {
+      process.kill(-pid, 'SIGKILL');
+      ended = true;
+    }
+  } catch { /* fall back below */ }
+  if (!ended) try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+}
+
+// Ends what a file left running after it exited: on Linux and macOS its children stay in its
+// process group. The group, not the PID, so a reused PID is never signalled.
+function endLeftovers(pid: number): void {
+  if (process.platform === 'win32') return;
+  try { process.kill(-pid, 'SIGKILL'); } catch { /* nothing left */ }
 }
 
 function runFile(path: string, name: string, eventsDir: string, index: number, timeoutMs: number): Promise<FileRun> {
@@ -122,16 +142,28 @@ function runFile(path: string, name: string, eventsDir: string, index: number, t
     let output = '';
     child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
     child.stderr.setEncoding('utf8').on('data', chunk => { output += chunk; });
+    const pid = child.pid;
+    if (pid !== undefined) live.add(pid);
     let timedOut = false;
+    let exited = false;
     let settled = false;
+    let deadline: NodeJS.Timeout | undefined;
+    const release = () => { child.stdout.destroy(); child.stderr.destroy(); };
     const timer = setTimeout(() => {
       timedOut = true;
-      if (child.pid !== undefined) endTree(child.pid);
+      if (pid !== undefined) endTree(pid);
+      // A file that does not report its exit after being ended still settles, as timed out.
+      deadline = setTimeout(() => { release(); finish(null); }, KILL_GRACE_MS);
     }, timeoutMs);
     const finish = (code: number | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(deadline);
+      if (pid !== undefined) {
+        live.delete(pid);
+        if (exited) endLeftovers(pid);
+      }
       const events: TestEvent[] = [];
       if (existsSync(eventsPath)) {
         for (const line of readFileSync(eventsPath, 'utf8').split('\n')) {
@@ -149,9 +181,12 @@ function runFile(path: string, name: string, eventsDir: string, index: number, t
     // A process a test started may outlive the file and hold its pipes open, so the file's own exit
     // ends its run; the pipes get a moment to drain and are then let go.
     child.on('exit', code => {
+      // The limit is for a file still running; one that has exited is never recorded as timed out.
+      exited = true;
+      clearTimeout(timer);
+      clearTimeout(deadline);
       const drained = setTimeout(() => {
-        child.stdout.destroy();
-        child.stderr.destroy();
+        release();
         finish(code);
       }, 2_000);
       child.on('close', () => { clearTimeout(drained); finish(code); });
@@ -169,6 +204,15 @@ export async function execute(paths: string[], concurrency: number | undefined, 
   const events: TestEvent[] = [];
   const outputs = new Map<string, string>();
   let index = 0;
+  // Interrupted, the runner ends every file it started before it exits; on Linux and macOS each file
+  // is its own process group, so a terminal's Ctrl-C reaches only the runner (#574).
+  const interrupted = (signal: NodeJS.Signals) => {
+    for (const pid of live) endTree(pid);
+    rmSync(eventsDir, { recursive: true, force: true });
+    process.exit(signal === 'SIGINT' ? 130 : 143);
+  };
+  process.on('SIGINT', interrupted);
+  process.on('SIGTERM', interrupted);
   const one = async (name: string) => {
     const result = await runFile(names.get(name)!, name, eventsDir, index++, timeoutMs);
     events.push(...result.Events);
@@ -181,6 +225,8 @@ export async function execute(paths: string[], concurrency: number | undefined, 
     }));
     for (const name of plan.Serial) await one(name);
   } finally {
+    process.off('SIGINT', interrupted);
+    process.off('SIGTERM', interrupted);
     rmSync(eventsDir, { recursive: true, force: true });
   }
   return { Verdict: account([...names.keys()], events), Outputs: outputs, Plan: plan };

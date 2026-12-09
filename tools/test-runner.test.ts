@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { spawn } from 'node:child_process';
 import { run } from './lib/process.ts';
 import { SERIAL_MARKER, type RunVerdict } from './lib/test-run.ts';
 import { FILE_TIMEOUT_ENV } from './test-runner.ts';
@@ -132,13 +133,42 @@ test('after', () => { throw new Error('never runs'); });
   assert.equal(verdict.Passed, false);
 });
 
-test('a file that never finishes is ended at the per-file limit while the rest still pass', t => {
+function alive(pid: number) {
+  try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
+}
+
+async function gone(pid: number, withinMs = 3_000) {
+  for (const until = Date.now() + withinMs; alive(pid) && Date.now() < until;) await new Promise(resolve => setTimeout(resolve, 100));
+  return !alive(pid);
+}
+
+// A PID file outside the fixture tree, and the process it names ended when the test ends.
+function pidFile(t: TestContext) {
+  const path = join(dirname(logFile(t)), 'child.pid');
+  t.after(() => { if (existsSync(path)) try { process.kill(Number(readFileSync(path, 'utf8')), 'SIGKILL'); } catch { /* gone */ } });
+  return path;
+}
+
+async function readPid(path: string, withinMs = 30_000) {
+  for (const until = Date.now() + withinMs; !existsSync(path) && Date.now() < until;) await new Promise(resolve => setTimeout(resolve, 100));
+  return Number(readFileSync(path, 'utf8'));
+}
+
+test('a file that never finishes is ended at the per-file limit, with what it started, while the rest still pass', async t => {
+  const pids = pidFile(t);
   const root = tree(t, {
     'tools/pass.test.ts': passing(),
-    // Never settles and keeps a timer alive, so the process would wait forever.
+    // Never settles and keeps a timer alive, so the process would wait forever; the child it starts
+    // proves the whole tree is ended, not only the file's own process (#574 F6).
     'tools/hang.test.ts': `
 import { test } from 'node:test';
-test('never settles', () => new Promise(() => { setInterval(() => {}, 1000); }));
+import { spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+test('never settles', () => new Promise(() => {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  writeFileSync(${JSON.stringify(pids)}, String(child.pid));
+  setInterval(() => {}, 1000);
+}));
 `,
   });
   const started = Date.now();
@@ -151,6 +181,58 @@ test('never settles', () => new Promise(() => { setInterval(() => {}, 1000); }))
     ['tools/pass.test.ts', 'passed'],
   ]);
   assert.equal(verdict.Passed, false);
+  assert.ok(await gone(await readPid(pids)), 'the child the hung file started is still running');
+});
+
+test('a file that exits inside the drain window is passed, not timed out, and what it left running is ended', async t => {
+  const pids = pidFile(t);
+  const root = tree(t, {
+    // Its child holds the file's output open, so the runner waits out the 2 s drain after the exit.
+    // The file exits about 2 s after it started, so the 3 s limit falls inside that window (#574 F3).
+    // On Windows the inherited pipe does not hold the runner's read side open, so there the window is never
+    // entered and this proves only the plain pass; Linux CI is where it catches the race.
+    'tools/lingers.test.ts': `
+import { test } from 'node:test';
+import { spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+test('exits while a child holds its output', async () => {
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { cwd: tmpdir(), stdio: ['ignore', 'inherit', 'inherit'] });
+  writeFileSync(${JSON.stringify(pids)}, String(child.pid));
+  child.unref();
+  await new Promise(resolve => setTimeout(resolve, Math.max(0, 2_000 - process.uptime() * 1000)));
+});
+`,
+  });
+  const result = runner(root, ['--json'], 3_000);
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  const verdict = JSON.parse(result.stdout) as RunVerdict;
+  assert.deepEqual(verdict.Files.map(file => [file.Path, file.Outcome]), [['tools/lingers.test.ts', 'passed']]);
+  // On Linux and macOS the child stays in the file's process group and is ended with it (#574 F4).
+  if (process.platform !== 'win32') assert.ok(await gone(await readPid(pids)), 'the child the file left running is still running');
+});
+
+test('an interrupted run ends the files it started and exits 130', { skip: process.platform === 'win32' && 'a terminal Ctrl-C reaches the whole console on Windows' }, async t => {
+  const pids = pidFile(t);
+  const root = tree(t, {
+    'tools/hang.test.ts': `
+import { test } from 'node:test';
+import { writeFileSync } from 'node:fs';
+test('never settles', () => new Promise(() => {
+  writeFileSync(${JSON.stringify(pids)}, String(process.pid));
+  setInterval(() => {}, 1000);
+}));
+`,
+  });
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  delete env[FILE_TIMEOUT_ENV];
+  const child = spawn(process.execPath, [join(root, 'tools', 'test-runner.ts')], { cwd: root, env, stdio: 'ignore' });
+  const exited = new Promise<number | null>(resolve => child.on('exit', code => resolve(code)));
+  const pid = await readPid(pids);
+  child.kill('SIGINT');
+  assert.equal(await exited, 130);
+  assert.ok(await gone(pid), 'the hung file is still running after the runner was interrupted');
 });
 
 test('serial files run one at a time, after every parallel file has ended', t => {
