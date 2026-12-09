@@ -91,3 +91,60 @@ its own.
 3. The fix ships in the kit's commands and tools and applies itself in every kit repository.
 4. claude.ai's page will keep changing without warning, and the user is at the machine whenever the
    bundle is uploaded, so the upload aims to fail fast and make the hand-over cheap.
+
+## Round 2026-12-09 — a faster, self-checking slice loop, a hand-guided upload and one way to call gh
+
+The plan above is finished. This round takes four improvements the user chose on 2026-12-09 from
+that day's builds; #570 was the one open issue.
+
+**Problem.** A slice waits on tests three times. Locally the full suite takes about 21 minutes. On
+the pull request the Windows Node 24 and 26 CI legs take about 11 minutes; macOS takes 2.6–4.1 and
+ubuntu about 2. After the squash merge the same verify run goes again on main before the release.
+The suite is one process that imports all 41 test files in turn, so a test that hangs holds up the
+rest (#564). A run that loads fewer tests still passes: on Node 22.18 `npm test` has run 4 of about
+835 tests since #565, and CI stayed green (#570). The chat-bundle upload drives claude.ai's page
+through Chromium or Firefox and needs Firefox closed first. It took four fixes on 2026-12-03 (#544,
+#547, #548, #550) and another set on 2026-12-09 (#560). Seven scripts call `gh` and each parses its
+output its own way. gh 2.105/2.106 printing an agent hint on stderr broke two of them (#533, #535).
+
+**Goal.** CI runs the full suite once per change. A test run fails when it did not run what it
+should. The upload never drives a browser. Every gh call goes through one place that reads only
+gh's JSON.
+
+**Done when**
+
+- Before pushing, an agent in this repository runs the typecheck and the tests the change can
+  affect, not the full suite. CI still runs the full suite on every pull request.
+- A push to main whose tree equals a pull-request head that already passed verify does not run the
+  Node test matrix again, and is still released.
+- The full suite runs each test file in its own process, several at a time. A test file that loads
+  no tests, crashes or runs past its time limit fails the run by name, and the other files still
+  finish.
+- On every Node version in the matrix, the run reports as many test files as the tree holds.
+- `publish-chat-bundle.ts` builds the bundle, hands it over in the user's own browser, and confirms
+  the upload from claude.ai's synced copy. No browser automation is left in the kit.
+- No script calls `gh` except through one adapter. Text gh prints on stderr after a successful exit
+  changes no result.
+
+**Non-goals**
+
+- Changing which operating systems or Node versions CI covers.
+- Splitting or rewriting existing tests beyond what parallel running forces.
+- Any automated upload path, or any route past a Cloudflare bot check.
+- Pinning or upgrading gh, or a CI job that runs the real gh.
+- A test-selection convention for other kit repositories. They keep their gates as they are unless
+  they opt in.
+
+**Premises agreed 2026-12-09**
+
+1. Locally the agent needs only the checks the change can break. The full suite is CI's job, and CI
+   runs it before every merge.
+2. A squash merge whose tree equals the tested pull-request head has nothing new to test. The
+   release still needs a successful verify run on main.
+3. A test run must prove what it ran. A short or partial run is a failure, and a hang or crash stays
+   inside its own test file.
+4. The user is at the machine for every upload, so a hand-guided upload that confirms itself costs
+   less than any browser driver.
+
+The gh area was chosen with the scope and its approach rather than as a premise. It rests on #533
+and #535.

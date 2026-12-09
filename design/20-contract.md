@@ -326,3 +326,204 @@ Files order by name, the `-<n>` suffix numerically, oldest file first.
 - How long claude.ai takes to sync a new version back to `~/.claude/skills/synced/`, and so how
   soon a `--manual` upload settles on its own.
 - Whether the index itself should roll once it passes about 100 KB (about 1 000 entries).
+
+## Round 2026-12-09 — parallel accounted tests, hand-guided upload, one gh adapter
+
+This section is specified here and not yet built. `design/10-design.md` § *Round 2026-12-09 — a
+parallel, self-counting test run* is the design. Until the slices land, the tables above and the
+previous round describe the shipped surface. Where this section conflicts with the previous round on
+the chat-bundle upload, this section wins.
+
+### Invariants
+
+- **A full test run passes only when every `*.test.ts` file it lists passed.** Passing means the
+  file reported at least one test and none failed, and the file did not crash or time out.
+  Maintained by `tools/lib/test-run.ts` (`account`) and enforced by `tools/test-runner.ts`'s exit
+  code.
+- **A full run lists every test file in the tree, and runs each exactly once.** Maintained by
+  `tools/test-runner.ts` (discovery) and `planRun`.
+- **A test file marked serial never runs at the same time as another test file.** Maintained by
+  `planRun`.
+- **Selection narrows only local runs.** CI's `npm test` takes no selection, and `test:changed`
+  appears in no workflow. Maintained by `package.json`'s scripts and checked by
+  `tools/test-runner.test.ts`.
+- **A selection that cannot be computed is "all".** Maintained by `selectTests`.
+- **The Node test matrix on main is skipped only on proof**: the pushed commit's tree equals the
+  tree of the one merged pull request's head, and that head's newest `pull_request` verify run
+  succeeded. Any failed read means it runs. Maintained by `tools/reuse-pr-verification.ts`.
+- **A chat-bundle build is recorded as uploaded only on evidence**: a synced copy that carries its
+  SHA, or the user's `--uploaded`. This replaces the previous round's invariant, which also counted
+  what the driver saw on the page. Maintained by `tools/lib/chat-bundle-state.ts`.
+- **No kit script drives a browser.** Maintained by `tools/publish-chat-bundle.ts`, which only
+  opens a URL in the default browser.
+- **Only `tools/lib/github.ts` starts gh.** Checked by `tools/lib/github.test.ts`, which scans the
+  non-test sources under `tools/` for any other gh invocation.
+- **Data from gh comes from stdout alone. stderr after a zero exit never changes a result.**
+  Maintained by `tools/lib/github.ts`.
+- **gh runs with `AGENT_ENV` removed from its environment.** Maintained by `ghEnvironment`.
+
+### Public surface
+
+`tools/lib/test-run.ts` — pure:
+
+```ts
+export const SERIAL_MARKER = '// test-runner: serial'; // within a file's first five lines
+export const FILE_TIMEOUT_MS = 300_000;
+export type FileOutcome = 'passed' | 'failed' | 'empty' | 'crashed' | 'timed-out';
+export interface TestFile { Path: string; Serial: boolean }
+export interface RunPlan { Parallel: string[]; Serial: string[]; Concurrency: number; FileTimeoutMs: number }
+export interface FileRecord {
+  Path: string; Outcome: FileOutcome;
+  Passed: number; Failed: number; Skipped: number; Cancelled: number; DurationMs: number;
+}
+export interface RunTotals { Files: number; Tests: number; Passed: number; Failed: number; Skipped: number }
+export interface RunVerdict { Passed: boolean; Files: FileRecord[]; Totals: RunTotals } // Files sorted by Path
+export type TestEvent =
+  | { Kind: 'pass' | 'fail' | 'skip' | 'cancel'; File: string; Suite: boolean } // suites are not counted as tests
+  | { Kind: 'end'; File: string; Code: number | null; TimedOut: boolean; DurationMs: number };
+
+export function isSerial(text: string): boolean;
+export function planRun(files: TestFile[], parallelism: number, concurrency?: number): RunPlan; // concurrency >= 1
+export function account(listed: string[], events: TestEvent[]): RunVerdict;
+export function formatVerdict(verdict: RunVerdict): string; // a line per file not passed, then the totals
+```
+
+A listed file with no `end` event is `crashed`. An `end` event for a file that was not listed is
+ignored.
+
+`tools/lib/test-selection.ts` — pure:
+
+```ts
+export const SELECT_ALL_PATHS: readonly string[]; // package.json, package-lock.json, tsconfig.json,
+                                                   // tools/test-runner.ts, tools/lib/test-run.ts, tools/lib/test-selection.ts
+export interface SelectionInput {
+  TestFiles: string[];                  // repo-relative, forward slashes
+  Sources: ReadonlyMap<string, string>; // every .ts file under tools/: path → text
+  Changed: string[] | null;             // null when the diff could not be read
+}
+export type Selection = { All: true; Reason: string } | { All: false; Files: string[] }; // Files sorted
+export function importsOf(path: string, text: string): string[]; // relative specifiers, resolved repo-relative
+export function selectTests(input: SelectionInput): Selection;
+```
+
+`tools/test-runner.ts`:
+
+```
+node tools/test-runner.ts [--changed [<base>]] [--concurrency <n>] [--json] [<file>...]
+```
+
+- `--changed` selects from the merge base of `HEAD` and `<base>`. `<base>` defaults to
+  `origin/<default branch>`. Uncommitted and untracked files count as changed.
+- Naming files runs exactly those files, and no selection applies.
+- Exit 0 when every run file passed, including a selection of none. Exit 1 otherwise. Exit 2 on a
+  bad argument.
+- `package.json`: `"test": "node tools/test-runner.ts"` and
+  `"test:changed": "node tools/test-runner.ts --changed"`.
+
+`tools/test-gates-cache.ts`: each gate in `.github/gates.json` may carry `local`. The script's
+output passes `local` through. A `local` that is present but not a non-empty string makes the file
+`Invalid`. `/next` § 3 runs `local` where it is present.
+
+`tools/reuse-pr-verification.ts`:
+
+```ts
+export type ReuseReason =
+  | 'Verified' | 'NoPullRequest' | 'SeveralPullRequests' | 'TreeDiffers' | 'VerifyNotSucceeded' | 'GhFailed';
+export interface ReuseInput { Repository: string; Sha: string }
+export interface ReuseResult { Verified: boolean; PullRequest: number | null; HeadSha: string; Reason: ReuseReason; Detail: string }
+export function reusePrVerification(input: ReuseInput, gh?: Gh): ReuseResult;
+```
+
+```
+node tools/reuse-pr-verification.ts --repository <owner/name> --sha <sha> [--github-output <path>]
+```
+
+It prints the `ReuseResult` as JSON and appends `verified=true` or `verified=false` to
+`--github-output`. It exits 0 whether or not the commit is verified, and 2 on a bad argument.
+
+`.github/workflows/verify.yml`: a `reuse` job runs only on `push`. It needs `contents: read`,
+`actions: read` and `pull-requests: read`, and it writes the output `verified`. The `node` job needs
+`reuse` and runs when the event is `pull_request` or `verified` is not `true`. Its `node / Result`
+check, which the ruleset requires on pull requests, is unchanged.
+
+`tools/lib/github.ts`:
+
+```ts
+export const AGENT_ENV: readonly string[]; // 'AI_AGENT', 'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT'
+export type GhFailure =
+  | 'GhMissing' | 'AuthRequired' | 'NotFound' | 'NoChecks' | 'RateLimited' | 'TimedOut' | 'Unparseable' | 'Failed';
+export interface GhResult<T> {
+  Ok: boolean; Code: number | null; Data: T | null; Stdout: string;
+  Failure: GhFailure | ''; Detail: string; // Detail: one line, from stderr or the parse error
+}
+export interface GhOptions { TimeoutMs?: number; Cwd?: string; Input?: string }
+export interface Gh {
+  json<T = unknown>(args: string[], options?: GhOptions): GhResult<T>; // parses stdout; Unparseable on failure
+  run(args: string[], options?: GhOptions): GhResult<null>;            // exit code only
+}
+export function createGh(runner?: Runner, env?: NodeJS.ProcessEnv): Gh;
+export function ghEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv; // without AGENT_ENV; prompts, colour, update notice off
+export function classifyFailure(found: boolean, code: number | null, timedOut: boolean, stderr: string): GhFailure;
+```
+
+`wait-pull-request-check.ts` loses `ghJson`, `ghText`, `ghFailure` and `ghDetail`. Every exported
+function of the gh callers keeps its result shape and failure names.
+
+`tools/publish-chat-bundle.ts`:
+
+```
+node tools/publish-chat-bundle.ts [--url <plugin page>] [--wait-seconds <n>] [--no-open] [--manual]
+node tools/publish-chat-bundle.ts --uploaded
+node tools/publish-chat-bundle.ts --check
+```
+
+```ts
+export const DEFAULT_WAIT_SECONDS = 600;
+export interface PublishInput {
+  kitRoot: string; home: string; url?: string; open?: boolean; waitSeconds?: number;
+  runner?: Runner; platform?: NodeJS.Platform; now?: () => Date; sleep?: (ms: number) => Promise<void>;
+}
+export interface PublishResult {
+  Tag: string; Sha: string; SkillArchive: string; Url: string;
+  Status: 'Confirmed' | 'HandedOver'; Copied: boolean; Opened: boolean; Next: string;
+}
+export function publishChatBundle(input: PublishInput): Promise<PublishResult>;
+export function confirmChatBundle(input: { home: string; now?: Date }): { Tag: string; Sha: string; UploadedAt: string; Next: string }; // unchanged
+```
+
+- Exit 0 on `Confirmed` or `HandedOver`, and 1 on a build or URL failure.
+- `--manual` is accepted and ignored. `--browser` fails as an unknown option.
+- `uploadChatBundle`, `AutoPublishInput` and `WATCHING` are removed.
+
+### Persisted schemas
+
+**`.github/gates.json`**: each entry is `{ "name": string, "command": string, "local"?: string }`.
+Nothing else changes.
+
+**Chat-bundle record** (`~/.agent-kit-state/chat-bundle.json`): unchanged.
+`~/.agent-kit-state/claude-browser/` is no longer used.
+
+No other file is added. The test runner, the selection and the reuse proof persist nothing.
+
+### Error semantics
+
+| Module | Raises | When | Retryable | The caller |
+|---|---|---|---|---|
+| `test-runner.ts` | exit 1, a line per file not passed | Any file `failed`, `empty`, `crashed` or `timed-out` | a `timed-out` file may be | The agent fixes the named file. CI fails the pull request. |
+| `test-runner.ts` | exit 2 | An unknown option, a `--concurrency` below 1, or a named file that does not exist | no | Fix the command |
+| `test-selection.ts` | none; `{ All: true, Reason }` | The diff cannot be read, or a `SELECT_ALL_PATHS` file changed | — | The runner runs everything |
+| `test-gates-cache.ts` | `Invalid` | `local` present and not a non-empty string | no | Fix `gates.json` in the branch, as today |
+| `reuse-pr-verification.ts` | `Verified: false` with a `Reason` | Any condition fails, or a gh call fails (`GhFailed`) | — | The workflow runs the full matrix |
+| `github.ts` | `Ok: false` with a `GhFailure` | A non-zero exit, gh not found, a time-out, or stdout that does not parse | `RateLimited` and `TimedOut` yes, the rest no | Each caller maps the failure to its own refusal, as today, and fails closed |
+| `publish-chat-bundle.ts` | `Status: 'HandedOver'` | The synced copy did not appear within `--wait-seconds` | yes: a later status read settles it | The build stays pending, and `--uploaded` records it by hand |
+| `publish-chat-bundle.ts` | `Opened: false` | The default browser could not be opened, or `--no-open` | — | The URL is in `Next` |
+| `publish-chat-bundle.ts` | exit 1 | The build fails or `--url` is invalid | no | Nothing is recorded |
+
+### Unresolved
+
+- Whether `run()`'s `timeout` ends a hung file's process under process isolation on every Node in
+  the matrix. If it does not, the runner starts one `node --test` process per file itself, and the
+  surface above is unchanged.
+- The final list of serial test files.
+- How long claude.ai takes to sync a new version back, and so whether 600 seconds catches most
+  uploads.
