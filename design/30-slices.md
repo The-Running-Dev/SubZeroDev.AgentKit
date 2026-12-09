@@ -379,7 +379,7 @@ Acceptance:
 Out of scope: skipping anything on pull requests; changing `release.yml` or `publish-release.ts`.
 
 ## S46 — The chat bundle uploads by hand, with one command and no browser to close
-Status: todo
+Status: done
 Delivers: Someone publishing the chat bundle runs one command. It opens the upload page, gives
 them the file and notices on its own when claude.ai has the new version. Nothing drives a
 browser, and nothing asks them to close Firefox first.
