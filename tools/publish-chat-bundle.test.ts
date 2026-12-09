@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { SOURCE } from './build-chat-bundle.ts';
-import { chatBundleNotice, chatBundleStatus, readRecord, syncedBundles } from './lib/chat-bundle-state.ts';
+import { chatBundleNotice, chatBundleStatus, readRecord, recordPath, settlePending, settledPending, syncedBundles } from './lib/chat-bundle-state.ts';
 import { run } from './lib/process.ts';
 import type { ProcessOptions, Runner } from './lib/process.ts';
 import type { BrowserUploadInput } from './lib/claude-browser.ts';
@@ -262,4 +262,77 @@ test('a hand-over watch that fails leaves the build pending and falls back to --
   assert.match(result.Next, /record it: node ".*" --uploaded$/);
   assert.equal(readRecord(home).Pending?.Tag, 'v2026.01.02');
   assert.equal(chatBundleStatus(root, home).Current, false);
+});
+
+// A build handed over and never recorded, which claude.ai has since synced back: full SHA in the copy.
+function handedOverAndSynced() {
+  const root = kit(), home = temp();
+  const built = publishChatBundle({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux' });
+  const full = git(root, 'rev-parse', 'HEAD').trim();
+  synced(home, `Built from \`${built.Tag}\` (\`${full}\`), source <${SOURCE}>.\n`);
+  return { root, home, built };
+}
+
+test('a pending build a synced copy carries is settled, and the status stops reporting it pending without writing (S41.1)', () => {
+  const { root, home, built } = handedOverAndSynced();
+  const before = readFileSync(recordPath(home));
+  assert.deepEqual(settledPending(home), readRecord(home).Pending);
+  assert.equal(settledPending(home)?.Sha, built.Sha);
+  const status = chatBundleStatus(root, home);
+  assert.deepEqual([status.Pending, status.Current, status.Published?.From], [null, true, 'synced']);
+  assert.doesNotMatch(chatBundleNotice(root, home), /--uploaded/);
+  assert.deepEqual(readFileSync(recordPath(home)), before, 'the record file is byte-identical');
+});
+
+test('settlePending promotes a settled build and writes nothing otherwise (S41.2)', () => {
+  const { home, built } = handedOverAndSynced();
+  const settled = settlePending(home, '2026-12-09T00:00:00.000Z');
+  assert.equal(settled?.Sha, built.Sha);
+  const record = readRecord(home);
+  assert.deepEqual([record.Tag, record.Sha, record.UploadedAt, record.Pending], [built.Tag, built.Sha, '2026-12-09T00:00:00.000Z', undefined]);
+  // Nothing pending now: null, and the file is untouched.
+  const after = readFileSync(recordPath(home));
+  assert.equal(settlePending(home, '2026-12-10T00:00:00.000Z'), null);
+  assert.deepEqual(readFileSync(recordPath(home)), after);
+
+  // A pending build the synced copies do not carry stays pending.
+  const root = kit(), other = temp();
+  publishChatBundle({ kitRoot: root, home: other, runner: recorder().runner, open: false, platform: 'linux' });
+  synced(other, `Built from \`v2025.01.01\` (\`abcdef1\`), source <${SOURCE}>.\n`);
+  const untouched = readFileSync(recordPath(other));
+  assert.equal(settledPending(other), null);
+  assert.equal(settlePending(other, '2026-12-09T00:00:00.000Z'), null);
+  assert.deepEqual(readFileSync(recordPath(other)), untouched);
+  assert.ok(chatBundleStatus(root, other).Pending);
+  // And with no record at all there is nothing to settle and nothing is written.
+  const empty = temp();
+  assert.equal(settlePending(empty, '2026-12-09T00:00:00.000Z'), null);
+  assert.equal(existsSync(recordPath(empty)), false);
+});
+
+test('a publish run settles the synced pending build before it builds, even when the new build is handed over (S41.3)', () => {
+  const { root, home, built } = handedOverAndSynced();
+  put(root, 'skills/alpha/SKILL.md', '---\nname: alpha\ndescription: Alpha command, changed\n---\n\nBody.\n');
+  git(root, 'commit', '-qam', 'change');
+  git(root, 'tag', 'v2026.01.03');
+  const next = publishChatBundle({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux', now: new Date('2026-12-09T00:00:00Z') });
+  assert.notEqual(next.Sha, built.Sha);
+  const record = readRecord(home);
+  assert.deepEqual([record.Tag, record.Sha, record.UploadedAt], [built.Tag, built.Sha, '2026-12-09T00:00:00.000Z']);
+  assert.deepEqual([record.Pending?.Tag, record.Pending?.Sha], ['v2026.01.03', next.Sha]);
+});
+
+test('an unreadable synced copy counts as absent: no error, and nothing settles (S41.4)', () => {
+  const root = kit(), home = temp();
+  publishChatBundle({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux' });
+  // A SKILL.md that is a folder cannot be read.
+  mkdirSync(join(home, '.claude/skills/synced/account_1/agentkit-chat/SKILL.md'), { recursive: true });
+  assert.deepEqual(syncedBundles(home), []);
+  assert.equal(settledPending(home), null);
+  assert.equal(settlePending(home, '2026-12-09T00:00:00.000Z'), null);
+  assert.ok(chatBundleStatus(root, home).Pending);
+  // Nor can a synced folder that is a file.
+  const flat = temp();
+  put(flat, '.claude/skills/synced', 'not a folder\n');
+  assert.deepEqual(syncedBundles(flat), []);
 });
