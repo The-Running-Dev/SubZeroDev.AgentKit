@@ -244,3 +244,240 @@ any time, since they never write.
 2. The index grows by a line per entry. At about 1 000 entries it would pass 100 KB. When it gets
    there, should the index itself roll into the archive, with the live index covering a recent span?
    Not needed for some years at the current rate.
+
+## Round 2026-12-09 — a parallel, self-counting test run, a hand-guided upload and one gh adapter
+
+The scope and the four agreed premises are in `00-brief.md` § *Round 2026-12-09 — a faster,
+self-checking slice loop*. The approaches chosen are the **parallel per-file runner** with
+touched-test selection locally and no re-run on main, **per-file accounting**, the **hand-guided
+upload only**, and **one gh adapter** (`90-decisions.md`, 2026-12-09).
+
+### Data model
+
+**Test run.** The unit is a test file. The runner's input is every `*.test.ts` file under `tools/`,
+as today, and whether each must run alone. Its output is one record per file: the path, an outcome
+(`passed`, `failed`, `empty`, `crashed` or `timed-out`), counts of passed, failed, skipped and
+cancelled tests, and the duration. It also outputs the totals. Nothing is persisted. The records
+print as the run's last lines, and as JSON with `--json`. No test count is stored in the
+repository: the files in the tree are the expected set.
+
+**Serial marker.** Some test files use a resource other files also use: a fixed path outside a
+temporary directory, a fixed port or the real home directory. Such a file declares it with a marker
+comment in its first lines. Marked files run one at a time, after the parallel batch. A file that
+only changes its own `process.env` or working directory needs no marker, since each file now has
+its own process.
+
+**Touched-test selection.** The inputs are a base revision (the merge base with the default
+branch) and the working tree. The output is the list of test files to run, or "all". A test file
+is selected when any of these hold:
+
+- its static import closure contains a changed file (relative `import` and `import type`
+  specifiers, followed through `tools/`);
+- it is itself changed;
+- it names a changed non-TypeScript path as a literal string, such as a skill, `AGENTS.shared.md`,
+  a workflow or a fixture.
+
+The selection is "all" when the diff cannot be read, or when the changed files include any of:
+
+- `package.json`, `package-lock.json` or `tsconfig.json`;
+- the runner or the selector themselves.
+
+**Local gate.** Entries in `.github/gates.json` gain an optional `local` command. `/next` runs an
+entry's `local` command where there is one, and its `command` otherwise. CI ignores the field, and
+the gates check still compares `command` with the workflows. In this repository, the `node / test`
+entry's local command is the touched-test run.
+
+**Main re-run proof.** The input is a commit pushed to main. The commit counts as "already
+verified" only when all of these hold:
+
+- exactly one merged pull request has the commit as its merge commit;
+- the commit's tree equals the tree of that pull request's head commit;
+- the newest `verify` run for that head commit from a `pull_request` event concluded `success`.
+
+Anything else counts as "not verified". That includes no pull request, two pull requests, a
+different tree, a run that is unfinished or failed, and any failed gh call. Both trees and the run
+are read from GitHub, so no clone of the pull request's head is needed.
+
+**Chat-bundle record.** Unchanged: `~/.agent-kit-state/chat-bundle.json`. The browser profile in
+`~/.agent-kit-state/claude-browser/` is no longer read or written. It stays on disk until the user
+removes it.
+
+**gh results.** Every call returns the same shape: whether gh ran, its exit code, the parsed JSON
+(for a JSON call), a failure name, and a one-line detail for messages. stderr is kept only for the
+detail and for classifying a non-zero exit.
+
+### Module boundaries
+
+```
+npm test ──────────────► tools/test-runner.ts ──► tools/lib/test-run.ts ──► node:test run()
+npm run test:changed ──► tools/test-runner.ts ──► tools/lib/test-selection.ts
+skills/next (gates) ───► tools/test-gates-cache.ts
+
+verify.yml (push to main) ──► tools/reuse-pr-verification.ts ──► tools/lib/github.ts
+
+tools/publish-chat-bundle.ts ──► tools/lib/chat-bundle-state.ts ◄── skill reader notice
+
+merge-pull-request.ts, wait-pull-request-check.ts, get-next-slice.ts,
+publish-release.ts, lib/merged-pr-evidence.ts, reuse-pr-verification.ts ──► tools/lib/github.ts ──► gh
+```
+
+- **`tools/lib/test-run.ts`** is pure. It plans the run (the parallel set, the serial set and the
+  concurrency) and turns the event stream into per-file records and a verdict. It touches no
+  process and no file system.
+- **`tools/lib/test-selection.ts`** is pure. Given file texts and the changed paths, it returns the
+  selection. The import scan is textual and needs no TypeScript compiler.
+- **`tools/test-runner.ts`** owns the processes. It finds the files and reads the diff for
+  `--changed`. It drives `node:test`'s `run()` with process isolation, then prints the records and
+  exits. It is the only module that starts test processes.
+- **`tools/test-gates-cache.ts`** reads and validates the `local` field.
+- **`tools/reuse-pr-verification.ts`** decides "already verified" for a push to main and writes the
+  answer as a workflow output. It only reads from GitHub.
+- **`tools/lib/github.ts`** owns every gh process: the arguments, the cleaned environment, the
+  timeout, parsing JSON from stdout, and classifying failures. It is the only module that names the
+  `gh` executable, and it depends only on `lib/process.ts`.
+- **`tools/publish-chat-bundle.ts`** owns the order: validate, settle, build, record pending, hand
+  over, watch the synced folder, record.
+- **`tools/lib/chat-bundle-state.ts`** still owns the record and the settled rule, unchanged.
+- **`tools/lib/claude-browser.ts`** and its test are removed.
+
+Every arrow points from caller to callee and none points back, so the graph is acyclic.
+
+### Control flow
+
+**An agent checks a slice locally.** `/next` reads the gates. For `node / test` it runs
+`npm run test:changed`. That run selects test files from the merge base and runs only those, through
+the same runner and accounting as a full run. When no files are selected, the run passes and its
+output line says so. The typecheck and the other gates run as now. CI runs the full suite on the pull
+request, and the merge script waits for it as today.
+
+**A full run.** The runner lists the test files and splits off the serial ones. It starts the rest
+through `run()` with process isolation. Concurrency is the available parallelism less one, and at
+least one, so CI's two- to four-core runners run one to three files at a time. Each file has a time
+limit, and a file that runs past it is ended and recorded as `timed-out`. Then the serial files run
+one at a time.
+
+The accounting checks every listed file:
+
+- a file that reported no test is `empty`;
+- a file whose process exited non-zero without a failed test is `crashed`.
+
+The run passes only when every file `passed`. Otherwise it prints one line per file that did not,
+then the totals (files, tests, passed, failed and skipped), and exits 1. Removing
+`--test-force-exit` and the in-process imports removes the suspected cause of #570, and the
+accounting would catch that failure either way.
+
+**A pull request merges.** On the push to main, verify first runs `reuse-pr-verification.ts` in a
+small job. When it says "already verified", the `node` matrix job is skipped by its condition. The
+`checks` job still runs, since the attribution check over the pushed range and the install checks
+are cheap. The workflow concludes `success`, so `release.yml` fires, and `publish-release.ts`'s
+`verifyState` sees a successful push run as today. When it says "not verified", everything runs as
+today.
+
+**A chat-bundle publish.** In order, the command:
+
+1. validates `--url`;
+2. settles a pending build that the synced copy already carries;
+3. builds the bundle and records it as pending;
+4. copies the file's path to the clipboard;
+5. opens the plugin page in the system's default browser;
+6. prints the three hand-over steps.
+
+It then watches `~/.claude/skills/synced/` for a copy that carries the build's SHA, for up to
+`--wait-seconds`: 600 by default, and 0 skips the watch.
+
+- If the copy is seen, the command settles the pending build through `settlePending`, which records
+  the upload as `--uploaded` does, and reports `Confirmed`.
+- If it is not, the command reports `HandedOver` and leaves the build pending. Any later status
+  read or publish run settles it once the copy arrives. `--uploaded` remains for a machine where
+  claude.ai's sync never arrives.
+
+`--manual` is still accepted and means the same as no flag. `--browser` is refused as an unknown
+option.
+
+**A script calls gh.** It calls the adapter with the subcommand's arguments. The adapter runs gh
+with the agent variables removed from the environment (`AI_AGENT`, `CLAUDECODE` and
+`CLAUDE_CODE_ENTRYPOINT`, kept in one constant). It sets `GH_PROMPT_DISABLED=1`, `NO_COLOR=1` and
+`GH_NO_UPDATE_NOTIFIER=1`. On exit 0, a JSON call parses stdout alone and stderr is ignored.
+
+On a non-zero exit, the adapter classifies the failure from the exit code and one pattern table.
+That table is the only place gh's wording is read. The names are `GhMissing`, `AuthRequired`,
+`NotFound`, `NoChecks`, `RateLimited`, `TimedOut`, `Unparseable` and `Failed`. Callers map them to
+their own results as today, such as `PullRequestMissing`, `NoChecksConfigured` and `GhUnavailable`.
+
+### Distribution
+
+All four changes ship in the kit checkout through the normal release and `/sync` or `setup.ts`. The
+changed `/next` text and the gates `local` field reach other repositories through the kit. A
+repository without a `local` field behaves exactly as before. The verify-workflow change and the
+runner belong to this repository. The chat bundle loses nothing, since the driver was never in it,
+and README's upload section is rewritten. A user's `~/.agent-kit-state/claude-browser/` profile
+stays until they remove it.
+
+### Failure modes
+
+| Where | What fails | Detected by | What happens | Left behind |
+|---|---|---|---|---|
+| Selection | A dependency the scan cannot see: a dynamic import, a path built at run time, a file read by a computed name | CI's full run on the pull request | The local run passes and CI fails; the agent fixes it in the same branch | one CI round trip |
+| Selection | The diff cannot be read (no merge base, a shallow clone) | the selector | Selects all | a full local run |
+| Runner | A test file loads no tests (the #570 shape) | accounting: `empty` | The run fails, naming the file | — |
+| Runner | A file hangs | the per-file limit | That file is `timed-out`; the rest finish | — |
+| Runner | A file's process dies | a non-zero exit without a failed test | `crashed`, named | — |
+| Runner | Two parallel files collide on a shared resource | an intermittent failure in one of them | Fixed in that file (a temporary directory), or the file is marked serial | a flaky failure until then |
+| Runner | `run()` behaves differently on one Node version (the per-file limit, the events) | the runner's own tests on the matrix | The slice that builds the runner settles it; the fallback is that the runner starts one `node --test` process per file itself | — |
+| Main skip | The proof compares the wrong commits | the reuse script's own tests | Every condition must hold, and any doubt means "not verified"; when the proof holds, the pull request's run already covered the identical tree | — |
+| Main skip | The GitHub API is unavailable | the adapter | "Not verified"; the full run goes ahead | a slower main run |
+| Upload | claude.ai's sync never arrives on this machine | the watch runs out | `HandedOver`; the build stays pending until `--uploaded` | pending build |
+| Upload | The user uploads a different file | the synced copy's SHA differs | Not confirmed; the build stays pending, and the skill reader reports claude.ai behind | pending build |
+| Upload | No default browser, or opening it fails | the open command's exit code | Prints the URL; the rest runs as normal | — |
+| gh | A new gh prints something on stderr after success | — | Ignored | — |
+| gh | gh renames a JSON field | the caller's shape check | `Unparseable`, naming the field | — |
+| gh | gh rewords an error | the pattern table misses it | Classified `Failed`, with the detail; callers already treat an unknown failure as a refusal | a less specific refusal |
+
+### Concurrency and ordering
+
+**Runner.** The parallel files share nothing in a process. The serial set runs after the parallel
+batch, so a marked file never overlaps another. Concurrency is the only setting, and
+`--concurrency 1` reproduces the old order for debugging. For a given tree, the selection, the run
+and the verdict are deterministic apart from output order, and the runner sorts its output by path
+before printing.
+
+**Main skip.** The proof reads state that cannot change for the commit in question: a merged pull
+request's head and its completed runs. A later re-run of the pull request's verify changes nothing
+already decided, since the newest run is read at decision time.
+
+**Upload.** The record has one writer at a time, the publish run, and the watch only reads the
+synced folder. A second publish run during the watch records a newer pending build. The first run
+then settles through `settlePending`, which settles whichever pending build the synced copy
+carries, so it never records a build that claude.ai did not get.
+
+**gh.** The adapter keeps no state.
+
+### Alternatives considered
+
+1. **Process changes only.** Touched tests locally and no re-run on main, without the parallel
+   runner. It is smaller, but Windows CI stays at about 10.5 minutes per pull request, and a silent
+   short run like #570 stays possible. Rejected.
+2. **Drop Windows from pull-request CI and keep it on main.** It is the fastest, but #559, #564 and
+   #568 were Windows-only this month. Finding those after the merge means a broken main. Rejected.
+3. **Shard the suite across CI jobs.** It needs the per-file runner anyway, and it repeats the
+   runner start-up and `npm ci` in every shard. Parallel files on each runner come first. Deferred,
+   not rejected.
+4. **A stored expected test count.** It goes stale with every new test. The set of files in the
+   tree is an expectation that keeps itself current. Rejected.
+5. **Keep the browser driver for Chromium only.** It still breaks on every claude.ai page change.
+   Closing Firefox was only one of its costs. Rejected.
+6. **A CI canary that runs the real gh.** It sees CI's gh, not the user's local one, which is the
+   one that broke. Rejected.
+7. **Skip the main re-run on trust in the merge script, since it merges only green heads.** That
+   ignores that main may have moved since the pull request was tested. The tree comparison is what
+   makes the skip sound. Rejected.
+
+### Open questions
+
+- Whether `run()`'s `timeout` under process isolation ends a hung file's process alike on Node
+  22.18, 24 and 26. The runner slice settles it, with one child process per file as the fallback.
+- Which test files need the serial marker. These show up when the parallel runner first runs,
+  repeated in CI and locally.
+- Windows CI time once files run in parallel on a four-core runner. It is measured in the runner
+  slice's pull request.
+- How long claude.ai takes to sync a new version back. This is carried over from the last round.
