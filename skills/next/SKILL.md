@@ -60,7 +60,11 @@ Preparation belongs to this assignment; never ask the user to move files or run 
   Rejected: <each reading not taken, and why>
   ```
 
-  Never edit or remove an existing entry. Change nothing else in `design/`.
+  Then run `node tools/decisions.ts --rotate --repo-root .` in this same branch. It moves the oldest entries word for word into `design/decisions/` once the live entries pass 64 KiB, and regenerates the `## Index`; below that, with nothing archived, it changes nothing. Its writes ride in the slice's pull request. A log that has never been rotated is rotated by this first run; nothing else is needed. `State: Refused` names the files and the entry it could not place: that is a blocker.
+
+  Never edit or remove an existing entry; rotation moves one only word for word. Change nothing else in `design/`.
+
+  To read an archived entry, run `node tools/decisions.ts --show "<words from its heading>"`: every entry, live or archived, whose heading holds all the words.
 
 ## 3. Check it locally
 
@@ -131,7 +135,7 @@ When step 1 returns `Finished`, go to step 7.
 
 The spec holds still while slices are built against it; once the plan is finished, bring it up to date with what was built, in this same session. This is `/align` without the questions: it changes the documents only where the answer is already settled.
 
-1. **Gather**, from the default branch: the *Differs from design* section of every pull request merged since `design/10-design.md` or `design/20-contract.md` last changed (`gh pr list --state merged --search "merged:>=<date>" --json number,title,body`); the `90-decisions.md` entries added since that date; and the findings of `node tools/test-design.ts --repo-root .`. If all three are empty, there is nothing to reconcile: skip to the report.
+1. **Gather**, from the default branch: the *Differs from design* section of every pull request merged since `design/10-design.md` or `design/20-contract.md` last changed (`gh pr list --state merged --search "merged:>=<date>" --json number,title,body`); the `90-decisions.md` entries added since that date, wherever rotation has put them (`node tools/decisions.ts --since <date> --repo-root .`); and the findings of `node tools/test-design.ts --repo-root .`. If all three are empty, there is nothing to reconcile: skip to the report.
 2. **Sort** each divergence, checking it against the code (`path:line`) rather than trusting the note:
    - **Transcription** — a renamed script, field or option, a moved file, a changed count, a contract table that no longer matches the tree. Correct the document.
    - **Already decided** — a `90-decisions.md` entry records the call (the ones step 2 appended). Make the document say what the entry chose, citing it.

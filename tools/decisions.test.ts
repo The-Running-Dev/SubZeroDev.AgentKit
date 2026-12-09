@@ -90,3 +90,68 @@ test('--rotate is required, and a missing log is an error', () => {
   assert.equal(missing.code, 1);
   assert.match(missing.stderr, /90-decisions\.md does not exist/);
 });
+
+const ARCHIVED = [
+  '# Decision log\n\n## Index\n\n<!-- generated -->\n\n- 2026-12-03 — S9: keep the slice\n- 2026-11-02 — S4: a slice dropped late → decisions/2026-11-01.md\n',
+  entry('2026-12-03', 'S9: keep the slice'),
+].join('\n');
+const ARCHIVE = ['# Decision log archive\n', entry('2026-11-02', 'S4: a Slice DROPPED late'), entry('2026-11-01', 'S2: slice kept, then dropped')].join('\n');
+
+test('S38.1 --show finds live and archived entries by every heading word, any case, and writes nothing', () => {
+  const root = temp(); put(root, LIVE_PATH, ARCHIVED); put(root, 'design/decisions/2026-11-01.md', ARCHIVE);
+  const before = snapshot(root);
+  const found = cli('--show', 'slice dropped', '--repo-root', root);
+  assert.equal(found.code, 0, found.stderr);
+  const out = JSON.parse(found.stdout);
+  assert.equal(out.State, 'Found');
+  assert.deepEqual(out.Entries.map((e: { Heading: string; Path: string }) => [e.Heading, e.Path]), [
+    ['### 2026-11-02 — S4: a Slice DROPPED late', 'design/decisions/2026-11-01.md'],
+    ['### 2026-11-01 — S2: slice kept, then dropped', 'design/decisions/2026-11-01.md'],
+  ]);
+  assert.ok(out.Entries[0].Text.startsWith('### 2026-11-02 — S4: a Slice DROPPED late\nContext: x'));
+  const live = JSON.parse(cli('--show', 'KEEP the', '--repo-root', root).stdout);
+  assert.deepEqual(live.Entries.map((e: { Path: string }) => e.Path), [LIVE_PATH]);
+  const none = cli('--show', 'slice renamed', '--repo-root', root);
+  assert.equal(none.code, 1);
+  assert.deepEqual(JSON.parse(none.stdout), { State: 'NotFound', Entries: [] });
+  assert.deepEqual(snapshot(root), before);
+});
+
+test('S38.2 --since returns entries on or after the date wherever they sit, newest first; one mode only', () => {
+  const root = temp(); put(root, LIVE_PATH, ARCHIVED); put(root, 'design/decisions/2026-11-01.md', ARCHIVE);
+  const before = snapshot(root);
+  const since = cli('--since', '2026-11-02', '--repo-root', root);
+  assert.equal(since.code, 0, since.stderr);
+  assert.deepEqual(JSON.parse(since.stdout).Entries.map((e: { Heading: string }) => e.Heading.slice(4, 14)), ['2026-12-03', '2026-11-02']);
+  assert.equal(cli('--since', '2027-01-01', '--repo-root', root).code, 1);
+  assert.equal(cli('--since', '1 Dec', '--repo-root', root).code, 1);
+  for (const pair of [['--rotate', '--show', 'x'], ['--show', 'x', '--since', '2026-01-01'], ['--rotate', '--since', '2026-01-01']]) {
+    const both = cli(...pair, '--repo-root', root);
+    assert.equal(both.code, 1, pair.join(' '));
+    assert.match(both.stderr, /exactly one of --rotate, --show and --since/);
+  }
+  assert.deepEqual(snapshot(root), before);
+});
+
+test('S38.5 a never-rotated log is rotated by the first append that follows /next\'s documented sequence', () => {
+  const next = readFileSync(fileURLToPath(new URL('../skills/next/SKILL.md', import.meta.url)), 'utf8');
+  assert.match(next, /`node tools\/decisions\.ts --rotate --repo-root \.`/);
+  const root = temp(); put(root, LIVE_PATH, LOG);
+  const before = allEntries({ Live: readFileSync(join(root, LIVE_PATH), 'utf8'), Archives: [] }).map(e => e.Text);
+  // The append step as the skill states it: directly above the newest existing `### ` entry.
+  const added = entry('2026-01-07', 'S7: the newest call');
+  const text = readFileSync(join(root, LIVE_PATH), 'utf8');
+  const at = text.indexOf('\n### ') + 1;
+  put(root, LIVE_PATH, `${text.slice(0, at)}${added}\n${text.slice(at)}`);
+  // The rotate step, then the same command once more: the second run changes nothing.
+  const first = cli('--rotate', '--limit', '3000', '--repo-root', root);
+  assert.equal(first.code, 0, first.stderr);
+  assert.equal(JSON.parse(first.stdout).State, 'Rotated');
+  assert.equal(JSON.parse(cli('--rotate', '--limit', '3000', '--repo-root', root).stdout).State, 'Unchanged');
+  const files = snapshot(root);
+  const archives = Object.entries(files).filter(([p]) => p !== LIVE_PATH).map(([Path, Text]) => ({ Path, Text }));
+  const after = allEntries({ Live: files[LIVE_PATH], Archives: archives }).map(e => e.Text);
+  assert.deepEqual(after, [added, ...before]);
+  assert.match(files[LIVE_PATH], /^## Index$/m);
+  assert.ok(archives.length > 0);
+});

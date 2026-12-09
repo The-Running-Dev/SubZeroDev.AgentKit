@@ -1,16 +1,22 @@
 // The decision log's files: reads design/90-decisions.md and design/decisions/, rotates them
-// through tools/lib/decision-log.ts, and writes the result. The only writer of `## Index` and of
-// design/decisions/.
+// through tools/lib/decision-log.ts and writes the result (--rotate), or looks entries up in all of
+// them without writing (--show, --since). The only writer of `## Index` and of design/decisions/.
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { integerOption, parseOptions } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
-import { ARCHIVE_DIR, DECISION_LOG_LIMIT, DecisionLogError, LIVE_PATH, rotate } from './lib/decision-log.ts';
-import type { LogFiles, Rotation } from './lib/decision-log.ts';
+import { ARCHIVE_DIR, DECISION_LOG_LIMIT, DecisionLogError, LIVE_PATH, entriesSince, findEntries, rotate } from './lib/decision-log.ts';
+import type { DecisionEntry, LogFiles, Rotation } from './lib/decision-log.ts';
 
 export const options = {
   'repo-root': { type: 'string' }, rotate: { type: 'boolean' }, limit: { type: 'string' },
+  show: { type: 'string' }, since: { type: 'string' },
 } as const;
+
+export interface LookupResult {
+  State: 'Found' | 'NotFound';
+  Entries: { Heading: string; Path: string; Text: string }[];
+}
 
 export interface RotateResult {
   State: 'Rotated' | 'Unchanged' | 'Refused';
@@ -65,12 +71,32 @@ export function rotateRepository(root: string, limit = DECISION_LOG_LIMIT, fs: W
   return { State: 'Rotated', Moved: rotation.Moved, Written: writeRotation(root, rotation, fs), Refusal: null };
 }
 
+// Read-only lookups across the live file and every archive file, newest first.
+export function lookup(root: string, query: { show?: string; since?: string }): LookupResult {
+  const files = readLogFiles(root);
+  const found: DecisionEntry[] = query.show !== undefined ? findEntries(files, query.show) : entriesSince(files, query.since ?? '');
+  return {
+    State: found.length ? 'Found' : 'NotFound',
+    Entries: found.map(({ Heading, Path, Text }) => ({ Heading, Path, Text })),
+  };
+}
+
 if (isMain(import.meta.url)) await main(() => {
   const o = parseOptions(options);
-  if (!o.rotate) throw new Error('Give --rotate.');
+  const modes = [o.rotate ? '--rotate' : '', o.show !== undefined ? '--show' : '', o.since !== undefined ? '--since' : ''].filter(Boolean);
+  if (modes.length !== 1) throw new Error(`Give exactly one of --rotate, --show and --since${modes.length ? ` (got ${modes.join(', ')})` : ''}.`);
+  const root = o['repo-root'] ?? process.cwd();
+  if (o.show !== undefined || o.since !== undefined) {
+    if (o.show !== undefined && o.show.trim() === '') throw new Error('--show needs words from the heading.');
+    if (o.since !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(o.since)) throw new Error('--since takes a date as YYYY-MM-DD.');
+    const result = lookup(root, { show: o.show, since: o.since });
+    writeJson(result);
+    if (result.State === 'NotFound') process.exitCode = 1;
+    return;
+  }
   const limit = integerOption(o.limit, 'limit', DECISION_LOG_LIMIT);
   if (limit < 1) throw new Error('--limit must be at least 1.');
-  const result = rotateRepository(o['repo-root'] ?? process.cwd(), limit);
+  const result = rotateRepository(root, limit);
   writeJson(result);
   if (result.State === 'Refused') process.exitCode = 1;
 });
