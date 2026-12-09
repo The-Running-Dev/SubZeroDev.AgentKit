@@ -109,7 +109,14 @@ export async function invokeMerge(input: MergeOptions, runner: Runner = run, wai
   if (input.deleteBranch) args.push('--delete-branch');
   const merge = createGh(runner).run(args);
   if (merge.Failure === 'GhMissing') return result('NotEvaluated', { Refusal: 'GhUnavailable', Passed, Detail: merge.Detail });
-  if (!merge.Ok) return result('Refused', { Refusal: 'MergeRejected', Passed, Detail: merge.Detail });
+  if (!merge.Ok) {
+    // gh merges on the server first, then switches the local checkout and deletes the local branch;
+    // when only that local step fails, the pull request is merged and gh still exits non-zero (#576).
+    const landed = getPullRequestState(input, runner);
+    if (!landed.Failure && landed.State?.toUpperCase() === 'MERGED' && landed.HeadSha?.toLowerCase() === input.headSha.toLowerCase())
+      return result('Merged', { Passed, Detail: 'Merged on GitHub; gh then failed locally: ' + merge.Detail });
+    return result('Refused', { Refusal: 'MergeRejected', Passed, Detail: merge.Detail });
+  }
   return result('Merged', { Passed });
 }
 if (isMain(import.meta.url)) await main(async () => {

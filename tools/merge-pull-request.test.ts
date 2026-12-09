@@ -85,6 +85,30 @@ test('uses the requested merge method', async () => {
 test('server rejection is Refused and carries the diagnostic', async () => {
   const r = await invokeMerge(input, mock({ merge: 'Protected branch update failed', mergeCode: 1 }).runner, wait); assert.equal(r.State, 'Refused'); assert.equal(r.Refusal, 'MergeRejected'); assert.match(r.Detail, /Protected branch/);
 });
+function landedMock(after: { state: string; headRefOid: string } | 'unreadable') {
+  let merged = false;
+  const runner: Runner = (_command, args) => {
+    if (args[0] === 'pr' && args[1] === 'view') {
+      if (!merged) return response({ state: 'OPEN', isDraft: false, headRefOid: 'abc123' });
+      return after === 'unreadable' ? response('', 1) : response({ isDraft: false, ...after });
+    }
+    if (args[0] === 'repo') return response({ owner: { login: 'o' }, name: 'r' });
+    if (args[0] === 'api') return response(page());
+    merged = true;
+    return { code: 1, found: true, stdout: '', stderr: 'failed to run git: error: Your local changes would be overwritten by checkout' };
+  };
+  return runner;
+}
+test('#576: gh failing after the server merged reports Merged, with what failed locally', async () => {
+  const r = await invokeMerge({ ...input, deleteBranch: true }, landedMock({ state: 'MERGED', headRefOid: 'abc123' }), wait);
+  assert.equal(r.State, 'Merged'); assert.equal(r.Refusal, ''); assert.match(r.Detail, /Merged on GitHub.*overwritten by checkout/); assert.equal(mergeExitCode(r.State), 0);
+});
+test('#576: a non-zero merge stays MergeRejected while the pull request is open, at another head, or unreadable', async () => {
+  for (const after of [{ state: 'OPEN', headRefOid: 'abc123' }, { state: 'MERGED', headRefOid: 'deadbee' }, 'unreadable'] as const) {
+    const r = await invokeMerge(input, landedMock(after), wait);
+    assert.equal(r.State, 'Refused', JSON.stringify(after)); assert.equal(r.Refusal, 'MergeRejected'); assert.match(r.Detail, /overwritten by checkout/);
+  }
+});
 test('dry run evaluates every gate but does not merge', async () => {
   const m = mock(); const r = await invokeMerge({ ...input, dryRun: true }, m.runner, wait); assert.equal(r.State, 'WouldMerge'); assert.equal(m.calls.some(a => a[1] === 'merge'), false); assert.ok(m.calls.some(a => a[0] === 'api'));
 });
