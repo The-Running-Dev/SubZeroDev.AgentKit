@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { testGatesCache } from './test-gates-cache.ts';
 import { temp, put } from './lib/fixtures.ts';
@@ -21,3 +22,34 @@ test('a committed gates file is the answer, whatever the cache holds', () => { c
 test('a committed gates file is read when no cache exists', () => { const r = fixture(); put(r, '.github/gates.json', JSON.stringify({ gates: JSON.parse(gates) })); assert.equal(testGatesCache(r).Status, 'Committed'); });
 test('a malformed committed gates file is Invalid, not a fallback to the cache', () => { for (const content of ['{invalid', '[]', '{"gates":[]}', '{"gates":[{"name":"x"}]}', JSON.stringify(JSON.parse(gates))]) { const c = testGatesCache(committed(content)); assert.equal(c.Status, 'Invalid', content); assert.deepEqual(c.Gates, []); assert.match(String(c.Detail), /\.github\/gates\.json must be an object/); } });
 test('writing the cache is refused while a gates file is committed', () => { const r = fixture(); put(r, '.github/gates.json', JSON.stringify({ gates: JSON.parse(gates) })); assert.throws(() => testGatesCache(r, true, gates), /\.github\/gates\.json is committed/); assert.equal(existsSync(join(r, '.claude/gates.json')), false); });
+test('a committed gate passes its local command through, and a file without local reads as before', () => {
+  const plain = [{ name: 'ci / lint', command: 'npm run lint' }];
+  const withLocal = [{ name: 'ci / test', command: 'npm run test', local: 'npm run test:changed' }, ...plain];
+  assert.deepEqual(testGatesCache(committed(JSON.stringify({ gates: plain }))), { Status: 'Committed', Path: '.github/gates.json', Gates: plain });
+  assert.deepEqual(testGatesCache(committed(JSON.stringify({ gates: withLocal }))), { Status: 'Committed', Path: '.github/gates.json', Gates: withLocal });
+});
+test('a local that is present and not a nonblank string makes the committed file Invalid', () => {
+  for (const local of ['', '  ', null, 42, ['npm test'], {}]) {
+    const c = testGatesCache(committed(JSON.stringify({ gates: [{ name: 'ci / test', command: 'npm test', local }] })));
+    assert.equal(c.Status, 'Invalid', JSON.stringify(local)); assert.deepEqual(c.Gates, []); assert.match(String(c.Detail), /local/);
+  }
+});
+test('the cache keeps a gate\'s local command and refuses a blank one', () => {
+  const r = fixture(); const withLocal = [{ name: 'Node', command: 'npm test', local: 'npm run test:changed' }];
+  testGatesCache(r, true, JSON.stringify(withLocal)); assert.deepEqual(testGatesCache(r).Gates, withLocal);
+  assert.throws(() => testGatesCache(fixture(), true, JSON.stringify([{ name: 'Node', command: 'npm test', local: ' ' }])), /local/);
+});
+const repo = (path: string) => readFileSync(fileURLToPath(new URL(`../${path}`, import.meta.url)), 'utf8');
+test('this repository\'s node / test gate runs the touched tests locally, and no workflow runs them', () => {
+  const { gates } = JSON.parse(repo('.github/gates.json')) as { gates: { name: string; command: string; local?: string }[] };
+  const nodeTest = gates.find(gate => gate.name === 'node / test');
+  assert.deepEqual(nodeTest, { name: 'node / test', command: 'npm run test', local: 'npm run test:changed' });
+  assert.equal(JSON.parse(repo('package.json')).scripts['test:changed'], 'node tools/test-runner.ts --changed');
+  const workflows = fileURLToPath(new URL('../.github/workflows/', import.meta.url));
+  for (const name of readdirSync(workflows)) {
+    assert.doesNotMatch(readFileSync(join(workflows, name), 'utf8'), /test:changed|test-runner\.ts --changed/, `.github/workflows/${name} runs the touched tests; CI must run every test`);
+  }
+});
+test('/next runs a gate\'s local command where it has one and its command otherwise', () => {
+  assert.match(repo('skills/next/SKILL.md').replace(/\s+/g, ' '), /Run a gate's `local` command where it has one and its `command` otherwise/);
+});

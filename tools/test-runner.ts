@@ -8,13 +8,14 @@ import {
   account, FILE_TIMEOUT_MS, formatVerdict, isSerial, planRun,
   type RunPlan, type RunVerdict, type TestEvent,
 } from './lib/test-run.ts';
+import { selectTests, type Selection } from './lib/test-selection.ts';
 
 // Runs every *.test.ts file under tools/ in its own Node process, several at a time, and accounts
 // for each one: a file that loads no test, crashes or hangs fails the run by name. Each file runs
 // as `node <file>` rather than under `node --test`, so the process the runner ends on a time-out is
 // the file itself, not a parent whose child outlives it.
 
-export const USAGE = 'node tools/test-runner.ts [--concurrency <n>] [--json] [<file>...]';
+export const USAGE = 'node tools/test-runner.ts [--changed [<base>]] [--concurrency <n>] [--json] [<file>...]';
 // A test seam: a fixture shortens the per-file limit through the environment, never a CLI option.
 export const FILE_TIMEOUT_ENV = 'AGENTKIT_TEST_FILE_TIMEOUT_MS';
 
@@ -22,15 +23,24 @@ const toolsDir = fileURLToPath(new URL('.', import.meta.url));
 const repoRoot = resolve(toolsDir, '..');
 const reporterUrl = new URL('./lib/test-reporter.ts', import.meta.url).href;
 
-export interface RunnerArgs { Files: string[]; Concurrency: number | undefined; Json: boolean }
+// `Base` is the ref `--changed` compares against; undefined means origin's default branch.
+export interface RunnerArgs {
+  Files: string[]; Concurrency: number | undefined; Json: boolean; Changed: boolean; Base: string | undefined;
+}
 
 export class UsageError extends Error {}
 
 export function parseArgs(argv: string[]): RunnerArgs {
-  const args: RunnerArgs = { Files: [], Concurrency: undefined, Json: false };
+  const args: RunnerArgs = { Files: [], Concurrency: undefined, Json: false, Changed: false, Base: undefined };
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index]!;
     if (arg === '--json') args.Json = true;
+    else if (arg === '--changed') {
+      args.Changed = true;
+      // The base is optional: the next argument is it unless it is an option or a test file.
+      const value = argv[index + 1];
+      if (value !== undefined && !value.startsWith('-') && !value.endsWith('.ts')) args.Base = argv[++index];
+    }
     else if (arg === '--concurrency') {
       const value = argv[++index];
       if (value === undefined || !/^\d+$/.test(value) || Number(value) < 1) {
@@ -53,6 +63,37 @@ export function discover(root = toolsDir): string[] {
     .filter(entry => entry.isFile() && entry.name.endsWith('.test.ts'))
     .map(entry => join(entry.parentPath, entry.name))
     .sort();
+}
+
+function git(args: string[]): string | null {
+  const result = spawnSync('git', args, { cwd: repoRoot, encoding: 'utf8', windowsHide: true });
+  return result.status === 0 ? result.stdout : null;
+}
+
+export interface ChangeSet { Base: string; MergeBase: string | null; Changed: string[] | null }
+
+// The paths changed since the merge base of HEAD and the base, uncommitted and untracked files
+// included. `Changed` is null when any of it cannot be read, and then every test file runs.
+export function changedSince(base?: string): ChangeSet {
+  const target = base ?? (git(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'])?.trim() || 'origin/main');
+  const mergeBase = git(['merge-base', 'HEAD', target])?.trim() || null;
+  if (!mergeBase) return { Base: target, MergeBase: null, Changed: null };
+  const diff = git(['diff', '--name-only', '--no-renames', '-z', mergeBase]);
+  const untracked = git(['ls-files', '--others', '--exclude-standard', '-z']);
+  if (diff === null || untracked === null) return { Base: target, MergeBase: mergeBase, Changed: null };
+  const changed = [...new Set(`${diff}${untracked}`.split('\0').filter(Boolean))].sort();
+  return { Base: target, MergeBase: mergeBase, Changed: changed };
+}
+
+// Every .ts file under tools/, read so the selection can follow imports and literal paths.
+function select(change: ChangeSet, testFiles: string[]): Selection {
+  const sources = new Map<string, string>();
+  for (const entry of readdirSync(toolsDir, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.ts')) continue;
+    const path = join(entry.parentPath, entry.name);
+    sources.set(display(path), readFileSync(path, 'utf8'));
+  }
+  return selectTests({ TestFiles: testFiles.map(display), Sources: sources, Changed: change.Changed });
 }
 
 interface FileRun { Events: TestEvent[]; Output: string }
@@ -166,10 +207,27 @@ if (isMain(import.meta.url)) await main(async () => {
     process.exitCode = 2;
     return;
   }
-  const { Verdict, Outputs } = await execute(paths.length ? paths : discover(), args.Concurrency, fileTimeout());
+  const log = args.Json ? process.stderr : process.stdout;
+  // Naming files runs exactly those files; only a run of the whole suite is narrowed to a change.
+  if (!paths.length) {
+    paths.push(...discover());
+    if (args.Changed) {
+      const change = changedSince(args.Base);
+      const selection = select(change, paths);
+      const since = `since ${change.Base}${change.MergeBase ? ` (${change.MergeBase.slice(0, 7)})` : ''}`;
+      if (selection.All) log.write(`Running every test file: ${selection.Reason}.\n`);
+      else {
+        const chosen = new Set(selection.Files);
+        paths.splice(0, paths.length, ...paths.filter(path => chosen.has(display(path))));
+        log.write(paths.length
+          ? `Running ${paths.length} test file${paths.length === 1 ? '' : 's'} affected by the change ${since}.\n`
+          : `No test file was affected by the change ${since}.\n`);
+      }
+    }
+  }
+  const { Verdict, Outputs } = await execute(paths, args.Concurrency, fileTimeout());
   // The output of every file that did not pass comes first, so the cause sits above the verdict.
   const failing = Verdict.Files.filter(file => file.Outcome !== 'passed');
-  const log = args.Json ? process.stderr : process.stdout;
   for (const file of failing) log.write(`\n── ${file.Path} (${file.Outcome}) ──\n${Outputs.get(file.Path) ?? ''}\n`);
   if (args.Json) process.stdout.write(`${JSON.stringify(Verdict)}\n`);
   else process.stdout.write(`\n${formatVerdict(Verdict)}`);
