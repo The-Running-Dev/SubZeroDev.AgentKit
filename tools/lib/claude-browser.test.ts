@@ -625,3 +625,116 @@ test('a sign-in that never came is not handed over, and the window stays open fo
   assert.deepEqual(handed, []);
   assert.deepEqual(run.launches, []);
 });
+
+test('a version history that renders after the menu is in the baseline, not read as a new upload (#560)', async () => {
+  // The menu is up before the history: two reads show no version, then the old "Replaced" notice.
+  const late = 'Agentkit chat\nVersion\nv3\nReplaced Agentkit chat';
+  const fake = fakePage();
+  let reads = 0;
+  const page: UploadPage = { ...fake.page, text: async () => ++reads <= 2 ? 'Agentkit chat' : late };
+  const clock = simulated();
+  const outcome = await uploadNewVersion(page, 'f', { ...clock, uploadMs: 1_000 });
+  assert.ok(!outcome.Uploaded && outcome.Step === 'confirm' && /no sign/.test(outcome.Reason));
+  assert.ok(!outcome.Uploaded && outcome.Baseline?.Replaced === 1);
+
+  // The watch with no baseline waits the same way for the page to show its version.
+  const watched = watchedPage(['Agentkit chat', late]);
+  assert.equal((await watchHandOver(watched.page, null, { ...simulated(), watchMs: 10_000 })).Confirmed, false);
+  // A page that never shows a version is taken as it is after a few reads, so a later notice still counts.
+  const bare = watchedPage(['Agentkit chat', 'Agentkit chat', 'Agentkit chat', 'Agentkit chat', 'Agentkit chat', 'Agentkit chat', 'Agentkit chat\nReplaced Agentkit chat']);
+  assert.deepEqual(await watchHandOver(bare.page, null, simulated()), { Confirmed: true, Version: '' });
+});
+
+test('names a Firefox that would not close after the upload, even one that was not open before (#560)', async () => {
+  const { run, launches, lines } = firefoxRun(claudeOverBidi({ type: 'error', error: 'unknown error', message: 'cannot close' }),
+    { WebSocketUrl: 'ws://fake/session', Launched: true, WasOpen: false });
+  assert.equal((await run).Uploaded, true);
+  assert.deepEqual(launches, []);
+  assert.match(lines.at(-1)!, /Firefox did not close after the upload \(unknown error: cannot close\); it is still open under remote control, so close it and open it again/);
+});
+
+// claude.ai's plugin page over DevTools, for the whole Chromium run; control as for claudeOverBidi.
+function claudeOverCdp(control: { botCheck?: boolean; text?: () => string; location?: string } = {}) {
+  const find = finders('agentkit-chat');
+  const state = { menu: false, dialog: false, file: false, uploaded: false, aimed: '' as Probe | '' };
+  const probeOf = (expression: string) => (['upload-button', 'file-input', 'upload-item', 'menu', 'dialog'] as Probe[]).find(probe => expression.includes(find[probe]));
+  const value = (v: unknown) => ({ result: { result: { type: typeof v, value: v } } });
+  return new FakeBrowser(({ method, params }) => {
+    if (method === 'Target.createTarget') return { result: { targetId: 'T1' } };
+    if (method === 'Target.attachToTarget') return { result: { sessionId: 'S1' } };
+    if (method === 'DOM.setFileInputFiles') state.file = true;
+    if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed') {
+      if (state.aimed === 'menu') state.menu = true;
+      if (state.aimed === 'upload-item') { state.menu = false; state.dialog = true; }
+      if (state.aimed === 'upload-button') { state.dialog = false; state.uploaded = true; }
+    }
+    if (method !== 'Runtime.evaluate') return { result: {} };
+    const expression: string = params.expression, probe = probeOf(expression);
+    if (expression === 'location.href') return value(control.location ?? 'https://claude.ai/plugins/id/agentkit-chat%40My%20Uploads');
+    if (expression.includes('innerText')) {
+      return value(control.text ? control.text() : control.botCheck ? CLOUDFLARE
+        : state.uploaded ? 'Agentkit chat\nVersion\nv4\nReplaced Agentkit chat' : 'Agentkit chat\nVersion\nv3');
+    }
+    if (control.botCheck) return value(false);
+    if (expression.includes('getBoundingClientRect')) { state.aimed = probe ?? ''; return value(JSON.stringify({ x: 5, y: 5 })); }
+    if (probe === 'file-input' && params.returnByValue === false) return { result: { result: { type: 'object', objectId: 'obj-1' } } };
+    return value(probe === 'menu' ? true : probe === 'upload-item' ? state.menu : probe === 'file-input' || probe === 'dialog' ? state.dialog
+      : probe === 'upload-button' ? state.dialog && state.file : false);
+  });
+}
+
+function chromiumRun(browser: FakeBrowser, launched: boolean, handOver?: BrowserUploadInput['handOver']) {
+  const dir = temp(), executable = join(dir, 'chrome.exe');
+  let time = 0;
+  writeFileSync(executable, '');
+  const run = uploadInBrowser({
+    url: 'https://claude.ai/plugins/id/agentkit-chat%40My%20Uploads', file: 'C:\\x\\agentkit-chat.skill', plugin: 'agentkit-chat',
+    chromiumProfile: join(dir, 'chromium'), browser: executable, handOver,
+    seams: { connect: async () => ({ WebSocketUrl: 'ws://fake/devtools', Launched: launched, WasOpen: false }), open: async () => new Wire(browser),
+      wait: async ms => { time += ms; }, clock: () => time },
+  });
+  return { run, elapsed: () => time };
+}
+
+test('hands a failed Chromium upload over, watches the page, and closes what it opened whatever the watch finds (#560)', async () => {
+  // A bot check the user passes, then their own upload: confirmed, and the browser AgentKit started closes.
+  const control: { botCheck?: boolean; text?: () => string } = { botCheck: true };
+  const browser = claudeOverCdp(control);
+  const reasons: string[] = [];
+  const confirmed = await chromiumRun(browser, true, reason => {
+    reasons.push(reason);
+    let reads = 0;
+    control.botCheck = false;
+    control.text = () => ++reads > 2 ? 'Agentkit chat\nVersion\nv4\nReplaced Agentkit chat' : 'Agentkit chat\nVersion\nv3';
+  }).run;
+  assert.deepEqual(reasons, ['claude.ai showed the browser AgentKit drives a Cloudflare bot check, which AgentKit does not try to get past']);
+  assert.deepEqual(confirmed, { Uploaded: true, Version: 'v4', By: 'hand-over', Browser: confirmed.Browser, PageOpen: false });
+  assert.ok(browser.methods().includes('Browser.close') && !browser.methods().includes('Target.closeTarget'));
+  assert.ok(!browser.methods().includes('Input.dispatchMouseEvent'), 'nothing on the check is clicked');
+
+  // A watch that runs out in a browser that was already running: only the tab AgentKit opened closes.
+  const quiet = claudeOverCdp({ botCheck: true });
+  const watch = chromiumRun(quiet, false, () => {});
+  const ran = await watch.run;
+  assert.ok(!ran.Uploaded && !ran.PageOpen);
+  assert.match(ran.Reason, /; then claude\.ai showed no new version in the 15 minutes AgentKit watched the window$/);
+  assert.ok(watch.elapsed() >= 900_000);
+  assert.ok(quiet.methods().includes('Target.closeTarget') && !quiet.methods().includes('Browser.close'));
+});
+
+test('a Chromium sign-in that never came is not handed over, and the window stays open for it (#560)', async () => {
+  const handed: string[] = [];
+  const browser = claudeOverCdp({ location: 'https://claude.ai/login' });
+  const outcome = await chromiumRun(browser, true, reason => handed.push(reason)).run;
+  assert.ok(!outcome.Uploaded && outcome.Step === 'sign-in' && outcome.SignInNeeded && outcome.PageOpen);
+  assert.deepEqual(handed, []);
+  assert.ok(!browser.methods().includes('Browser.close') && !browser.methods().includes('Target.closeTarget'));
+});
+
+test('uploads in Chromium and closes the browser it started (#560)', async () => {
+  const browser = claudeOverCdp();
+  const outcome = await chromiumRun(browser, true).run;
+  assert.deepEqual(outcome, { Uploaded: true, Version: 'v4', By: 'automation', Browser: outcome.Browser, PageOpen: false });
+  assert.deepEqual(browser.sent.find(c => c.method === 'DOM.setFileInputFiles')!.params, { files: ['C:\\x\\agentkit-chat.skill'], objectId: 'obj-1' });
+  assert.equal(browser.methods().at(-1), 'Browser.close');
+});
