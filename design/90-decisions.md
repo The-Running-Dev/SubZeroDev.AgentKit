@@ -203,8 +203,9 @@ no notion of elapsed time, and a page under a person's hands is read while they 
 single failed read says little.
 Chosen: `UploadOptions.clock` (default `Date.now`) beside `wait`; every per-step wait is clamped to
 what is left of `totalMs`, measured from the plugin page being ready, and a step that runs out
-reports `Step: 'time'`. One wire command already in flight is not cut short, so a stall can
-overrun the deadline by at most that command's own timeout. The watch ends at once on a closed
+reports `Step: 'time'`. A wire command already in flight is not cut short, and the confirm step
+makes one closing probe for an open dialog, so a stall can overrun the deadline by up to two
+commands' timeouts, about a minute. The watch ends at once on a closed
 connection, and after five consecutive unreadable polls otherwise. After any watch, confirmed or
 not, the window AgentKit drove is closed and a Firefox it started is started again; only a
 sign-in that never came is left open, and it is never handed over. The hand-over steps printed
