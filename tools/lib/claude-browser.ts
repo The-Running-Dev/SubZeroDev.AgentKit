@@ -373,6 +373,15 @@ const baselineOf = (text: string): PageBaseline => ({ Version: versionOf(text), 
 // baseline, or a version number that changed from one that was read.
 const replaced = (baseline: PageBaseline, now: PageBaseline) =>
   now.Replaced > baseline.Replaced || (!!baseline.Version && !!now.Version && now.Version !== baseline.Version);
+// The baseline is read once the page shows its version, so a version history that renders after
+// the plugin's menu, "Replaced" notices and all, is in the baseline rather than read as new. A page
+// that shows no version within the wait is taken as it is.
+const BASELINE_READS = 5;
+async function settledBaseline(page: UploadPage, ms: number, wait: (ms: number) => Promise<void>, clock: () => number): Promise<PageBaseline> {
+  let now = baselineOf(await page.text());
+  if (!now.Version) await until(async () => !!(now = baselineOf(await page.text())).Version, ms, wait, clock);
+  return now;
+}
 
 const DIALOG_TRIES = 3;
 
@@ -434,7 +443,7 @@ export async function uploadNewVersion(page: UploadPage, file: string, options: 
     ? fail('time', `the upload did not finish within ${Math.round(totalMs / 1000)} seconds of the plugin page being ready: ${reason}`, baseline)
     : fail(at, reason, baseline);
   try {
-    baseline = baselineOf(await page.text());
+    baseline = await settledBaseline(page, budget(Math.min(stepMs, 5_000)), wait, clock);
     const unopened = await openUploadDialog(page, stepMs, wait, budget, clock);
     if (unopened) return failed(unopened.step, unopened.reason);
     step = 'file';
@@ -461,13 +470,14 @@ export async function uploadNewVersion(page: UploadPage, file: string, options: 
 
 // Watches the page a failed upload left open while the user uploads by hand, for the same evidence
 // the upload looks for. With no baseline (a bot check was in the way) the first plugin page seen
-// sets it, so a notice already on that page does not count. The watch ends when the evidence shows,
+// that shows its version sets it, or the fifth read of one that never does, so a notice already on
+// that page does not count. The watch ends when the evidence shows,
 // when watchMs runs out, or as soon as the browser connection closes.
 export async function watchHandOver(page: UploadPage, baseline: PageBaseline | null, options: UploadOptions = {}):
   Promise<{ Confirmed: true; Version: string } | { Confirmed: false; Reason: string }> {
   const wait = options.wait ?? sleep, clock = options.clock ?? Date.now;
   const watchMs = options.watchMs ?? 900_000, deadline = clock() + watchMs;
-  let seen = baseline, unreadable = 0;
+  let seen = baseline, unreadable = 0, unversioned = 0;
   for (;;) {
     try {
       // Only this plugin's own page counts: not a sign-in, not a bot check, and its menu is there.
@@ -475,7 +485,7 @@ export async function watchHandOver(page: UploadPage, baseline: PageBaseline | n
         const text = await page.text();
         if (!isBotCheck(text) && await page.has('menu')) {
           const now = baselineOf(text);
-          if (!seen) seen = now;
+          if (!seen) { if (now.Version || ++unversioned >= BASELINE_READS) seen = now; }
           else if (replaced(seen, now)) return { Confirmed: true, Version: now.Version };
         }
       }
@@ -537,8 +547,8 @@ async function uploadAndWatch(page: UploadPage, input: BrowserUploadInput): Prom
 async function uploadInChromium(input: BrowserUploadInput, browser: string): Promise<{ outcome: UploadOutcome; pageOpen: boolean }> {
   let endpoint: BrowserEndpoint, wire: Wire;
   try {
-    endpoint = await connectBrowser({ profile: input.chromiumProfile, browser, log: input.log });
-    wire = await Wire.connect(endpoint.WebSocketUrl);
+    endpoint = await (input.seams?.connect ?? connectBrowser)({ profile: input.chromiumProfile, browser, log: input.log });
+    wire = await (input.seams?.open ?? Wire.connect)(endpoint.WebSocketUrl);
   } catch (error) { return { outcome: failure((error as Error).message), pageOpen: false }; }
   let outcome = failure('not started'), targetId = '', done = false;
   try {
@@ -602,9 +612,10 @@ async function uploadInFirefox(input: BrowserUploadInput, browser: string): Prom
   if (!outcome.Uploaded && !done && endpoint.Launched) {
     outcome = { ...outcome, Reason: `${outcome.Reason}; the Firefox AgentKit started is still open under remote control, so close it when you are done there and open it again` };
   }
-  if (closeError !== null && endpoint.WasOpen) {
-    if (closeError) log(`Firefox did not close after the upload (${closeError}); it is still open under remote control, so close it and open it again.`);
-    else if (await until(() => !running(profile), 30_000, wait, seams.clock)) {
+  // A close that failed is named whether or not Firefox was open before: it is still under remote control.
+  if (closeError) log(`Firefox did not close after the upload (${closeError}); it is still open under remote control, so close it and open it again.`);
+  else if (closeError === '' && endpoint.WasOpen) {
+    if (await until(() => !running(profile), 30_000, wait, seams.clock)) {
       launch(browser, ['-profile', profile], error => log(`Firefox could not be started again: ${error.message}`));
       log('Started Firefox again; its tabs come back if it is set to open previous windows and tabs.');
     } else log('Firefox had not finished closing 30 seconds after the upload, so it was not started again; open it yourself.');
