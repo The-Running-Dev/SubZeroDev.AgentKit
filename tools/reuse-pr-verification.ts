@@ -78,6 +78,17 @@ export function reusePrVerification(input: ReuseInput, gh: Gh = createGh()): Reu
     return result('BaseNotInHead', `Main before the push, ${pushed.Parent}, is not an ancestor of #${number}'s head ${head}.`, number, head);
   }
 
+  // A run is matched by head SHA and branch, which another pull request of the same head, say against
+  // another base, shares: its run tested another merge. So the head must belong to this pull request
+  // alone (#581).
+  const sharing = gh.json<PullRequest[]>(['api', `repos/${input.Repository}/commits/${head}/pulls`], { TimeoutMs: TIMEOUT_MS });
+  if (!sharing.Ok) return result('GhFailed', failed(sharing, `Could not list the pull requests of ${head}`), number, head);
+  if (!Array.isArray(sharing.Data)) return result('GhFailed', `The pull requests of ${head} are not a list.`, number, head);
+  const others = sharing.Data.map(p => p?.number).filter(n => n !== number);
+  if (others.length) {
+    return result('SeveralPullRequests', `#${number}'s head ${head} is also in ${others.map(n => typeof n === 'number' ? `#${n}` : 'an unreadable pull request').join(', ')}.`, number, head);
+  }
+
   const runs = gh.json<Run[]>(['run', 'list', '-R', input.Repository, '--workflow', WORKFLOW, '--commit', head,
     '--event', 'pull_request', '--limit', '20', '--json', 'status,conclusion,headSha,headBranch,event,createdAt'], { TimeoutMs: TIMEOUT_MS });
   if (!runs.Ok) return result('GhFailed', failed(runs, `Could not list '${WORKFLOW}' runs for ${head}`), number, head);

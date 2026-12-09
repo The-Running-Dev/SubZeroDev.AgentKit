@@ -22,7 +22,7 @@ const ok = <T>(Data: T): GhResult<T> => ({ Ok: true, Code: 0, Data, Stdout: JSON
 const bad: GhResult<never> = { Ok: false, Code: 1, Data: null, Stdout: '', Failure: 'Failed', Detail: 'gh exited 1. gh said: HTTP 502' };
 
 // gh answers by the call's shape; every call is recorded.
-function fakeGh(state: { pulls?: unknown; trees?: Record<string, string>; parents?: unknown[]; behind?: unknown; runs?: unknown; fail?: RegExp } = {}) {
+function fakeGh(state: { pulls?: unknown; headPulls?: unknown; trees?: Record<string, string>; parents?: unknown[]; behind?: unknown; runs?: unknown; fail?: RegExp } = {}) {
   const calls: string[][] = [];
   const trees = state.trees ?? { [merge]: 't1', [head]: 't1' };
   const gh: Gh = {
@@ -30,10 +30,12 @@ function fakeGh(state: { pulls?: unknown; trees?: Record<string, string>; parent
       calls.push(args);
       if (state.fail?.test(args.join(' '))) return bad as GhResult<T>;
       const path = args[0] === 'api' ? args[1] : '';
-      if (path.endsWith('/pulls')) return ok((state.pulls ?? [pr()]) as T);
+      if (path === `repos/${repository}/commits/${merge}/pulls`) return ok((state.pulls ?? [pr()]) as T);
+      if (path === `repos/${repository}/commits/${head}/pulls`) return ok(('headPulls' in state ? state.headPulls : [pr()]) as T);
       const commit = /commits\/([0-9a-f]{40})$/.exec(path);
       if (commit) return ok({ commit: { tree: { sha: trees[commit[1]] } }, parents: state.parents ?? [{ sha: parent }] } as T);
-      if (/\/compare\//.test(path)) return ok({ behind_by: 'behind' in state ? state.behind : 0 } as T);
+      // Only main before the push against the head: the other way round would always read 0 (#581).
+      if (path === `repos/${repository}/compare/${parent}...${head}`) return ok({ behind_by: 'behind' in state ? state.behind : 0 } as T);
       if (args[0] === 'run') return ok((state.runs ?? [run()]) as T);
       throw new Error('unexpected gh call: ' + args.join(' '));
     },
@@ -49,6 +51,8 @@ test('S45.1 a merged pull request with the same tree and a green newest run is v
   assert.deepEqual(reusePrVerification(input, gh),
     { Verified: true, PullRequest: 7, HeadSha: head, Reason: 'Verified', Detail: `#7's head ${head} has the same tree, and its newest 'verify' run succeeded.` });
   assert.deepEqual(calls[0], ['api', `repos/${repository}/commits/${merge}/pulls`]);
+  assert.ok(calls.some(call => call.join(' ') === `api repos/${repository}/compare/${parent}...${head}`), 'compares main before the push with the head');
+  assert.ok(calls.some(call => call.join(' ') === `api repos/${repository}/commits/${head}/pulls`), 'lists the pull requests of the head');
   assert.deepEqual(calls.at(-1)?.slice(0, 9), ['run', 'list', '-R', repository, '--workflow', 'verify', '--commit', head, '--event']);
 });
 
@@ -63,6 +67,9 @@ test('S45.2 each failed condition is not verified, with its own reason', () => {
     ['the comparison has no distance', { behind: undefined }, 'GhFailed'],
     ['the comparison fails', { fail: /\/compare\// }, 'GhFailed'],
     ['a green run on another branch only', { runs: [{ ...run(), headBranch: 'other' }] }, 'VerifyNotSucceeded'],
+    ['the head is also in another pull request', { headPulls: [pr(7), pr(9)] }, 'SeveralPullRequests'],
+    ["the head's pull requests are unreadable", { headPulls: undefined }, 'GhFailed'],
+    ["listing the head's pull requests fails", { fail: new RegExp(`commits/${head}/pulls`) }, 'GhFailed'],
     ['the newest run failed', { runs: [run('failure')] }, 'VerifyNotSucceeded'],
     ['the newest run has not finished', { runs: [run('', '2026-12-09T09:00:00Z', 'in_progress')] }, 'VerifyNotSucceeded'],
     ['no pull_request run', { runs: [] }, 'VerifyNotSucceeded'],
