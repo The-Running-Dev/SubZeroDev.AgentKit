@@ -127,6 +127,7 @@ test('S45.4 verify.yml: reuse runs only on push, node skips only on proof, check
   const all = jobs(readFileSync(workflow, 'utf8').replace(/\r\n/g, '\n'));
   assert.ok(all.reuse && all.node && all.checks, 'verify.yml has reuse, node and checks jobs');
   assert.ok(jobKeys(all.reuse).includes("if: github.event_name == 'push'"), 'reuse runs only on push');
+  assert.ok(jobKeys(all.reuse).includes('continue-on-error: true'), 'a failed reuse job does not fail the workflow');
   assert.match(all.reuse, /verified: \$\{\{ steps\.[\w-]+\.outputs\.verified \}\}/);
   assert.match(all.reuse, /node tools\/reuse-pr-verification\.ts --repository "\$\{\{ github\.repository \}\}" --sha "\$\{\{ github\.sha \}\}" --github-output "\$GITHUB_OUTPUT"/);
   assert.ok(jobKeys(all.node).includes('needs: reuse'), 'node needs reuse');

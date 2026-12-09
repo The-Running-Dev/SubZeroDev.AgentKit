@@ -11,10 +11,13 @@ jobs:
   # On a push to main only: is the pushed tree the one merged pull request's head tree, whose newest
   # pull_request run of this workflow succeeded? Then `node` has already tested it and is skipped.
   # Any failed read, or a failure of this job's step, leaves `verified` unset and `node` runs.
+  # A failure of the job itself (setup, time-out) does the same and does not fail the workflow,
+  # so it never stops a release on its own.
   reuse:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
+    continue-on-error: true
     permissions:
       contents: read
       actions: read
