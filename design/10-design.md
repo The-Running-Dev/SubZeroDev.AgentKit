@@ -118,7 +118,9 @@ held anywhere else.
   regenerated from the files on every rotation. At this repository's median line length it costs
   about 25 bytes per kilobyte of entries; its own growth is accepted (see *Open questions*).
 - **Archive file.** `design/decisions/<YYYY-MM-DD>.md`, named for the date of its oldest entry,
-  which never changes once the file exists, holding entries newest-first in the live file's order,
+  which never changes once the file exists; when that date would sort before the newest existing
+  file's, or the entry has no date, the file takes the newest file's date with the next `-<n>`
+  suffix, so name order stays age order (`90-decisions.md`, 2026-12-09 — S37), holding entries newest-first in the live file's order,
   under a short header that names the live file. Each holds at most the same 64 KiB of entries, so
   opening one is as cheap as opening the live file. Entries leave the live file oldest first and go
   to the top of the newest archive file until it is full; then a new file opens. The newest archive

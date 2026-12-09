@@ -92,6 +92,9 @@ surface is `git show v2026.09.24:design/20-contract.md`.
 | `get-next-slice.ts` | `[--repo-root --default-branch --slice --pull-requests-json --quiet]` | `State` Resume / Start / Finished / Blocked with `Slice`, `Branch`, `PullRequest`, `Base`, `DirtyFiles`, `GuardedFiles`, `OwnFiles`, `Reason`, `Detail`; reads the plan from `origin/<default>` after a fetch; read-only otherwise; exit 0 / 1 (Blocked) |
 | `test-design.ts` | `[--repo-root --quiet]` | `State` Passed / Failed / NotEvaluated with `Findings` (`Check`, `File`, `Line`, `Message`); the `DecisionIndexStale`, `DecisionDuplicated` and `DecisionLogUnreadable` findings never change `State`; read-only; exit 0 / 1 / 2 |
 | `decisions.ts` | one of `--rotate`, `--show <words>`, `--since <YYYY-MM-DD>`; `[--repo-root --limit]` | `--rotate`: `State` Rotated / Unchanged / Refused with `Moved`, `Written` (paths) and `Refusal` (`Code`, `Path`, `Line`, `Message`); moves the oldest entries of `design/90-decisions.md` into `design/decisions/` and rewrites its `## Index`; exit 0, 1 when Refused. `--show`, `--since`: `State` Found / NotFound with `Entries`, read-only; exit 1 when NotFound |
+| `adopt-project.ts` | `--plan`, `[--repo-root --brief --design --contract]` | Writes the prepared plan and the missing design documents into a repository on a feature branch, then ensures its project files; `State` Publish with `Branch`, `Written`, `Project`, `Detail`. Throws on the default branch, a plan without unique `## S<n>` headings, or an occupied or divergent `design/`; never overwrites |
+| `build-chat-bundle.ts` | `--out-dir`, `[--kit-root --force]` | Builds the `agentkit-chat` skill folder and plugin and their `.skill` and `-plugin.zip` archives, with `Tag`, `Sha`, `Commands`, `Plugin`, `Skill`, `SkillArchive`, `PluginArchive`, `DescriptionLength` |
+| `publish-chat-bundle.ts` | `[--kit-root --url --browser --manual --no-open --check --uploaded]` | `--check`: the chat-bundle status, read-only. `--uploaded`: records the pending build as uploaded. `--manual` / `--no-open`: builds and hands the upload over. Otherwise builds, uploads through the browser within `totalMs`, and on failure hands over and watches; `Uploaded` with `By` or `Next`; exit 1 when not uploaded |
 | `publish-release.ts` | `[--repo-root --default-branch --repository --workflow --allowed-signers --out-dir --dry-run --skip-unready]` | `State` Released / DryRun / Refused / Skipped / Failed / TagPushed with `Refusal`, `Tag`, `PreviousTag`, `HeadSha`, `Signature`, `Archive`, `Checksum`, `Sha256`, `Pushed`, `ReleaseUrl`, `TagRemoved`; refuses unless `main` is clean, equals `origin/main` and `verify` passed on HEAD; signs the tag with SSH and keeps it only if it verifies against `.github/allowed_signers`; `--dry-run` stops before the push; `--skip-unready` (the release after each `verify` run on `main`) reports the not-ready refusals — head already tagged, head not `origin/main`, `verify` not run or pending — as `Skipped`; exit 0 / 1 / 2 (TagPushed) |
 | `memorykit.ts` | `--action`, `[--project --namespace --kind --content --reason --evidence --statement --accept --id --expected-revision --verification --text --limit --include-candidates --max-bytes --host --hook --filter-kind --cursor --preview-chars --select]` | Project memories through MemoryKit's CLI: `remember` / `recall` / `show` / `correct` / `accept` / `context`, plus an interactive browse flow: `capabilities` (installed version and whether `browse` is supported / unsupported / unknown, from `setup --help`), `browse` (one bounded page of summaries, each with a preview of at most 256 characters that is unfenced untrusted data, candidate previews only with `--include-candidates`) and `select` (`--select <id>@<revision>`, the only step that inserts text: each id is re-read and inserted only if still this project's, active, unsuperseded, accepted and at that revision, else listed in `Rejected`). Browse and select are never run by a hook; an authorization or provider failure is reported as it is with no fallback read, and only an unknown `browse` command is `BrowseUnsupported`. `State` Persisted / Replayed / Unchanged / Found / Context / Omitted / Empty / Capabilities / Browsed / Selected / Rejected / Failed / NotConfigured; exit 0 / 1 (Failed) / 2 (NotConfigured). With `--hook` it reads the host's event on stdin: `context` (SessionStart) prints only `hookSpecificOutput.additionalContext` JSON or nothing; `checkpoint` (PreCompact, hook only) records the transcript's last assistant message as a candidate `handoff` and prints nothing; a failure (including an unreadable transcript, `TranscriptUnavailable`) is stderr and exit 1, never exit 2; without a config it does nothing and writes nothing; otherwise every run appends one line to `memorykit.log` beside the config |
 | `model-profile.ts` | `[--profile --provider --model --effort --list --set-override --clear-override --verify-active]` | Resolves a task profile from `policy/model-profiles.json` and the user's overrides to a model and effort per provider, and checks it against what the host would use (Claude Code's user and managed model settings, the Codex model cache): `Validation` verified / unverified / refused; never substitutes a fallback. `--list`, `--set-override`, `--clear-override` and `--verify-active` (the executing transcript's active model against the request — the subagent's own when one is running it) are mutually exclusive; exit 1 when any provider is refused |
@@ -187,8 +190,15 @@ export interface Rotation {
 export function rotate(files: LogFiles, limit?: number): Rotation;                    // throws DecisionLogError
 export function renderIndex(entries: DecisionEntry[]): string;                         // the whole `## Index` section
 export function indexIsCurrent(files: LogFiles): boolean;
+export interface LogProblems {
+  StaleIndexLine: number | null;                       // the `## Index` heading's line, 1 when missing; null when current
+  Duplicates: { Heading: string; Paths: string[] }[];  // entry texts found in more than one file
+}
+export function logProblems(files: LogFiles): LogProblems;                             // read-only; never throws for a duplicate
 export function findEntries(files: LogFiles, words: string): DecisionEntry[];          // case-insensitive, every word in the heading
 export function entriesSince(files: LogFiles, date: string): DecisionEntry[];          // Date >= date, newest first
+// "Newest first" is log order: the live file top to bottom, then the archives newest file first,
+// never re-sorted by heading date (`90-decisions.md`, 2026-12-09 — S38).
 
 export class DecisionLogError extends Error {
   Code: 'Unparseable' | 'ReadBackMismatch' | 'Duplicated';
@@ -206,8 +216,9 @@ export class DecisionLogError extends Error {
 
 Exactly one of `--rotate`, `--show` and `--since`. `--show` and `--since` are read-only.
 
-`tools/test-design.ts` adds the findings `DecisionIndexStale` and `DecisionDuplicated` to
-`Findings`; neither changes `State` from Passed, since `test-design.ts` reports and never gates.
+`tools/test-design.ts` adds the findings `DecisionIndexStale`, `DecisionDuplicated` and
+`DecisionLogUnreadable` (a `DecisionLogError`'s path and line) to `Findings`; none changes `State`
+from Passed, since `test-design.ts` reports and never gates (`90-decisions.md`, 2026-12-09 — S39).
 
 `tools/lib/claude-browser.ts`, changes only:
 
@@ -220,6 +231,7 @@ export interface UploadOptions {
   watchMs?: number;   // 900_000: the hand-over watch
   wait?: (ms: number) => Promise<void>;
   log?: (line: string) => void;
+  clock?: () => number; // the time the deadlines are measured on; a test seam (`90-decisions.md`, 2026-12-09 — S40)
 }
 export type UploadStep = 'page' | 'sign-in' | 'bot-check' | 'menu' | 'dialog' | 'file' | 'confirm' | 'time';
 export interface PageBaseline { Version: string; Replaced: number }
@@ -278,7 +290,10 @@ One index line per entry, newest first; a live entry's line has no arrow. The se
 once something has been archived. A heading without a date is listed by its full text.
 
 **Archive file**, `design/decisions/<YYYY-MM-DD>.md`, or `<YYYY-MM-DD>-<n>.md` from `n` = 2 when
-the name is taken, where the date is its oldest entry's:
+the name is taken, where the date is its oldest entry's. When that date would sort before the
+newest existing file's, or the entry has no date, the file takes the newest file's date with the
+next suffix; with no archive yet, an undated entry uses `0000-00-00` (`90-decisions.md`,
+2026-12-09 — S37):
 
 ```
 # Decision log archive
