@@ -245,7 +245,7 @@ Out of scope: new selectors or retries in the driver; any route past a Cloudflar
 settling from the synced copy.
 
 ## S41 — A pending upload that claude.ai already has is no longer reported pending
-Status: todo
+Status: done
 Delivers: Someone who uploaded the chat bundle by hand and never ran `--uploaded` is not told it
 is still waiting, once claude.ai has synced that build back to their machine.
 Touches: `tools/lib/chat-bundle-state.ts`, `tools/publish-chat-bundle.ts`, their tests,

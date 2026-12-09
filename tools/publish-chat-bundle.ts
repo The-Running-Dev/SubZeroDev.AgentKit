@@ -3,7 +3,7 @@ import { join, resolve } from 'node:path';
 import { CHAT_NAME, buildChatBundle } from './build-chat-bundle.ts';
 import { uploadInBrowser } from './lib/claude-browser.ts';
 import type { BrowserUploadInput, BrowserUploadOutcome } from './lib/claude-browser.ts';
-import { chatBundleStatus, confirmPending, readRecord, recordBuild, recordUpload } from './lib/chat-bundle-state.ts';
+import { chatBundleStatus, confirmPending, readRecord, recordBuild, recordUpload, settlePending } from './lib/chat-bundle-state.ts';
 import { resolveKitRoot } from './lib/kit-root.ts';
 import { parseOptions } from './lib/options.ts';
 import { run } from './lib/process.ts';
@@ -72,6 +72,9 @@ function build(input: PublishInput) {
   const remembered = typeof previous.Url === 'string' && previous.Url !== LEGACY_URL ? previous.Url : undefined;
   const url = input.url ?? remembered ?? DEFAULT_URL;
   if (!/^https:\/\/claude\.ai\//.test(url)) throw new Error(`--url must be a https://claude.ai/ page; got ${url}. Nothing was built.`);
+  // A pending build claude.ai has already synced back is recorded as published before the new build
+  // replaces it, whatever then happens to the new one.
+  settlePending(input.home, (input.now ?? new Date()).toISOString());
   // The output folder belongs to this tool, so the previous build in it is always replaced.
   const bundle = buildChatBundle({ kitRoot: input.kitRoot, outDir: join(input.home, '.agent-kit-state', 'chat-bundle'), force: true, runner });
   const built = { Tag: bundle.Tag, Sha: bundle.Sha, SkillArchive: bundle.SkillArchive, BuiltAt: (input.now ?? new Date()).toISOString() };

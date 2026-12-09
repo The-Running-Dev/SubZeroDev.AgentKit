@@ -268,7 +268,7 @@ claude.ai has no upload API for a personal account's plugins, and it syncs from 
 
 Pass `--url` once with your plugin's own page and it is remembered. `--check` only reports whether claude.ai is current.
 
-The command records a version as claude.ai's only once an upload of it is confirmed. A build it hands over to you, by `--manual` or after a failed upload, is kept as pending; once claude.ai shows it, run the command with `--uploaded` to record it.
+The command records a version as claude.ai's only once an upload of it is confirmed. A build it hands over to you, by `--manual` or after a failed upload, is kept as pending; once claude.ai shows it, run the command with `--uploaded` to record it. You can skip that once claude.ai has synced the build back to `~/.claude/skills/synced/`: a pending build a synced copy carries is no longer reported as waiting, and the next publish run records it as uploaded before it builds.
 
 The skill reader tells you when claude.ai falls behind: once per session, behind the same policy and snooze as the update card. It notices only when a bundled file has changed since the version claude.ai holds — the skills, the contract, the templates, the model profiles or the builder — or when a build was handed over and no upload to claude.ai has been confirmed at all. It reads that version from the copy claude.ai syncs back to `~/.claude/skills/synced/`, and from the record the publish command leaves. A kit that was never published to claude.ai is never mentioned.
 

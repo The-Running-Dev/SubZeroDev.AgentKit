@@ -26,14 +26,21 @@ export interface BundleStatus {
 const BUILT_FROM = /(?:Built|Installed) from `([^`]+)` \(`([0-9a-f]{7,40})`\)/;
 export const recordPath = (home: string) => join(home, '.agent-kit-state', 'chat-bundle.json');
 
+// A copy that cannot be read counts as absent: it is evidence of nothing.
+function readable(read: () => string): string {
+  try { return read(); } catch { return ''; }
+}
+
 export function syncedBundles(home: string): PublishedBundle[] {
   const root = join(home, '.claude', 'skills', 'synced'), found: PublishedBundle[] = [];
   if (!existsSync(root)) return found;
+  let accounts: string[];
+  try { accounts = readdirSync(root).sort(); } catch { return found; }
   // The bundle was called agentkit before it was renamed; a copy under the old name still counts.
-  for (const account of readdirSync(root).sort()) for (const name of [CHAT_NAME, 'agentkit']) {
+  for (const account of accounts) for (const name of [CHAT_NAME, 'agentkit']) {
     const file = join(root, account, name, 'SKILL.md');
     if (!existsSync(file)) continue;
-    const text = readFileSync(file, 'utf8'), match = BUILT_FROM.exec(text);
+    const text = readable(() => readFileSync(file, 'utf8')), match = BUILT_FROM.exec(text);
     // Another skill can have the same name; only one naming this kit's source is the bundle.
     if (match && text.includes(SOURCE)) found.push({ Tag: match[1], Sha: match[2], From: 'synced' });
   }
@@ -80,8 +87,31 @@ export function confirmPending(home: string, uploadedAt: string): BuiltBundle | 
   return pending;
 }
 
+// Both SHAs may be abbreviated, to different lengths; they name one commit when one begins the other.
+const sameCommit = (a: string, b: string) => a.startsWith(b) || b.startsWith(a);
+
+function settledOf(pending: BuiltBundle | null, synced: PublishedBundle[]): BuiltBundle | null {
+  return pending && synced.some(copy => sameCommit(copy.Sha, pending.Sha)) ? pending : null;
+}
+
+// The pending build a synced copy already carries, or null: claude.ai has it, whether or not its
+// upload was ever confirmed here. Read-only.
+export function settledPending(home: string): BuiltBundle | null {
+  return settledOf(pendingOf(readRecord(home)), syncedBundles(home));
+}
+
+// Promotes a settled pending build to published; null when there is none, and then nothing is written.
+export function settlePending(home: string, settledAt: string): BuiltBundle | null {
+  const record = readRecord(home), pending = settledOf(pendingOf(record), syncedBundles(home));
+  if (!pending) return null;
+  recordUpload(home, pending, typeof record.Url === 'string' ? record.Url : '', settledAt);
+  return pending;
+}
+
 export function chatBundleStatus(root: string, home: string, runner: Runner = run): BundleStatus {
-  const record = readRecord(home), published = syncedBundles(home), built = pendingOf(record);
+  const record = readRecord(home), published = syncedBundles(home);
+  // A pending build claude.ai has synced back is not waiting on anything; the record is left as it is.
+  const waiting = pendingOf(record), built = settledOf(waiting, published) ? null : waiting;
   const pending = built ? { Tag: String(built.Tag || built.Sha), Sha: built.Sha } : null;
   if (typeof record.Sha === 'string' && SHA.test(record.Sha)) {
     published.push({ Tag: String(record.Tag || record.Sha), Sha: record.Sha, From: 'publish' });
