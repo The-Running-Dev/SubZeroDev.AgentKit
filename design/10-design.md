@@ -140,7 +140,7 @@ it to published and writes that down. Reads stay read-only; only a publish run w
 skills (design, align, next) + AGENTS.shared.md ──► tools/decisions.ts ──► tools/lib/decision-log.ts
 tools/test-design.ts ─────────────────────────────────────────────────────► tools/lib/decision-log.ts
 
-tools/publish-chat-bundle.ts ──► tools/lib/claude-browser.ts
+tools/publish-chat-bundle.ts ──► tools/lib/claude-browser.ts   (removed by S46, next round)
              └─────────────────► tools/lib/chat-bundle-state.ts ◄── skill reader notice
 ```
 
@@ -309,7 +309,8 @@ detail and for classifying a non-zero exit.
 ### Module boundaries
 
 ```
-npm test ──────────────► tools/test-runner.ts ──► tools/lib/test-run.ts ──► node:test run()
+npm test ──────────────► tools/test-runner.ts ──► tools/lib/test-run.ts
+                                  └───────────► node <file>, one process per test file
 npm run test:changed ──► tools/test-runner.ts ──► tools/lib/test-selection.ts
 skills/next (gates) ───► tools/test-gates-cache.ts
 
@@ -327,7 +328,8 @@ publish-release.ts, lib/merged-pr-evidence.ts, reuse-pr-verification.ts ──�
 - **`tools/lib/test-selection.ts`** is pure. Given file texts and the changed paths, it returns the
   selection. The import scan is textual and needs no TypeScript compiler.
 - **`tools/test-runner.ts`** owns the processes. It finds the files and reads the diff for
-  `--changed`. It drives `node:test`'s `run()` with process isolation, then prints the records and
+  `--changed`. It starts each test file as `node <file>` with its own reporters and ends the file's
+  process tree at the limit (`90-decisions.md`, 2026-12-09 — S42), then prints the records and
   exits. It is the only module that starts test processes.
 - **`tools/test-gates-cache.ts`** reads and validates the `local` field.
 - **`tools/reuse-pr-verification.ts`** decides "already verified" for a push to main and writes the
@@ -350,8 +352,8 @@ the same runner and accounting as a full run. When no files are selected, the ru
 output line says so. The typecheck and the other gates run as now. CI runs the full suite on the pull
 request, and the merge script waits for it as today.
 
-**A full run.** The runner lists the test files and splits off the serial ones. It starts the rest
-through `run()` with process isolation. Concurrency is the available parallelism less one, and at
+**A full run.** The runner lists the test files and splits off the serial ones. It starts the rest,
+each as its own `node <file>` process. Concurrency is the available parallelism less one, and at
 least one, so CI's two- to four-core runners run one to three files at a time. Each file has a time
 limit, and a file that runs past it is ended and recorded as `timed-out`. Then the serial files run
 one at a time.
@@ -474,10 +476,9 @@ carries, so it never records a build that claude.ai did not get.
 
 ### Open questions
 
-- Whether `run()`'s `timeout` under process isolation ends a hung file's process alike on Node
-  22.18, 24 and 26. The runner slice settles it, with one child process per file as the fallback.
-- Which test files need the serial marker. These show up when the parallel runner first runs,
-  repeated in CI and locally.
+- ~~Whether `run()`'s `timeout` under process isolation ends a hung file's process alike on Node
+  22.18, 24 and 26.~~ Settled by S42: it does not on Node 26, so the runner starts each file itself.
+- ~~Which test files need the serial marker.~~ Settled by S42: none, with a 900 s per-file limit.
 - Windows CI time once files run in parallel on a four-core runner. It is measured in the runner
   slice's pull request.
 - How long claude.ai takes to sync a new version back. This is carried over from the last round.
