@@ -114,20 +114,25 @@ syncBuiltinESMExports();
 const { atomic } = await import(${JSON.stringify(pathToFileURL(resolve('tools/conversation.ts')).href)});
 atomic(${JSON.stringify(destination)}, Buffer.from('Replacement'));
 `);
-  const script = `$stream = [IO.File]::Open($env:HOLD_TARGET, 'Open', 'Read', 'ReadWrite'); try { [IO.File]::WriteAllText($env:HOLD_READY, 'ready'); $deadline = [DateTime]::UtcNow.AddSeconds(10); while (!(Test-Path -LiteralPath $env:HOLD_RELEASE) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 10 } } finally { $stream.Dispose() }`;
+  // The holder lets go only when the driver's first rename has failed (it writes release), or
+  // when the test ends and kills it. Its own deadline is a safety net longer than any wait below:
+  // under a loaded full run the driver can take seconds to reach its rename, and a holder that
+  // gave up first let that rename succeed and left no release to read (#568).
+  const script = `$stream = [IO.File]::Open($env:HOLD_TARGET, 'Open', 'Read', 'ReadWrite'); try { [IO.File]::WriteAllText($env:HOLD_READY, 'ready'); $deadline = [DateTime]::UtcNow.AddSeconds(120); while (!(Test-Path -LiteralPath $env:HOLD_RELEASE) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 10 } } finally { $stream.Dispose() }`;
   const holder = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
     windowsHide: true, stdio: 'ignore', env: { ...process.env, HOLD_TARGET: destination, HOLD_READY: ready, HOLD_RELEASE: release },
   });
   const exited = new Promise<void>((resolve, reject) => { holder.once('exit', () => resolve()); holder.once('error', reject); });
   try {
-    const deadline = Date.now() + 10000;
+    const deadline = Date.now() + 60000;
     while (!existsSync(ready)) {
       if (Date.now() > deadline) throw new Error('Synthetic Windows holder did not start');
       await new Promise(resolve => setTimeout(resolve, 10));
     }
     assert.equal(readFileSync(destination, 'utf8'), 'Original synthetic bytes');
-    const result = run(process.execPath, [driver], { timeout: 15000 });
+    const result = run(process.execPath, [driver], { timeout: 60000 });
     assert.equal(result.code, 0, result.stderr);
+    assert.ok(existsSync(release), 'The first rename succeeded while the destination was held without delete sharing.');
     assert.match(readFileSync(release, 'utf8'), /^(EPERM|EACCES|EBUSY)$/);
     assert.equal(readFileSync(destination, 'utf8'), 'Replacement');
   } finally {
