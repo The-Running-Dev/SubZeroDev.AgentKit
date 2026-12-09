@@ -140,6 +140,129 @@ Acceptance:
     correction then replaces it in the next session's context; the run is recorded in the PR.
 Out of scope: Copilot hooks (none verified); automatic acceptance of checkpoints.
 
+## S37 — The decision log rotates into archive files, word for word
+Status: todo
+Delivers: An agent opening this repository's decision log reads an index and the newest
+decisions instead of half a megabyte, and no decision's wording changes on the way.
+Touches: `tools/lib/decision-log.ts` (new), `tools/decisions.ts` (new, `--rotate` only),
+their tests, `design/90-decisions.md`, `design/decisions/` (new), `design/20-contract.md`
+(Scripts table row), `README.md`.
+Depends on: none
+Acceptance:
+  - S37.1 `parseLogFile` splits a log into preamble, sections and entries as
+    `20-contract.md` § *Round 2026-12-09* defines them: a `### ` line inside a fenced code
+    block is not a heading, and an entry's `Text` ends at its last line that is neither blank
+    nor a bare `---`. An unclosed fence throws `DecisionLogError` `Unparseable` naming the line.
+  - S37.2 On a synthetic log of 40 entries of 4 KiB each, `rotate` leaves at most 65 536 bytes of
+    entries in the live file, moves the oldest entries oldest first into
+    `design/decisions/<date of oldest entry>.md` files of at most 65 536 bytes of entries, and
+    `allEntries` returns the 40 texts byte-identical and in the original order.
+  - S37.3 A second `rotate` on its own output returns `Changed: false`. A log already at or
+    under the limit with nothing archived is returned unchanged, with no `## Index` added.
+  - S37.4 After one new entry is appended above the newest, `rotate` moves only as many entries
+    as the limit needs, to the top of the newest archive file, and writes no older archive file.
+    When the newest is full it opens a new one; a taken name gets `-2`, then `-3`.
+  - S37.5 A single entry larger than 65 536 bytes is never split: it stays alone in the live file,
+    and later moves alone into its own archive file.
+  - S37.6 Sections (`## Open` and any other) never move and keep their order relative to the live
+    entries; `## Index` sits directly after the preamble with one line per entry, newest first,
+    archived entries ending `→ decisions/<file>.md`, in the format the contract gives.
+  - S37.7 `decisions.ts --rotate` writes every file to a temporary name and renames, archives
+    first and the live file last. When the read-back check fails, it reports `State: Refused`,
+    `Code: ReadBackMismatch`, exits 1 and leaves every file byte-identical. When an entry's text
+    is in two files, it reports `Duplicated` with both paths and exits 1.
+  - S37.8 Run on this repository's own `design/90-decisions.md`, `--rotate` leaves at most
+    65 536 bytes of entries in the live file. Concatenating the archived entries under the live
+    entries reproduces the original entries byte for byte; the pull request records the check.
+Out of scope: `--show` and `--since`; changing any command's text; `test-design.ts` findings;
+rolling the index itself.
+
+## S38 — Every command reads and appends through the rotating log
+Status: todo
+Delivers: In every repository that uses the kit, agents find an archived decision by its
+heading. Each command that adds a decision keeps the log small without anyone running a
+migration.
+Touches: `tools/decisions.ts` (`--show`, `--since`), its tests, `skills/next/SKILL.md`,
+`skills/design/SKILL.md`, `skills/align/SKILL.md`, `AGENTS.shared.md`,
+`tools/test-shared-contract.test.ts`, `templates/design/90-decisions.md`, `README.md`.
+Depends on: S37
+Acceptance:
+  - S38.1 `decisions.ts --show "slice dropped"` prints every entry, live or archived, whose
+    heading contains both words in any case, with `Heading`, `Path` and `Text`, exit 0; no match
+    is `State: NotFound`, exit 1. Neither mode writes a file.
+  - S38.2 `--since 2026-12-01` returns every entry dated on or after that day, wherever it sits,
+    newest first. Exactly one of `--rotate`, `--show`, `--since` is accepted; two is an error.
+  - S38.3 `skills/next/SKILL.md` runs `decisions.ts --rotate` after appending a slice's entries,
+    in the same branch, and its reconciliation gathers entries with `--since`. `skills/design`
+    and `skills/align` rotate after appending and read archived entries through `--show`.
+    `AGENTS.shared.md` says an entry never changes, though rotation may move it word for word.
+  - S38.4 `test-shared-contract.test.ts` asserts the rotate step in `next`, `design` and `align`
+    and the moved-not-edited rule in the shared contract; removing any one fails the test.
+  - S38.5 A repository whose log has never been rotated is rotated by the first `/next` append
+    after the update, with no other step; shown by running `/next`'s documented append-and-rotate
+    sequence on a copy of a fixture repository in a test.
+Out of scope: `test-design.ts` findings; rewriting any existing decision entry; a CI job or hook.
+
+## S39 — The design check names a stale or duplicated decision index
+Status: todo
+Delivers: Someone running the design check learns when the decision index has fallen behind
+or an entry sits in two files, before it confuses a lookup.
+Touches: `tools/test-design.ts`, `tools/test-design.test.ts`, `design/20-contract.md`.
+Depends on: S37
+Acceptance:
+  - S39.1 A live file whose `## Index` differs from `renderIndex` of every entry yields one
+    `DecisionIndexStale` finding naming the file and the index's line; `State` stays Passed when
+    nothing else is found.
+  - S39.2 An entry text present in two files yields `DecisionDuplicated` naming both paths.
+  - S39.3 A repository with no `## Index` and nothing archived yields neither finding.
+Out of scope: fixing the index (that is `--rotate`); gating CI on the design check.
+
+## S40 — A failed chat-bundle upload hands over at once and confirms itself
+Status: todo
+Delivers: When AgentKit cannot upload the chat bundle to claude.ai, the person publishing finds
+out within three minutes. They finish the upload by hand in the same window, and AgentKit
+records it without any further command.
+Touches: `tools/lib/claude-browser.ts`, `tools/publish-chat-bundle.ts`, their tests,
+`README.md`.
+Depends on: none
+Acceptance:
+  - S40.1 Against a fake page that never confirms, `uploadNewVersion` with the default options
+    returns `Uploaded: false`, `Step: 'time'` or the step that failed, no later than 180 s of
+    simulated time after the page became ready. Time spent waiting for sign-in does not count.
+  - S40.2 Every failure outcome carries `Step` from the contract's list and `Baseline`, the
+    version and "Replaced" count read once the plugin page was ready; `null` when it never was.
+  - S40.3 `watchHandOver` returns `Confirmed: true` with the version when the fake page later
+    shows a new "Replaced" notice or a changed version. It returns `Confirmed: false` after
+    900 s of simulated time, or at once when the page connection closes. With `Baseline: null`
+    it takes the baseline from the first plugin page it sees, and a "Replaced" notice already on
+    that page does not count.
+  - S40.4 `publish-chat-bundle.ts` with a failing fake upload prints the hand-over steps, ending
+    with the watching line from the contract and not the `--uploaded` step. On a confirmed watch
+    it records the upload as published, the outcome carrying `By: 'hand-over'`, and exits 0. On a failed watch it
+    leaves the build pending, prints the reason and the `--uploaded` step, and exits 1.
+  - S40.5 Firefox is restored after the watch in every outcome, as after an automated upload.
+Out of scope: new selectors or retries in the driver; any route past a Cloudflare bot check;
+settling from the synced copy.
+
+## S41 — A pending upload that claude.ai already has is no longer reported pending
+Status: todo
+Delivers: Someone who uploaded the chat bundle by hand and never ran `--uploaded` is not told it
+is still waiting, once claude.ai has synced that build back to their machine.
+Touches: `tools/lib/chat-bundle-state.ts`, `tools/publish-chat-bundle.ts`, their tests,
+`README.md`.
+Depends on: none
+Acceptance:
+  - S41.1 With a pending build whose SHA a synced copy under `~/.claude/skills/synced/` carries,
+    `settledPending` returns it, and `chatBundleStatus` reports `Pending: null` and leaves the
+    record file byte-identical.
+  - S41.2 `settlePending` promotes that build to published with the given time and removes
+    `Pending`. With no pending build, or one the synced copies do not carry, it returns `null`
+    and writes nothing.
+  - S41.3 `publish-chat-bundle.ts` calls `settlePending` before it builds, so a settled build is
+    recorded published even when the new build is then handed over.
+  - S41.4 An unreadable synced copy counts as absent: no error, and nothing settles.
+Out of scope: measuring claude.ai's sync delay; changing the record's shape.
+
 ## Landed
 
 | Slice | Name | Issue | Criteria | Body complete at |
