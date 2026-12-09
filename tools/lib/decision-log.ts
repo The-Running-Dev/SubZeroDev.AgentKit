@@ -135,8 +135,9 @@ function checkDuplicates(files: Scanned[]): void {
       if (block.Kind !== 'entry') return;
       const first = seen.get(block.Entry.Text);
       if (first !== undefined && first !== file.Path) {
+        const fix = file.Path === LIVE_PATH || first === LIVE_PATH ? `remove the copy from ${LIVE_PATH}` : 'remove one of the two copies';
         throw new DecisionLogError('Duplicated', file.Path, file.Lines[i],
-          `${file.Path}:${file.Lines[i]}: the entry '${block.Entry.Heading}' is also in ${first}; remove the copy from ${LIVE_PATH} and run --rotate again.`);
+          `${file.Path}:${file.Lines[i]}: the entry '${block.Entry.Heading}' is also in ${first}; ${fix} and run --rotate again.`);
       }
       if (first === undefined) seen.set(block.Entry.Text, file.Path);
     });
@@ -184,29 +185,49 @@ export function rotate(files: LogFiles, limit = DECISION_LOG_LIMIT): Rotation {
   }
   if (moved.length === 0 && archives.length === 0) return { Changed: false, Moved: 0, Live: files.Live, Archives: [] };
 
-  type Target = { Path: string; Preamble: string; Entries: DecisionEntry[]; Original: string | null };
-  const original = new Map(files.Archives.map(a => [a.Path, a.Text]));
-  const targets: Target[] = archives.map(a => ({ Path: a.Path, Preamble: a.Preamble, Entries: entriesIn(a), Original: original.get(a.Path)! }));
+  // An archive file is written only when it is new or gains entries; one whose entries are
+  // unchanged is left byte for byte, whatever its layout.
+  type Target = { Path: string; Preamble: string; Entries: DecisionEntry[]; Write: boolean };
+  const targets: Target[] = archives.map(a => ({ Path: a.Path, Preamble: a.Preamble, Entries: entriesIn(a), Write: false }));
   const taken = new Set(targets.map(t => t.Path));
   for (const entry of moved) {
     let newest = targets.at(-1);
     if (!newest || (newest.Entries.length > 0 && newest.Entries.reduce((s, e) => s + entryBytes(e), 0) + entryBytes(entry) > limit)) {
-      newest = { Path: archiveName(entry, newest?.Path, taken), Preamble: ARCHIVE_HEADER, Entries: [], Original: null };
+      newest = { Path: archiveName(entry, newest?.Path, taken), Preamble: ARCHIVE_HEADER, Entries: [], Write: true };
       taken.add(newest.Path); targets.push(newest);
     }
     newest.Entries.unshift({ ...entry, Path: newest.Path });
+    newest.Write = true;
   }
 
   const movedEntries = new Set(moved); // by identity: two entries may share a text
   const kept = blocks.filter(b => !(b.Kind === 'entry' && movedEntries.has(b.Entry)));
   const archived = [...targets].reverse().flatMap(t => t.Entries);
   const keptEntries = kept.flatMap(b => b.Kind === 'entry' ? [b.Entry] : []);
+  refuseSplit(live, [...keptEntries, ...archived]);
   const liveText = render(live.Preamble, [renderIndex([...keptEntries, ...archived]), ...kept.map(b => b.Kind === 'entry' ? b.Entry.Text : b.Text)]);
-  const archiveTexts = targets.map(t => ({ Path: t.Path, Text: render(t.Preamble, t.Entries.map(e => e.Text)), Original: t.Original }));
+  const original = new Map(files.Archives.map(a => [a.Path, a.Text]));
+  const archiveTexts = targets.map(t => ({ Path: t.Path, Text: t.Write ? render(t.Preamble, t.Entries.map(e => e.Text)) : original.get(t.Path)!, Write: t.Write }));
 
   assertReadBack(before, { Live: liveText, Archives: archiveTexts.map(({ Path, Text }) => ({ Path, Text })) });
-  const written = archiveTexts.filter(a => a.Text !== a.Original).map(({ Path, Text }) => ({ Path, Text }));
+  const written = archiveTexts.filter(a => a.Write).map(({ Path, Text }) => ({ Path, Text }));
   return { Changed: liveText !== files.Live || written.length > 0, Moved: moved.length, Live: liveText, Archives: written };
+}
+
+// Two entries with the same text are allowed in one file, but a rotation that would leave them in
+// different files is refused before anything is written: the next rotation would refuse them as
+// Duplicated, in files the user never edited.
+function refuseSplit(live: Scanned, after: DecisionEntry[]): void {
+  const where = new Map<string, string>();
+  for (const entry of after) {
+    const first = where.get(entry.Text);
+    if (first === undefined) { where.set(entry.Text, entry.Path); continue; }
+    if (first === entry.Path) continue;
+    const copies = live.Blocks.flatMap((b, i) => b.Kind === 'entry' && b.Entry.Text === entry.Text ? [live.Lines[i]] : []);
+    const line = copies.at(-1) ?? 0;
+    throw new DecisionLogError('Duplicated', LIVE_PATH, line,
+      `${LIVE_PATH}:${line}: the entry '${entry.Heading}' appears ${copies.length} times word for word, and rotating would put the copies in different files; remove one copy and run --rotate again.`);
+  }
 }
 
 // A new archive file is named for its oldest entry's date. A date that would sort before the
