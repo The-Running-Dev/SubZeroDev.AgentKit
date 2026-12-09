@@ -8,7 +8,7 @@ Runs only when the user asks. `design/` holds still while a plan is built (`AGEN
 
 ## Gather
 
-- `design/10-design.md`, `design/20-contract.md`, `design/30-slices.md`, `design/90-decisions.md`.
+- `design/10-design.md`, `design/20-contract.md`, `design/30-slices.md`, `design/90-decisions.md` — its `## Index` lists every entry; read an archived one with `node tools/decisions.ts --show "<words from the heading>"`.
 - The code those documents describe.
 - The **Differs from design** section of every merged pull request since `design/` last changed (`gh pr list --state merged --search "merged:>=<date>" --json number,title,body`). Those are mismatches already found and recorded while building; start from them rather than rediscovering them.
 
@@ -30,7 +30,7 @@ Ask the user to decide the divergences, one at a time, each as a card with a rec
 
 A difference that is plainly a transcription — a renamed field, a moved file, a changed count — needs no question: correct the document and list it in the report.
 
-Once decided, make the edits on a branch, append a `90-decisions.md` entry for each decision (date, decision, context, chosen, rejected and why), and ship it as one pull request per `AGENTS.shared.md` § *Git and delivery*. Never edit the acceptance criteria of a slice whose `Status:` is `done`.
+Once decided, make the edits on a branch, append a `90-decisions.md` entry for each decision (date, decision, context, chosen, rejected and why), run `node tools/decisions.ts --rotate --repo-root .`, and ship it as one pull request per `AGENTS.shared.md` § *Git and delivery*. Never edit the acceptance criteria of a slice whose `Status:` is `done`.
 
 ## Re-run
 

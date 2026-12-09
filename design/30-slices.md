@@ -178,7 +178,7 @@ Out of scope: `--show` and `--since`; changing any command's text; `test-design.
 rolling the index itself.
 
 ## S38 — Every command reads and appends through the rotating log
-Status: todo
+Status: done
 Delivers: In every repository that uses the kit, agents find an archived decision by its
 heading. Each command that adds a decision keeps the log small without anyone running a
 migration.

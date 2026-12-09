@@ -20,7 +20,7 @@ A natural-language assignment to finish or resume an agreed plan uses `/next`, i
 
 - Build against `20-contract.md` and the slice's acceptance criteria.
 - **When the code and the design disagree, do what works and say so** in that pull request's description, one line per mismatch. Do not stop on it, and do not edit `design/` to match in that pull request. When the plan is finished, `/next` corrects the documents wherever the answer is settled — a transcription, or a call `90-decisions.md` records — and hands the rest to the user as one issue for `/align`.
-- **The one part kept current is `90-decisions.md`.** `/next` appends an entry for each material-ambiguity call and each deliberate departure from the design, in the same pull request as the slice. It only appends; an existing entry is never edited.
+- **The one part kept current is `90-decisions.md`.** `/next` appends an entry for each material-ambiguity call and each deliberate departure from the design, in the same pull request as the slice. It only appends; an existing entry is never edited. `node tools/decisions.ts --rotate` may move the oldest entries into `design/decisions/` word for word, which is not an edit; `--show` finds a moved entry by its heading.
 - A slice's scope is its own text. Something worth doing nearby goes in the report or a GitHub issue, not into the same pull request.
 
 ## When to stop

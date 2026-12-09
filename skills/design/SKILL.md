@@ -83,7 +83,7 @@ Things that cannot be resolved without information I have not given you. Ask the
 
 Rules:
 - No code. No file layouts. No package names beyond what a decision required.
-- Every decision that survives goes into `design/90-decisions.md`: date, decision, context, what was chosen, what was rejected and why.
+- Every decision that survives goes into `design/90-decisions.md`: date, decision, context, what was chosen, what was rejected and why. After appending, run `node tools/decisions.ts --rotate --repo-root .`; it moves the oldest entries word for word into `design/decisions/` when the log is over its limit, and changes nothing otherwise.
 - If the brief is too thin to design against, stop and say what is missing rather than inventing requirements.
 
 ## Then the contract
@@ -108,6 +108,7 @@ Rewrites `design/10-design.md` and `design/20-contract.md` in full from the curr
 regeneration. Both gates run again: a brief that moved is exactly when a premise goes stale
 without anyone noticing, and re-confirming one costs a line. An approach already approved and
 still unchallenged by the brief is re-stated in one line rather than re-offered as a choice.
-Check `design/90-decisions.md` before restating a choice; a decision already
+Check `design/90-decisions.md` before restating a choice; its `## Index` lists every entry, and
+`node tools/decisions.ts --show "<words from the heading>"` prints an archived one. A decision already
 logged there is not made fresh on a re-run, only re-expressed. `## Open questions` only ever
 shrinks as the brief answers them — a question the brief now answers must not reappear.
