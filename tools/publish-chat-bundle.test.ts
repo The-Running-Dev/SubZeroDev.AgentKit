@@ -7,7 +7,7 @@ import { chatBundleNotice, chatBundleStatus, readRecord, syncedBundles } from '.
 import { run } from './lib/process.ts';
 import type { ProcessOptions, Runner } from './lib/process.ts';
 import type { BrowserUploadInput } from './lib/claude-browser.ts';
-import { DEFAULT_URL, confirmChatBundle, copyToClipboard, openUrl, publishChatBundle, uploadChatBundle } from './publish-chat-bundle.ts';
+import { DEFAULT_URL, WATCHING, confirmChatBundle, copyToClipboard, openUrl, publishChatBundle, uploadChatBundle } from './publish-chat-bundle.ts';
 import { git, put, repo, temp } from './lib/fixtures.ts';
 
 function kit() {
@@ -141,7 +141,7 @@ test('uploads the built bundle in the browser and reports the new version', asyn
   const root = kit(), home = temp(), { calls, runner } = recorder(), seen: BrowserUploadInput[] = [];
   const result = await uploadChatBundle({
     kitRoot: root, home, runner, platform: 'win32', browser: 'C:\ff\firefox.exe',
-    upload: async input => { seen.push(input); return { Uploaded: true, Version: 'v7', Browser: 'firefox.exe', PageOpen: false }; },
+    upload: async input => { seen.push(input); return { Uploaded: true, Version: 'v7', By: 'automation', Browser: 'firefox.exe', PageOpen: false }; },
   });
   assert.equal(result.Uploaded, true);
   assert.match(result.Next, /^Nothing — claude\.ai now has AgentKit v2026\.01\.02 as v7\.$/);
@@ -154,7 +154,7 @@ test('falls back to the hand-over when the upload does not finish, without a sec
   const root = kit(), home = temp(), { calls, runner } = recorder();
   const result = await uploadChatBundle({
     kitRoot: root, home, runner, platform: 'win32',
-    upload: async () => ({ Uploaded: false, Reason: 'claude.ai was not signed in to in the AgentKit browser window', SignInNeeded: true, Browser: 'msedge.exe', PageOpen: true }),
+    upload: async () => ({ Uploaded: false, Reason: 'claude.ai was not signed in to in the AgentKit browser window', SignInNeeded: true, Step: 'sign-in', Baseline: null, Browser: 'msedge.exe', PageOpen: true }),
   });
   assert.equal(result.Uploaded, false);
   assert.match(result.Next, /^The upload did not finish: claude\.ai was not signed in to/);
@@ -163,7 +163,7 @@ test('falls back to the hand-over when the upload does not finish, without a sec
 
   const closed = recorder();
   await uploadChatBundle({ kitRoot: root, home, runner: closed.runner, platform: 'win32',
-    upload: async () => ({ Uploaded: false, Reason: 'no browser', SignInNeeded: false, Browser: '', PageOpen: false }) });
+    upload: async () => ({ Uploaded: false, Reason: 'no browser', SignInNeeded: false, Step: 'page', Baseline: null, Browser: '', PageOpen: false }) });
   assert.deepEqual(closed.calls.map(c => c.command), ['powershell.exe', 'rundll32.exe']);
 });
 
@@ -174,7 +174,7 @@ test('replaces the remembered plugin-list URL from before the upload was automat
   writeFileSync(record, JSON.stringify({ ...readRecord(home), Url: 'https://claude.ai/customize/plugins' }));
   const urls: string[] = [];
   await uploadChatBundle({ kitRoot: root, home, runner: recorder().runner, platform: 'linux',
-    upload: async input => { urls.push(input.url); return { Uploaded: true, Version: '', Browser: 'firefox', PageOpen: false }; } });
+    upload: async input => { urls.push(input.url); return { Uploaded: true, Version: '', By: 'automation', Browser: 'firefox', PageOpen: false }; } });
   assert.deepEqual(urls, [DEFAULT_URL]);
   assert.equal(readRecord(home).Url, DEFAULT_URL);
 });
@@ -182,14 +182,14 @@ test('replaces the remembered plugin-list URL from before the upload was automat
 test('a failed upload keeps the confirmed version, and the notice offers to record a manual upload', async () => {
   const root = kit(), home = temp(), first = new Date('2026-12-01T00:00:00Z');
   const uploaded = await uploadChatBundle({ kitRoot: root, home, runner: recorder().runner, platform: 'linux', now: first,
-    upload: async () => ({ Uploaded: true, Version: 'v1', Browser: 'firefox', PageOpen: false }) });
+    upload: async () => ({ Uploaded: true, Version: 'v1', By: 'automation', Browser: 'firefox', PageOpen: false }) });
   assert.deepEqual(readRecord(home), { Tag: 'v2026.01.02', Sha: uploaded.Sha, SkillArchive: uploaded.SkillArchive, BuiltAt: first.toISOString(), UploadedAt: first.toISOString(), Url: DEFAULT_URL });
 
   put(root, 'skills/alpha/SKILL.md', '---\nname: alpha\ndescription: Alpha command\n---\n\nNew body.\n');
   git(root, 'commit', '-qam', 'skill change');
   git(root, 'tag', 'v2026.01.03');
   const failed = await uploadChatBundle({ kitRoot: root, home, runner: recorder().runner, platform: 'linux', open: false,
-    upload: async () => ({ Uploaded: false, Reason: 'no such frame', SignInNeeded: false, Browser: 'firefox', PageOpen: false }) });
+    upload: async () => ({ Uploaded: false, Reason: 'no such frame', SignInNeeded: false, Step: 'confirm', Baseline: null, Browser: 'firefox', PageOpen: false }) });
   assert.equal(failed.Uploaded, false);
   const record = readRecord(home);
   assert.equal(record.Tag, 'v2026.01.02', 'the failed build is not recorded as what claude.ai has');
@@ -219,4 +219,47 @@ test('a build that was only handed over, with no upload confirmed, is not curren
   assert.match(notice, /No upload of AgentKit to claude\.ai has been confirmed; this kit is v2026\.01\.02/);
   assert.match(notice, /--uploaded/);
   assert.match(notice, /Publish the new version: node ".*\/tools\/publish-chat-bundle\.ts"/);
+});
+
+test('a failed upload is handed over in the same window and watched, and a confirmed watch is recorded (S40.4)', async () => {
+  const root = kit(), home = temp(), { calls, runner } = recorder(), lines: string[] = [];
+  const at = new Date('2026-12-09T00:00:00Z');
+  let pendingDuringWatch: string | undefined;
+  const result = await uploadChatBundle({
+    kitRoot: root, home, runner, platform: 'win32', now: at, log: line => lines.push(line),
+    upload: async input => {
+      input.handOver?.('the upload dialog did not accept the file');
+      pendingDuringWatch = readRecord(home).Pending?.Tag;
+      return { Uploaded: true, Version: 'v9', By: 'hand-over', Browser: 'firefox.exe', PageOpen: false };
+    },
+  });
+  assert.equal(pendingDuringWatch, 'v2026.01.02', 'the build is pending while the watch runs');
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^The upload did not finish: the upload dialog did not accept the file\. In the browser window AgentKit opened on the plugin page/);
+  assert.ok(lines[0].endsWith(WATCHING), lines[0]);
+  assert.doesNotMatch(lines[0], /--uploaded/);
+  assert.deepEqual(calls.map(c => c.command), ['powershell.exe'], 'the path is copied; no second page is opened');
+  assert.equal(result.Uploaded, true);
+  assert.ok(result.Uploaded && result.By === 'hand-over' && result.Version === 'v9');
+  const record = readRecord(home);
+  assert.deepEqual([record.Tag, record.UploadedAt, record.Pending], ['v2026.01.02', at.toISOString(), undefined]);
+  assert.equal(chatBundleStatus(root, home).Current, true);
+});
+
+test('a hand-over watch that fails leaves the build pending and falls back to --uploaded (S40.4)', async () => {
+  const root = kit(), home = temp(), lines: string[] = [];
+  const result = await uploadChatBundle({
+    kitRoot: root, home, runner: recorder().runner, platform: 'linux', open: false, log: line => lines.push(line),
+    upload: async input => {
+      input.handOver?.('the upload dialog did not accept the file');
+      return { Uploaded: false, Reason: 'the upload dialog did not accept the file; then claude.ai showed no new version in the 15 minutes AgentKit watched the window',
+        SignInNeeded: false, Step: 'file', Baseline: { Version: 'v8', Replaced: 0 }, Browser: 'firefox', PageOpen: false };
+    },
+  });
+  assert.ok(lines[0].endsWith(WATCHING));
+  assert.equal(result.Uploaded, false);
+  assert.match(result.Next, /^The upload did not finish: the upload dialog did not accept the file; then claude\.ai showed no new version in the 15 minutes/);
+  assert.match(result.Next, /record it: node ".*" --uploaded$/);
+  assert.equal(readRecord(home).Pending?.Tag, 'v2026.01.02');
+  assert.equal(chatBundleStatus(root, home).Current, false);
 });
