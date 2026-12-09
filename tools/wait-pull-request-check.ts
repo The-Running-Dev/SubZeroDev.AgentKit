@@ -1,5 +1,7 @@
 import { run as runProcess } from './lib/process.ts';
-import type { Runner, ProcessResult } from './lib/process.ts';
+import type { Runner } from './lib/process.ts';
+import { createGh } from './lib/github.ts';
+import type { GhResult } from './lib/github.ts';
 import { integerOption, parseOptions, requiredOption } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
 
@@ -33,49 +35,38 @@ export function waitExitCode(state: string): number {
     default: throw new Error('Unknown WaitResult state: ' + state);
   }
 }
-export function ghFailure(result: ProcessResult): string {
-  if (!result.found || result.code === 4) return 'GhUnavailable';
-  return result.code === 0 ? '' : 'PullRequestMissing';
+// The refusal names these scripts have always reported, from the adapter's failure class: no gh,
+// a time-out, an unreadable answer or gh's authentication exit (4) is GhUnavailable; any other
+// failure means the pull request could not be read.
+export function ghRefusal(result: GhResult<unknown>): string {
+  if (result.Ok) return '';
+  if (result.Failure === 'GhMissing' || result.Failure === 'TimedOut' || result.Failure === 'Unparseable' || result.Code === 4) return 'GhUnavailable';
+  return 'PullRequestMissing';
 }
-export function ghText(result: ProcessResult): string {
-  return result.stdout + result.stderr;
+// gh answered with JSON that lacks what the caller needs.
+export function unreadable(message: string): string {
+  return 'Could not read gh output: ' + message;
 }
-// gh writes its JSON to stdout. stderr is diagnostics only: gh 2.105+ prints an agent hint there
-// when it sees agent environment variables, so it is never parsed. Empty or invalid stdout throws.
-export function ghJson(result: ProcessResult): any {
-  return JSON.parse(result.stdout);
-}
-// Why gh gave no usable answer, for the result's Detail: the parse error when there is one, then
-// whatever gh said on stderr (or stdout when stderr is empty). Capped so a page of HTML stays short.
-export function ghDetail(result: ProcessResult, error?: unknown): string {
-  if (!result.found) return 'gh was not found on PATH.';
-  const said = (result.stderr.trim() || (error ? '' : result.stdout.trim())).slice(0, 1000);
-  const parts = [error instanceof Error ? 'Could not read gh output: ' + error.message : '',
-    result.code !== 0 ? 'gh exited ' + result.code : '', said ? 'gh said: ' + said : ''];
-  return parts.filter(Boolean).join('. ');
+export function hasFields(value: unknown, ...keys: string[]): value is Record<string, any> {
+  return typeof value === 'object' && value !== null && keys.every(key => Object.hasOwn(value, key));
 }
 export function repositoryArgs(repository?: string): string[] {
   return repository ? ['-R', repository] : [];
 }
 export function getPullRequestHead(input: WaitOptions, runner: Runner = runProcess) {
-  const result = runner('gh', ['pr', 'view', String(input.pullRequest), '--json', 'headRefOid', ...repositoryArgs(input.repository)]);
-  const failure = ghFailure(result);
-  if (failure) return { HeadSha: null, Checks: null, Failure: failure, Detail: ghDetail(result) };
-  try {
-    const parsed = ghJson(result);
-    if (!Object.hasOwn(parsed, 'headRefOid')) throw new Error('Missing headRefOid');
-    return { HeadSha: parsed.headRefOid as string, Checks: null, Failure: '', Detail: '' };
-  } catch (error) { return { HeadSha: null, Checks: null, Failure: 'GhUnavailable', Detail: ghDetail(result, error) }; }
+  const result = createGh(runner).json(['pr', 'view', String(input.pullRequest), '--json', 'headRefOid', ...repositoryArgs(input.repository)]);
+  const failure = ghRefusal(result);
+  if (failure) return { HeadSha: null, Checks: null, Failure: failure, Detail: result.Detail };
+  if (!hasFields(result.Data, 'headRefOid')) return { HeadSha: null, Checks: null, Failure: 'GhUnavailable', Detail: unreadable('Missing headRefOid') };
+  return { HeadSha: result.Data.headRefOid as string, Checks: null, Failure: '', Detail: '' };
 }
 export function getPullRequestChecks(input: WaitOptions, runner: Runner = runProcess) {
-  const result = runner('gh', ['pr', 'checks', String(input.pullRequest), '--json', 'name,bucket', ...repositoryArgs(input.repository)]);
-  let failure = ghFailure(result);
-  if (failure === 'PullRequestMissing' && /no checks reported/i.test(ghText(result))) failure = 'NoChecksConfigured';
-  if (failure) return { HeadSha: null, Checks: null, Failure: failure, Detail: ghDetail(result) };
-  try {
-    const parsed = ghJson(result);
-    return { HeadSha: null, Checks: (Array.isArray(parsed) ? parsed : [parsed]) as { name: string; bucket: string }[], Failure: '', Detail: '' };
-  } catch (error) { return { HeadSha: null, Checks: null, Failure: 'GhUnavailable', Detail: ghDetail(result, error) }; }
+  const result = createGh(runner).json(['pr', 'checks', String(input.pullRequest), '--json', 'name,bucket', ...repositoryArgs(input.repository)]);
+  let failure = ghRefusal(result);
+  if (failure === 'PullRequestMissing' && result.Failure === 'NoChecks') failure = 'NoChecksConfigured';
+  if (failure) return { HeadSha: null, Checks: null, Failure: failure, Detail: result.Detail };
+  const parsed = result.Data;
+  return { HeadSha: null, Checks: (Array.isArray(parsed) ? parsed : [parsed]) as { name: string; bucket: string }[], Failure: '', Detail: '' };
 }
 export async function invokeWait(input: WaitOptions, runner: Runner = runProcess): Promise<WaitResult> {
   let pollCount = 0;

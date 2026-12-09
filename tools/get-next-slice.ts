@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { dirname, resolve } from 'node:path';
 import { run } from './lib/process.ts';
 import type { Runner } from './lib/process.ts';
+import { createGh } from './lib/github.ts';
 import { parseOptions } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
 
@@ -117,14 +118,14 @@ export function getNextSlice(input: NextInput = {}, runner: Runner = run) {
     : `Every slice on ${base} is done.`);
   let prs: { number: number; headRefName: string; baseRefName: string; isCrossRepository: boolean; url: string }[];
   try {
-    let json = input.pullRequestsJson;
-    if (!json) {
-      const r = runner('gh', ['pr', 'list', '--state', 'open', '--limit', '200', '--json', 'number,headRefName,baseRefName,isCrossRepository,url'], { cwd: root });
-      if (r.code) throw new Error(`gh pr list failed: ${[r.stdout, r.stderr].filter(Boolean).join('\n').trim()}`);
-      json = r.stdout;
+    let parsed: unknown;
+    if (input.pullRequestsJson) parsed = JSON.parse(input.pullRequestsJson);
+    else {
+      const r = createGh(runner).json(['pr', 'list', '--state', 'open', '--limit', '200', '--json', 'number,headRefName,baseRefName,isCrossRepository,url'], { Cwd: root });
+      if (!r.Ok) throw new Error(`gh pr list failed: ${r.Detail}`);
+      parsed = r.Data;
     }
-    const parsed = JSON.parse(json);
-    prs = Array.isArray(parsed) ? parsed : [parsed];
+    prs = (Array.isArray(parsed) ? parsed : [parsed]) as typeof prs;
   } catch (e) { return complete('Blocked', 'PullRequestsUnavailable', String(e instanceof Error ? e.message : e)); }
   prs = prs.filter(p => p.isCrossRepository === false && p.baseRefName?.toLowerCase() === branch!.toLowerCase());
   const flights = new Map<string, boolean>();

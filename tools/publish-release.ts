@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { run } from './lib/process.ts';
 import type { ProcessOptions, Runner } from './lib/process.ts';
+import { createGh } from './lib/github.ts';
 import { parseOptions } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
 
@@ -68,12 +69,11 @@ export function repositoryFromUrl(url: string): string {
 
 // The newest `verify` run that main's own push started for this exact SHA must have succeeded.
 export function verifyState(runner: Runner, repository: string, sha: string, workflow = 'verify'): { Refusal: string; Detail: string } {
-  const r = runner('gh', ['run', 'list', '-R', repository, '--workflow', workflow, '--commit', sha, '--limit', '20',
-    '--json', 'databaseId,status,conclusion,headSha,event,createdAt'], { timeout: 60_000 });
-  if (!r.found || r.code !== 0) return { Refusal: 'GhUnavailable', Detail: (r.stderr || r.stdout).trim() };
-  let runs: { databaseId: number; status: string; conclusion: string; headSha: string; event: string; createdAt: string }[];
-  try { runs = JSON.parse(r.stdout); if (!Array.isArray(runs)) throw new Error('not a list'); }
-  catch { return { Refusal: 'GhUnavailable', Detail: 'Unreadable gh run list output.' }; }
+  const r = createGh(runner).json(['run', 'list', '-R', repository, '--workflow', workflow, '--commit', sha, '--limit', '20',
+    '--json', 'databaseId,status,conclusion,headSha,event,createdAt'], { TimeoutMs: 60_000 });
+  if (!r.Ok && r.Failure !== 'Unparseable') return { Refusal: 'GhUnavailable', Detail: r.Detail };
+  if (!Array.isArray(r.Data)) return { Refusal: 'GhUnavailable', Detail: 'Unreadable gh run list output.' };
+  const runs = r.Data as { databaseId: number; status: string; conclusion: string; headSha: string; event: string; createdAt: string }[];
   const own = runs.filter(x => x.headSha === sha && x.event === 'push').sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   if (!own.length) return { Refusal: 'VerifyNotRun', Detail: `No '${workflow}' push run for ${sha}.` };
   const latest = own[0];
@@ -156,13 +156,13 @@ export function publishRelease(input: ReleaseInput = {}, runner: Runner = run): 
   const push = git(['push', 'origin', `refs/tags/${result.Tag}`], network);
   if (push.code) { removeTag(); return end('Failed', 'PushFailed', push.text); }
   result.Pushed = true;
-  const release = runner('gh', ['release', 'create', result.Tag, result.Archive, result.Checksum, '-R', repository,
+  const release = createGh(runner).run(['release', 'create', result.Tag, result.Archive, result.Checksum, '-R', repository,
     '--title', `AgentKit ${result.Tag}`, '--generate-notes', ...(result.PreviousTag ? ['--notes-start-tag', result.PreviousTag] : []),
-    '--verify-tag'], { timeout: 300_000 });
-  if (!release.found || release.code) {
-    return end('TagPushed', 'ReleaseFailed', `${(release.stderr || release.stdout).trim()}\nThe tag is pushed; finish with: gh release create ${result.Tag} "${result.Archive}" "${result.Checksum}" -R ${repository} --title "AgentKit ${result.Tag}" --generate-notes${result.PreviousTag ? ' --notes-start-tag ' + result.PreviousTag : ''} --verify-tag`);
+    '--verify-tag'], { TimeoutMs: 300_000 });
+  if (!release.Ok) {
+    return end('TagPushed', 'ReleaseFailed', `${release.Detail}\nThe tag is pushed; finish with: gh release create ${result.Tag} "${result.Archive}" "${result.Checksum}" -R ${repository} --title "AgentKit ${result.Tag}" --generate-notes${result.PreviousTag ? ' --notes-start-tag ' + result.PreviousTag : ''} --verify-tag`);
   }
-  result.ReleaseUrl = release.stdout.trim().split('\n').at(-1) ?? '';
+  result.ReleaseUrl = release.Stdout.trim().split('\n').at(-1) ?? '';
   return end('Released');
 }
 
