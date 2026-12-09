@@ -10,17 +10,19 @@ import { reusePrVerification, runCli } from './reuse-pr-verification.ts';
 const repository = 'owner/AgentKit';
 const merge = 'a'.repeat(40);
 const head = 'b'.repeat(40);
-type Pull = { number: number; merged_at: string | null; head: { sha: string } };
-type Run = { status: string; conclusion: string; headSha: string; event: string; createdAt: string };
-const pr = (number = 7, sha = head): Pull => ({ number, merged_at: '2026-12-09T10:00:00Z', head: { sha } });
+const parent = 'c'.repeat(40);
+const branch = 'fix/thing';
+type Pull = { number: number; merged_at: string | null; head: { sha: string; ref: string } };
+type Run = { status: string; conclusion: string; headSha: string; headBranch: string; event: string; createdAt: string };
+const pr = (number = 7, sha = head): Pull => ({ number, merged_at: '2026-12-09T10:00:00Z', head: { sha, ref: branch } });
 const run = (conclusion = 'success', createdAt = '2026-12-09T09:00:00Z', status = 'completed'): Run =>
-  ({ status, conclusion, headSha: head, event: 'pull_request', createdAt });
+  ({ status, conclusion, headSha: head, headBranch: branch, event: 'pull_request', createdAt });
 
 const ok = <T>(Data: T): GhResult<T> => ({ Ok: true, Code: 0, Data, Stdout: JSON.stringify(Data), Failure: '', Detail: '' });
 const bad: GhResult<never> = { Ok: false, Code: 1, Data: null, Stdout: '', Failure: 'Failed', Detail: 'gh exited 1. gh said: HTTP 502' };
 
 // gh answers by the call's shape; every call is recorded.
-function fakeGh(state: { pulls?: unknown; trees?: Record<string, string>; runs?: unknown; fail?: RegExp } = {}) {
+function fakeGh(state: { pulls?: unknown; trees?: Record<string, string>; parents?: unknown[]; behind?: unknown; runs?: unknown; fail?: RegExp } = {}) {
   const calls: string[][] = [];
   const trees = state.trees ?? { [merge]: 't1', [head]: 't1' };
   const gh: Gh = {
@@ -30,7 +32,8 @@ function fakeGh(state: { pulls?: unknown; trees?: Record<string, string>; runs?:
       const path = args[0] === 'api' ? args[1] : '';
       if (path.endsWith('/pulls')) return ok((state.pulls ?? [pr()]) as T);
       const commit = /commits\/([0-9a-f]{40})$/.exec(path);
-      if (commit) return ok({ commit: { tree: { sha: trees[commit[1]] } } } as T);
+      if (commit) return ok({ commit: { tree: { sha: trees[commit[1]] } }, parents: state.parents ?? [{ sha: parent }] } as T);
+      if (/\/compare\//.test(path)) return ok({ behind_by: 'behind' in state ? state.behind : 0 } as T);
       if (args[0] === 'run') return ok((state.runs ?? [run()]) as T);
       throw new Error('unexpected gh call: ' + args.join(' '));
     },
@@ -55,6 +58,11 @@ test('S45.2 each failed condition is not verified, with its own reason', () => {
     ['an unmerged pull request only', { pulls: [{ ...pr(), merged_at: null }] }, 'NoPullRequest'],
     ['two pull requests', { pulls: [pr(7), pr(8)] }, 'SeveralPullRequests'],
     ['a different tree', { trees: { [merge]: 't1', [head]: 't2' } }, 'TreeDiffers'],
+    ['main before the push is not in the head', { behind: 2 }, 'BaseNotInHead'],
+    ['the pushed commit has no parent', { parents: [] }, 'GhFailed'],
+    ['the comparison has no distance', { behind: undefined }, 'GhFailed'],
+    ['the comparison fails', { fail: /\/compare\// }, 'GhFailed'],
+    ['a green run on another branch only', { runs: [{ ...run(), headBranch: 'other' }] }, 'VerifyNotSucceeded'],
     ['the newest run failed', { runs: [run('failure')] }, 'VerifyNotSucceeded'],
     ['the newest run has not finished', { runs: [run('', '2026-12-09T09:00:00Z', 'in_progress')] }, 'VerifyNotSucceeded'],
     ['no pull_request run', { runs: [] }, 'VerifyNotSucceeded'],
@@ -64,6 +72,7 @@ test('S45.2 each failed condition is not verified, with its own reason', () => {
     ['the run list fails', { fail: /^run list/ }, 'GhFailed'],
     ['the pull request list is not a list', { pulls: { message: 'x' } }, 'GhFailed'],
     ['the head SHA is unreadable', { pulls: [pr(7, 'not-a-sha')] }, 'GhFailed'],
+    ['the head branch is unreadable', { pulls: [{ ...pr(), head: { sha: head } }] }, 'GhFailed'],
     ['a tree is missing', { trees: { [merge]: 't1' } }, 'GhFailed'],
   ];
   for (const [name, state, reason] of cases) {

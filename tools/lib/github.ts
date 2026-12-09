@@ -21,10 +21,12 @@ export interface Gh {
   run(args: string[], options?: GhOptions): GhResult<null>;            // exit code only
 }
 
-export function ghEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function ghEnvironment(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
   const result: NodeJS.ProcessEnv = {};
-  // Windows names are case-insensitive, so a copied `ClaudeCode` is the same variable.
-  for (const [name, value] of Object.entries(env)) if (!AGENT_ENV.includes(name.toUpperCase())) result[name] = value;
+  // Windows names are case-insensitive, so a copied `ClaudeCode` is the same variable there; on Linux
+  // and macOS it is a different one and is left alone (#579).
+  const key = platform === 'win32' ? (name: string) => name.toUpperCase() : (name: string) => name;
+  for (const [name, value] of Object.entries(env)) if (!AGENT_ENV.includes(key(name))) result[name] = value;
   return { ...result, GH_PROMPT_DISABLED: '1', NO_COLOR: '1', GH_NO_UPDATE_NOTIFIER: '1' };
 }
 

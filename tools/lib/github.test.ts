@@ -15,9 +15,15 @@ function fake(answer: Partial<ProcessResult>) {
 
 test('ghEnvironment removes the agent variables, turns prompts, colour and the update notice off, and keeps the rest', () => {
   const env = { PATH: 'C:/bin', HOME: 'C:/Users/me', GH_TOKEN: 'secret', AI_AGENT: '1', CLAUDECODE: '1', CLAUDE_CODE_ENTRYPOINT: 'cli', ClaudeCode: '1', NO_COLOR: '0' };
-  const out = ghEnvironment(env);
+  const out = ghEnvironment(env, 'win32');
   for (const name of [...AGENT_ENV, 'ClaudeCode']) assert.equal(Object.hasOwn(out, name), false, name);
   assert.deepEqual(out, { PATH: 'C:/bin', HOME: 'C:/Users/me', GH_TOKEN: 'secret', NO_COLOR: '1', GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1' });
+  // Outside Windows a name differing only in case is another variable, and stays (#579).
+  for (const platform of ['linux', 'darwin'] as const) {
+    const kept = ghEnvironment(env, platform);
+    for (const name of AGENT_ENV) assert.equal(Object.hasOwn(kept, name), false, `${platform} ${name}`);
+    assert.equal(kept.ClaudeCode, '1', platform);
+  }
   assert.deepEqual([...AGENT_ENV].sort(), ['AI_AGENT', 'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT']);
   assert.equal(env.CLAUDECODE, '1', 'the caller\'s environment is not changed');
 });
@@ -72,13 +78,26 @@ test('classifyFailure maps gh\'s wording through one table, and anything else to
   for (const [stderr, code, expected] of cases) assert.equal(classifyFailure(true, code, false, stderr), expected, stderr);
 });
 
-// A call passes 'gh' as the command: runner('gh', …), spawnSync("gh", …). Comparing with 'gh', as a
-// fake runner does, is not a call.
-const GH_CALL = /[\w$.\]]\s*\(\s*(['"`])gh\1\s*[,)]/;
+// A call passes 'gh' or 'gh.exe' as the command, through a type argument or `as const` too:
+// runner('gh', ...), spawnSync("gh.exe", ...), runner<X>('gh', ...). A shell call starts its command
+// string with gh: execSync('gh pr list'). A constant set to 'gh' is how a call hides the name.
+// Comparing with 'gh', as a fake runner does, is not a call (#579).
+const GH = String.raw`(['"\x60])gh(?:\.exe)?`;
+const GH_CALL = new RegExp([
+  String.raw`[\w$.\]]\s*(?:<[^<>()]*>\s*)?\(\s*${GH}\1\s*(?:as\s+const\s*)?[,)]`,
+  String.raw`\b(?:exec|execSync|execFile|execFileSync|spawn|spawnSync)\s*\(\s*${GH}\s[^'"\x60]*\2`,
+  String.raw`\b(?:const|let|var)\s+[\w$]+\s*(?::\s*[\w$]+\s*)?=\s*${GH}\3`,
+].join('|')); // each alternative closes its own quote group: \1, \2, \3
 
 test('the scan finds a gh call and ignores a comparison with gh', () => {
-  for (const call of ["runner('gh', ['pr'])", 'spawnSync("gh", args)', 'run(`gh`, [])', "this.runner ( 'gh' )"]) assert.match(call, GH_CALL, call);
-  for (const other of ["command !== 'gh' ? run(command, args) : x", "if (command === 'gh') return", "runner('git', ['gh'])", "runner('ghq', [])"]) assert.doesNotMatch(other, GH_CALL, other);
+  for (const call of ["runner('gh', ['pr'])", 'spawnSync("gh", args)', 'run(`gh`, [])', "this.runner ( 'gh' )",
+    "spawnSync('gh.exe', args)", "execSync('gh pr list')", "runner('gh' as const, [])", "runner<X>('gh', [])", "const GH = 'gh'; runner(GH, args)"]) {
+    assert.match(call, GH_CALL, call);
+  }
+  for (const other of ["command !== 'gh' ? run(command, args) : x", "if (command === 'gh') return", "runner('git', ['gh'])", "runner('ghq', [])",
+    "console.log('gh auth login')", "const hint = 'gh auth login';", "execSync('ghq list')"]) {
+    assert.doesNotMatch(other, GH_CALL, other);
+  }
 });
 
 test('only tools/lib/github.ts starts gh', () => {

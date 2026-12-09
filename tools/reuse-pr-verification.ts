@@ -1,6 +1,7 @@
 // Decides whether a push to main may skip the Node test matrix: only when the pushed commit's tree
-// equals the tree of the one merged pull request's head, and that head's newest pull_request verify
-// run succeeded. Any failed read, or any doubt, means "not verified" and the matrix runs.
+// equals the tree of the one merged pull request's head, main before the push is an ancestor of that
+// head, and the head's newest pull_request verify run on the pull request's own branch succeeded.
+// Any failed read, or any doubt, means "not verified" and the matrix runs.
 import { appendFileSync } from 'node:fs';
 import { createGh } from './lib/github.ts';
 import type { Gh, GhResult } from './lib/github.ts';
@@ -8,7 +9,7 @@ import { parseOptions, requiredOption } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
 
 export type ReuseReason =
-  | 'Verified' | 'NoPullRequest' | 'SeveralPullRequests' | 'TreeDiffers' | 'VerifyNotSucceeded' | 'GhFailed';
+  | 'Verified' | 'NoPullRequest' | 'SeveralPullRequests' | 'TreeDiffers' | 'BaseNotInHead' | 'VerifyNotSucceeded' | 'GhFailed';
 export interface ReuseInput { Repository: string; Sha: string }
 export interface ReuseResult { Verified: boolean; PullRequest: number | null; HeadSha: string; Reason: ReuseReason; Detail: string }
 
@@ -21,19 +22,20 @@ export const options = {
 const WORKFLOW = 'verify';
 const TIMEOUT_MS = 60_000;
 
-type PullRequest = { number?: unknown; merged_at?: unknown; head?: { sha?: unknown } };
-type Run = { status?: unknown; conclusion?: unknown; headSha?: unknown; event?: unknown; createdAt?: unknown };
+type PullRequest = { number?: unknown; merged_at?: unknown; head?: { sha?: unknown; ref?: unknown } };
+type Run = { status?: unknown; conclusion?: unknown; headSha?: unknown; headBranch?: unknown; event?: unknown; createdAt?: unknown };
 
 function failed(r: GhResult<unknown>, what: string): string {
   return `${what}: ${r.Detail || 'gh failed'}`;
 }
 
-function treeOf(gh: Gh, repository: string, sha: string): { Tree: string; Detail: string } {
-  const r = gh.json<{ commit?: { tree?: { sha?: unknown } } }>(['api', `repos/${repository}/commits/${sha}`], { TimeoutMs: TIMEOUT_MS });
-  if (!r.Ok) return { Tree: '', Detail: failed(r, `Could not read commit ${sha}`) };
+function treeOf(gh: Gh, repository: string, sha: string): { Tree: string; Parent: string; Detail: string } {
+  const r = gh.json<{ commit?: { tree?: { sha?: unknown } }; parents?: { sha?: unknown }[] }>(['api', `repos/${repository}/commits/${sha}`], { TimeoutMs: TIMEOUT_MS });
+  if (!r.Ok) return { Tree: '', Parent: '', Detail: failed(r, `Could not read commit ${sha}`) };
   const tree = r.Data?.commit?.tree?.sha;
-  if (typeof tree !== 'string' || !tree) return { Tree: '', Detail: `Commit ${sha} has no readable tree.` };
-  return { Tree: tree, Detail: '' };
+  if (typeof tree !== 'string' || !tree) return { Tree: '', Parent: '', Detail: `Commit ${sha} has no readable tree.` };
+  const parent = Array.isArray(r.Data?.parents) ? r.Data.parents[0]?.sha : undefined;
+  return { Tree: tree, Parent: typeof parent === 'string' ? parent : '', Detail: '' };
 }
 
 export function reusePrVerification(input: ReuseInput, gh: Gh = createGh()): ReuseResult {
@@ -51,7 +53,10 @@ export function reusePrVerification(input: ReuseInput, gh: Gh = createGh()): Reu
   const pr = merged[0];
   const number = typeof pr.number === 'number' ? pr.number : null;
   const head = typeof pr.head?.sha === 'string' ? pr.head.sha : '';
-  if (number === null || !/^[0-9a-f]{40}$/i.test(head)) return result('GhFailed', 'The merged pull request has no readable number or head SHA.');
+  const branch = typeof pr.head?.ref === 'string' ? pr.head.ref : '';
+  if (number === null || !/^[0-9a-f]{40}$/i.test(head) || !branch) {
+    return result('GhFailed', 'The merged pull request has no readable number, head SHA or head branch.');
+  }
 
   const pushed = treeOf(gh, input.Repository, input.Sha);
   if (!pushed.Tree) return result('GhFailed', pushed.Detail, number, head);
@@ -61,14 +66,28 @@ export function reusePrVerification(input: ReuseInput, gh: Gh = createGh()): Reu
     return result('TreeDiffers', `${input.Sha} has tree ${pushed.Tree}; #${number}'s head ${head} has tree ${headTree.Tree}.`, number, head);
   }
 
+  // The run tested the head merged into main as main was then. Main only moves forward, so when main
+  // before this push is an ancestor of the head, every earlier main is too, and the tested merge is
+  // the head itself. Without it, main could have changed and changed back, a commit and its revert,
+  // between the head's base and the merge, and the tested tree would not be this one (#581).
+  if (!/^[0-9a-f]{40}$/i.test(pushed.Parent)) return result('GhFailed', `Commit ${input.Sha} has no readable parent.`, number, head);
+  const compare = gh.json<{ behind_by?: unknown }>(['api', `repos/${input.Repository}/compare/${pushed.Parent}...${head}`], { TimeoutMs: TIMEOUT_MS });
+  if (!compare.Ok) return result('GhFailed', failed(compare, `Could not compare ${pushed.Parent} with ${head}`), number, head);
+  if (typeof compare.Data?.behind_by !== 'number') return result('GhFailed', `The comparison of ${pushed.Parent} with ${head} has no readable distance.`, number, head);
+  if (compare.Data.behind_by !== 0) {
+    return result('BaseNotInHead', `Main before the push, ${pushed.Parent}, is not an ancestor of #${number}'s head ${head}.`, number, head);
+  }
+
   const runs = gh.json<Run[]>(['run', 'list', '-R', input.Repository, '--workflow', WORKFLOW, '--commit', head,
-    '--event', 'pull_request', '--limit', '20', '--json', 'status,conclusion,headSha,event,createdAt'], { TimeoutMs: TIMEOUT_MS });
+    '--event', 'pull_request', '--limit', '20', '--json', 'status,conclusion,headSha,headBranch,event,createdAt'], { TimeoutMs: TIMEOUT_MS });
   if (!runs.Ok) return result('GhFailed', failed(runs, `Could not list '${WORKFLOW}' runs for ${head}`), number, head);
   if (!Array.isArray(runs.Data)) return result('GhFailed', 'gh returned no list of runs.', number, head);
+  // GitHub empties a run's pull request list once the pull request merges, so the run is matched
+  // by the pull request's own branch, not by its number (#581).
   const own = runs.Data
-    .filter(r => r && r.headSha === head && r.event === 'pull_request' && typeof r.createdAt === 'string')
+    .filter(r => r && r.headSha === head && r.headBranch === branch && r.event === 'pull_request' && typeof r.createdAt === 'string')
     .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
-  if (!own.length) return result('VerifyNotSucceeded', `No '${WORKFLOW}' pull_request run for ${head}.`, number, head);
+  if (!own.length) return result('VerifyNotSucceeded', `No '${WORKFLOW}' pull_request run for ${head} on ${branch}.`, number, head);
   const newest = own[0];
   if (newest.status !== 'completed' || newest.conclusion !== 'success') {
     return result('VerifyNotSucceeded', `The newest '${WORKFLOW}' pull_request run for ${head} is ${String(newest.status)}/${String(newest.conclusion || 'none')}.`, number, head);
