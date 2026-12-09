@@ -16,8 +16,10 @@ import { isMain, main, writeJson } from './lib/runtime.ts';
 // page's own "Upload new version", in a local browser it drives (lib/claude-browser.ts): Firefox on
 // your own signed-in profile when it is installed, else Chrome or Edge on a profile of AgentKit's own,
 // where the first run waits for you to sign in.
-// When the upload cannot finish, or with --manual, the last step is yours: the path of the file goes
-// on the clipboard and the plugin page opens, and --uploaded records it once it is on claude.ai.
+// When the upload cannot finish on a page still usable, the last step is yours in that same window:
+// the path of the file goes on the clipboard, and AgentKit watches the page and records the upload
+// once claude.ai shows it. When the watch runs out, the window closes, or with --manual, the plugin
+// page opens instead and --uploaded records the upload once it is on claude.ai.
 // It records only uploads that were confirmed, so the skill reader can say when claude.ai falls behind
 // the kit and is never told a build it did not get is current.
 export const options = {
@@ -76,16 +78,20 @@ function build(input: PublishInput) {
   return { bundle, built, url };
 }
 
-function handOver(input: PublishInput, archive: string, url: string) {
+export const WATCHING = 'AgentKit is watching this window and records the upload when claude.ai shows it.';
+
+// watching: the plugin page is open in the window AgentKit drove, and AgentKit records the upload
+// itself; otherwise the page opens in the default browser and the user records it with --uploaded.
+function handOver(input: PublishInput, archive: string, url: string, watching = false) {
   const runner = input.runner ?? run, platform = input.platform ?? process.platform;
   const copied = copyToClipboard(archive, runner, platform);
-  const opened = input.open === false ? false : openUrl(url, runner, platform);
+  const opened = watching || input.open === false ? false : openUrl(url, runner, platform);
   const script = JSON.stringify(join(input.kitRoot, 'tools', 'publish-chat-bundle.ts').replaceAll('\\', '/'));
   const steps = [
-    opened ? `The plugin page is open (${url}).` : `Open ${url}.`,
-    `Open the plugin's menu (…), choose Upload new version, and in the file dialog ${pasteHint(platform)}.`,
+    watching ? `In the browser window AgentKit opened on the plugin page (${url}),` : opened ? `The plugin page is open (${url}).` : `Open ${url}.`,
+    `${watching ? 'open' : 'Open'} the plugin's menu (…), choose Upload new version, and in the file dialog ${pasteHint(platform)}.`,
     copied ? 'The path is on the clipboard.' : `Copying to the clipboard failed, so copy the path yourself: ${archive}`,
-    `Once claude.ai shows the new version, record it: node ${script} --uploaded`,
+    watching ? WATCHING : `Once claude.ai shows the new version, record it: node ${script} --uploaded`,
   ];
   return { Copied: copied, Opened: opened, Next: steps.join(' ') };
 }
@@ -97,25 +103,31 @@ export function publishChatBundle(input: PublishInput) {
   return { Tag: bundle.Tag, Sha: bundle.Sha, SkillArchive: bundle.SkillArchive, Url: url, ...handOver(input, bundle.SkillArchive, url) };
 }
 
-// Builds and uploads; the hand-over above is the fallback when the upload does not finish.
+// Builds and uploads. When the upload does not finish on a page still usable, the hand-over above is
+// printed at once and the page watched; the plain hand-over is the fallback when the watch fails too.
 export async function uploadChatBundle(input: AutoPublishInput) {
   const { bundle, built, url } = build(input);
-  const upload = input.upload ?? uploadInBrowser;
+  const upload = input.upload ?? uploadInBrowser, log = input.log ?? (() => {});
   const outcome = await upload({
     url, file: bundle.SkillArchive, plugin: CHAT_NAME, browser: input.browser,
     chromiumProfile: join(input.home, '.agent-kit-state', 'claude-browser'), log: input.log,
+    handOver: reason => {
+      // Pending while the watch runs, so a run stopped meanwhile leaves the build pending.
+      recordBuild(input.home, built, url);
+      log(`The upload did not finish: ${reason}. ${handOver(input, bundle.SkillArchive, url, true).Next}`);
+    },
   });
   const result = { Tag: bundle.Tag, Sha: bundle.Sha, SkillArchive: bundle.SkillArchive, Url: url, Browser: outcome.Browser };
   if (outcome.Uploaded) {
     recordUpload(input.home, built, url, (input.now ?? new Date()).toISOString());
-    return { ...result, Uploaded: true, Version: outcome.Version, Next: `Nothing — claude.ai now has AgentKit ${bundle.Tag}${outcome.Version ? ` as ${outcome.Version}` : ''}.` };
+    return { ...result, Uploaded: true as const, Version: outcome.Version, By: outcome.By, Next: `Nothing — claude.ai now has AgentKit ${bundle.Tag}${outcome.Version ? ` as ${outcome.Version}` : ''}.` };
   }
   // Not uploaded, so the record keeps the version claude.ai had and only notes this build as pending.
   recordBuild(input.home, built, url);
   // When the AgentKit window is already on the plugin page, the fallback uses it rather than a second tab.
   const fallback = handOver({ ...input, open: input.open !== false && !outcome.PageOpen }, bundle.SkillArchive, url);
   const retry = outcome.SignInNeeded ? ' Or sign in to claude.ai in the AgentKit browser window and run this command again.' : '';
-  return { ...result, Uploaded: false, Reason: outcome.Reason, ...fallback, Next: `The upload did not finish: ${outcome.Reason}. ${fallback.Next}${retry}` };
+  return { ...result, Uploaded: false as const, Reason: outcome.Reason, ...fallback, Next: `The upload did not finish: ${outcome.Reason}. ${fallback.Next}${retry}` };
 }
 
 // Records the build last handed over as uploaded, once you have uploaded it yourself.

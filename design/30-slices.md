@@ -218,7 +218,7 @@ Acceptance:
 Out of scope: fixing the index (that is `--rotate`); gating CI on the design check.
 
 ## S40 — A failed chat-bundle upload hands over at once and confirms itself
-Status: todo
+Status: done
 Delivers: When AgentKit cannot upload the chat bundle to claude.ai, the person publishing finds
 out within three minutes. They finish the upload by hand in the same window, and AgentKit
 records it without any further command.

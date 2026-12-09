@@ -129,13 +129,15 @@ function firefoxPort(profile: string): { port: number; url: string } | null {
   } catch { return null; }
 }
 
-async function until(test: () => Promise<boolean> | boolean, ms: number, wait: (ms: number) => Promise<void>): Promise<boolean> {
-  const deadline = Date.now() + ms;
-  do {
+// Tests the condition until it holds or ms has passed on the clock, never waiting past the deadline.
+async function until(test: () => Promise<boolean> | boolean, ms: number, wait: (ms: number) => Promise<void>, clock: () => number = Date.now): Promise<boolean> {
+  const deadline = clock() + ms;
+  for (;;) {
     if (await test()) return true;
-    await wait(250);
-  } while (Date.now() < deadline);
-  return false;
+    const left = deadline - clock();
+    if (left <= 0) return false;
+    await wait(Math.min(250, left));
+  }
 }
 
 async function startAndConnect(input: ConnectInput, engine: Engine, args: string[]): Promise<BrowserEndpoint> {
@@ -197,6 +199,7 @@ export class Wire {
   private next = 0;
   private pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>();
   private socket: WireSocket;
+  private open = true;
   constructor(socket: WireSocket) {
     this.socket = socket;
     socket.addEventListener('message', event => {
@@ -210,6 +213,7 @@ export class Wire {
       else waiting.resolve(message.result ?? {});
     });
     socket.addEventListener('close', () => {
+      this.open = false;
       const waiting = [...this.pending.values()];
       this.pending.clear();
       for (const command of waiting) command.reject(new ConnectionClosed());
@@ -225,6 +229,8 @@ export class Wire {
   }
 
   send(method: string, params: object = {}, sessionId?: string, timeoutMs = Wire.commandMs): Promise<any> {
+    // A socket that closed drops what is sent on it, so a command would only wait out its deadline.
+    if (!this.open) return Promise.reject(new ConnectionClosed());
     const id = ++this.next;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -333,11 +339,23 @@ export function bidiPage(wire: Wire, context: string, plugin: string): UploadPag
 }
 
 export interface UploadOptions {
-  signInMs?: number; stepMs?: number; uploadMs?: number;
+  signInMs?: number;  // outside totalMs
+  stepMs?: number;
+  uploadMs?: number;  // also bounded by totalMs
+  totalMs?: number;   // the whole automated upload once the page is ready
+  watchMs?: number;   // the hand-over watch
   wait?: (ms: number) => Promise<void>;
   log?: (line: string) => void;
+  // A seam for tests: the time the deadlines are measured on, which a fake wait advances.
+  clock?: () => number;
 }
-export type UploadOutcome = { Uploaded: true; Version: string } | { Uploaded: false; Reason: string; SignInNeeded: boolean };
+// The step an upload stopped at; 'time' when the whole upload ran out of totalMs.
+export type UploadStep = 'page' | 'sign-in' | 'bot-check' | 'menu' | 'dialog' | 'file' | 'confirm' | 'time';
+// The plugin page as the upload found it: what a later "Replaced" notice or version is compared to.
+export interface PageBaseline { Version: string; Replaced: number }
+export type UploadOutcome =
+  | { Uploaded: true; Version: string; By: 'automation' | 'hand-over' }
+  | { Uploaded: false; Reason: string; SignInNeeded: boolean; Step: UploadStep; Baseline: PageBaseline | null };
 
 // claude.ai sends a signed-out visitor through /api/challenge_redirect?to=…/login, so the address
 // is read decoded and the redirect counts as a sign-in page too.
@@ -350,77 +368,127 @@ export const isBotCheck = (text: string) => BOT_CHECK.test(text) && /cloudflare/
 const BOT_CHECK_REASON = 'claude.ai showed the browser AgentKit drives a Cloudflare bot check, which AgentKit does not try to get past';
 const versionOf = (text: string) => /Version\s*\n?\s*(v\d+)/.exec(text)?.[1] ?? '';
 const replacedCount = (text: string) => text.match(/\bReplaced\b/g)?.length ?? 0;
+const baselineOf = (text: string): PageBaseline => ({ Version: versionOf(text), Replaced: replacedCount(text) });
+// The evidence that a new version went up: a "Replaced" notice that was not on the page at the
+// baseline, or a version number that changed from one that was read.
+const replaced = (baseline: PageBaseline, now: PageBaseline) =>
+  now.Replaced > baseline.Replaced || (!!baseline.Version && !!now.Version && now.Version !== baseline.Version);
 
 const DIALOG_TRIES = 3;
 
 // The plugin's menu, then "Upload new version", until the dialog with its file input is up. A click
 // that lands while the menu is still opening, or after it has closed, opens nothing, so a missing
 // dialog is tried again from whatever the page shows: the menu still open, or the menu reopened.
-// Returns '' once the dialog is up, otherwise why it is not, naming what the page showed.
-async function openUploadDialog(page: UploadPage, stepMs: number, wait: (ms: number) => Promise<void>): Promise<string> {
+// Returns null once the dialog is up, otherwise the step and why it is not, naming what the page showed.
+async function openUploadDialog(page: UploadPage, stepMs: number, wait: (ms: number) => Promise<void>, budget: (ms: number) => number,
+  clock: () => number): Promise<{ step: UploadStep; reason: string } | null> {
   const dialogMs = Math.min(stepMs, 5_000);
   for (let attempt = 1; attempt <= DIALOG_TRIES; attempt++) {
     if (!await page.has('upload-item')) {
       await page.click('menu');
-      if (!await until(() => page.has('upload-item'), stepMs, wait)) {
-        return attempt === 1 ? 'the plugin menu has no "Upload new version" item'
-          : `the upload dialog did not open, and on try ${attempt} of ${DIALOG_TRIES} the plugin menu did not open again`;
+      if (!await until(() => page.has('upload-item'), budget(stepMs), wait, clock)) {
+        return attempt === 1 ? { step: 'menu', reason: 'the plugin menu has no "Upload new version" item' }
+          : { step: 'dialog', reason: `the upload dialog did not open, and on try ${attempt} of ${DIALOG_TRIES} the plugin menu did not open again` };
       }
     }
     await page.click('upload-item');
-    if (await until(() => page.has('file-input'), dialogMs, wait)) return '';
+    if (await until(() => page.has('file-input'), budget(dialogMs), wait, clock)) return null;
     if (await page.has('dialog')) {
       // A dialog with no file input is not one the menu can be reopened behind; wait it out once.
-      if (await until(() => page.has('file-input'), stepMs, wait)) return '';
-      return 'the upload dialog did not open: a dialog came up, but it has no file input';
+      if (await until(() => page.has('file-input'), budget(stepMs), wait, clock)) return null;
+      return { step: 'dialog', reason: 'the upload dialog did not open: a dialog came up, but it has no file input' };
     }
   }
-  return await page.has('upload-item')
+  return { step: 'dialog', reason: await page.has('upload-item')
     ? `the upload dialog did not open: "Upload new version" was clicked ${DIALOG_TRIES} times and the menu stayed open`
-    : `the upload dialog did not open: "Upload new version" was clicked ${DIALOG_TRIES} times, and each time the menu closed with no dialog`;
+    : `the upload dialog did not open: "Upload new version" was clicked ${DIALOG_TRIES} times, and each time the menu closed with no dialog` };
 }
 
 // Upload new version, the way a person does it: the plugin's menu, the menu item, the file, Upload,
-// and then evidence that claude.ai took it.
+// and then evidence that claude.ai took it. Once the plugin page is ready the whole of it runs within
+// totalMs, so a step that hangs ends the upload rather than holding the hand-over back.
 export async function uploadNewVersion(page: UploadPage, file: string, options: UploadOptions = {}): Promise<UploadOutcome> {
-  const wait = options.wait ?? sleep, log = options.log ?? (() => {});
+  const wait = options.wait ?? sleep, log = options.log ?? (() => {}), clock = options.clock ?? Date.now;
   const stepMs = options.stepMs ?? 15_000;
+  const fail = (Step: UploadStep, Reason: string, Baseline: PageBaseline | null = null, SignInNeeded = false): UploadOutcome =>
+    ({ Uploaded: false, Reason, SignInNeeded, Step, Baseline });
   // Ready is the plugin's menu on a page that is not a sign-in; a bot check ends the wait as well.
   let blocked = false;
   const ready = async () => {
     if (!onSignIn(await page.location()) && await page.has('menu')) return true;
     return blocked = isBotCheck(await page.text());
   };
-  const botCheck = { Uploaded: false, SignInNeeded: false, Reason: BOT_CHECK_REASON } as const;
-  if (!await until(ready, stepMs, wait)) {
-    if (!onSignIn(await page.location())) {
-      return { Uploaded: false, SignInNeeded: false, Reason: `the plugin page (${await page.location()}) has no menu for this plugin` };
-    }
+  if (!await until(ready, stepMs, wait, clock)) {
+    if (!onSignIn(await page.location())) return fail('page', `the plugin page (${await page.location()}) has no menu for this plugin`);
     log('Sign in to claude.ai in the browser window AgentKit opened; the upload continues once you have.');
-    if (!await until(ready, options.signInMs ?? 300_000, wait)) {
-      return { Uploaded: false, SignInNeeded: true, Reason: 'claude.ai was not signed in to in the AgentKit browser window' };
+    if (!await until(ready, options.signInMs ?? 300_000, wait, clock)) {
+      return fail('sign-in', 'claude.ai was not signed in to in the AgentKit browser window', null, true);
     }
   }
-  if (blocked) return botCheck;
-  const beforeText = await page.text();
-  const before = versionOf(beforeText), replacedBefore = replacedCount(beforeText);
-  const unopened = await openUploadDialog(page, stepMs, wait);
-  if (unopened) return { Uploaded: false, SignInNeeded: false, Reason: unopened };
-  await page.attach(file);
-  if (!await until(() => page.has('upload-button'), stepMs, wait)) return { Uploaded: false, SignInNeeded: false, Reason: 'the upload dialog did not accept the file' };
-  await page.click('upload-button');
-  // The evidence is a "Replaced" notice that was not on the page before, or a version number that
-  // changed: whichever shows first, within the whole upload's time, dialog open or not.
-  let after = '';
-  const confirmed = await until(async () => {
-    const text = await page.text();
-    after = versionOf(text);
-    return replacedCount(text) > replacedBefore || (!!before && !!after && after !== before);
-  }, options.uploadMs ?? 120_000, wait);
-  if (confirmed) return { Uploaded: true, Version: after };
-  if (await page.has('dialog')) return { Uploaded: false, SignInNeeded: false, Reason: 'the upload dialog was still open when the upload timed out' };
-  const unread = before ? '' : ', and the version before the upload could not be read to compare against';
-  return { Uploaded: false, SignInNeeded: false, Reason: `the upload dialog closed, but claude.ai showed no sign that the new version replaced the old one${unread}` };
+  if (blocked) return fail('bot-check', BOT_CHECK_REASON);
+  const totalMs = options.totalMs ?? 180_000, deadline = clock() + totalMs;
+  const budget = (ms: number) => Math.max(0, Math.min(ms, deadline - clock()));
+  let step: UploadStep = 'menu', baseline: PageBaseline | null = null;
+  // A step that failed with the time gone failed because the time was gone.
+  const failed = (at: UploadStep, reason: string) => clock() >= deadline
+    ? fail('time', `the upload did not finish within ${Math.round(totalMs / 1000)} seconds of the plugin page being ready: ${reason}`, baseline)
+    : fail(at, reason, baseline);
+  try {
+    baseline = baselineOf(await page.text());
+    const unopened = await openUploadDialog(page, stepMs, wait, budget, clock);
+    if (unopened) return failed(unopened.step, unopened.reason);
+    step = 'file';
+    await page.attach(file);
+    if (!await until(() => page.has('upload-button'), budget(stepMs), wait, clock)) return failed('file', 'the upload dialog did not accept the file');
+    await page.click('upload-button');
+    // Whichever evidence shows first, within the whole upload's time, dialog open or not.
+    step = 'confirm';
+    let after = '';
+    const first = baseline;
+    const confirmed = await until(async () => {
+      const now = baselineOf(await page.text());
+      after = now.Version;
+      return replaced(first, now);
+    }, budget(options.uploadMs ?? 120_000), wait, clock);
+    if (confirmed) return { Uploaded: true, Version: after, By: 'automation' };
+    if (await page.has('dialog')) return failed('confirm', 'the upload dialog was still open when the upload timed out');
+    const unread = baseline.Version ? '' : ', and the version before the upload could not be read to compare against';
+    return failed('confirm', `the upload dialog closed, but claude.ai showed no sign that the new version replaced the old one${unread}`);
+  } catch (error) {
+    return failed(step, (error as Error).message);
+  }
+}
+
+// Watches the page a failed upload left open while the user uploads by hand, for the same evidence
+// the upload looks for. With no baseline (a bot check was in the way) the first plugin page seen
+// sets it, so a notice already on that page does not count. The watch ends when the evidence shows,
+// when watchMs runs out, or as soon as the browser connection closes.
+export async function watchHandOver(page: UploadPage, baseline: PageBaseline | null, options: UploadOptions = {}):
+  Promise<{ Confirmed: true; Version: string } | { Confirmed: false; Reason: string }> {
+  const wait = options.wait ?? sleep, clock = options.clock ?? Date.now;
+  const watchMs = options.watchMs ?? 900_000, deadline = clock() + watchMs;
+  let seen = baseline, unreadable = 0;
+  for (;;) {
+    try {
+      // Only this plugin's own page counts: not a sign-in, not a bot check, and its menu is there.
+      if (!onSignIn(await page.location())) {
+        const text = await page.text();
+        if (!isBotCheck(text) && await page.has('menu')) {
+          const now = baselineOf(text);
+          if (!seen) seen = now;
+          else if (replaced(seen, now)) return { Confirmed: true, Version: now.Version };
+        }
+      }
+      unreadable = 0;
+    } catch (error) {
+      if (error instanceof ConnectionClosed) return { Confirmed: false, Reason: 'the browser window AgentKit was watching closed before claude.ai showed a new version' };
+      // A page in the middle of loading cannot be read for a moment; one that stays unreadable is gone.
+      if (++unreadable >= 5) return { Confirmed: false, Reason: `the page AgentKit was watching could not be read (${(error as Error).message})` };
+    }
+    const left = deadline - clock();
+    if (left <= 0) return { Confirmed: false, Reason: `claude.ai showed no new version in the ${Math.round(watchMs / 60_000)} minutes AgentKit watched the window` };
+    await wait(Math.min(1_000, left));
+  }
 }
 
 export interface BrowserUploadInput {
@@ -428,20 +496,43 @@ export interface BrowserUploadInput {
   // Chrome, Edge and Chromium run on this profile of AgentKit's own; Firefox runs on the user's.
   chromiumProfile: string; firefoxProfile?: string; browser?: string;
   log?: (line: string) => void;
-  // Seams for tests: reach Firefox, open the connection, start a browser, is Firefox open, and wait.
+  // Set, a failed upload on a page still usable is handed over with this reason and the page
+  // watched until the user's own upload shows there; unset, a failed upload ends the run.
+  handOver?: (reason: string) => void;
+  // Seams for tests: reach Firefox, open the connection, start a browser, is Firefox open, wait, and the clock.
   seams?: {
     connect?: (input: ConnectInput) => Promise<BrowserEndpoint>;
     open?: (url: string) => Promise<Wire>;
     launch?: (browser: string, args: string[], failed: (error: Error) => void) => void;
     running?: (profile: string) => boolean;
     wait?: (ms: number) => Promise<void>;
+    clock?: () => number;
   };
 }
 
 // PageOpen says whether the plugin page is open in the browser window, for a fallback to reuse.
 export type BrowserUploadOutcome = UploadOutcome & { Browser: string; PageOpen: boolean };
 
-const failure = (Reason: string): UploadOutcome => ({ Uploaded: false, SignInNeeded: false, Reason });
+const failure = (Reason: string, Step: UploadStep = 'page'): UploadOutcome => ({ Uploaded: false, SignInNeeded: false, Reason, Step, Baseline: null });
+
+// The steps that leave the plugin page signed in and loaded, so the user can finish there by hand;
+// a bot check is left for the user to pass in the same window.
+const HANDED_OVER: UploadStep[] = ['bot-check', 'menu', 'dialog', 'file', 'confirm', 'time'];
+
+// The upload, then, when it failed on a usable page and the caller takes a hand-over, the watch.
+// Watched says the hand-over ran, so the browser is put back as after an upload whatever its end.
+async function uploadAndWatch(page: UploadPage, input: BrowserUploadInput): Promise<{ outcome: UploadOutcome; watched: boolean }> {
+  const seams = input.seams ?? {};
+  const options: UploadOptions = { log: input.log, wait: seams.wait, clock: seams.clock };
+  const outcome = await uploadNewVersion(page, input.file, options);
+  if (outcome.Uploaded || !input.handOver || !HANDED_OVER.includes(outcome.Step)) return { outcome, watched: false };
+  input.handOver(outcome.Reason);
+  const watch = await watchHandOver(page, outcome.Baseline, options);
+  return {
+    outcome: watch.Confirmed ? { Uploaded: true, Version: watch.Version, By: 'hand-over' } : { ...outcome, Reason: `${outcome.Reason}; then ${watch.Reason}` },
+    watched: true,
+  };
+}
 
 async function uploadInChromium(input: BrowserUploadInput, browser: string): Promise<{ outcome: UploadOutcome; pageOpen: boolean }> {
   let endpoint: BrowserEndpoint, wire: Wire;
@@ -449,21 +540,23 @@ async function uploadInChromium(input: BrowserUploadInput, browser: string): Pro
     endpoint = await connectBrowser({ profile: input.chromiumProfile, browser, log: input.log });
     wire = await Wire.connect(endpoint.WebSocketUrl);
   } catch (error) { return { outcome: failure((error as Error).message), pageOpen: false }; }
-  let outcome = failure('not started'), targetId = '';
+  let outcome = failure('not started'), targetId = '', done = false;
   try {
     ({ targetId } = await wire.send('Target.createTarget', { url: input.url }));
     const { sessionId } = await wire.send('Target.attachToTarget', { targetId, flatten: true });
     await wire.send('Page.bringToFront', {}, sessionId);
-    outcome = await uploadNewVersion(cdpPage(wire, sessionId, input.plugin), input.file, { log: input.log });
+    const run = await uploadAndWatch(cdpPage(wire, sessionId, input.plugin), input);
+    outcome = run.outcome;
+    done = outcome.Uploaded || run.watched;
   } catch (error) {
     outcome = failure((error as Error).message);
   } finally {
-    // A window left for sign-in stays open; otherwise the browser this command started closes.
-    if (outcome.Uploaded && endpoint.Launched) await wire.send('Browser.close').catch(() => {});
-    else if (outcome.Uploaded && targetId) await wire.send('Target.closeTarget', { targetId }).catch(() => {});
+    // A window left for sign-in stays open; after an upload or a hand-over the browser this command started closes.
+    if (done && endpoint.Launched) await wire.send('Browser.close').catch(() => {});
+    else if (done && targetId) await wire.send('Target.closeTarget', { targetId }).catch(() => {});
     wire.close();
   }
-  return { outcome, pageOpen: !outcome.Uploaded && !!targetId };
+  return { outcome, pageOpen: !done && !!targetId };
 }
 
 async function uploadInFirefox(input: BrowserUploadInput, browser: string): Promise<{ outcome: UploadOutcome; pageOpen: boolean }> {
@@ -482,38 +575,41 @@ async function uploadInFirefox(input: BrowserUploadInput, browser: string): Prom
     return { outcome: failure(`${(error as Error).message}${left}`), pageOpen: false };
   }
   // null: this command did not close Firefox; '': it closed; otherwise why it did not.
-  let outcome = failure('not started'), context = '', closeError: string | null = null;
+  // done: the upload went up, or the hand-over ran, so Firefox is put back as after an upload.
+  let outcome = failure('not started'), context = '', closeError: string | null = null, done = false;
   try {
     ({ context } = await wire.send('browsingContext.create', { type: 'tab' }));
     await wire.send('browsingContext.navigate', { context, url: input.url, wait: 'complete' }, undefined, 60_000);
     // A tab Firefox did not bring to the front takes the menu click without opening the menu.
     await wire.send('browsingContext.activate', { context })
       .catch((error: Error) => log(`Firefox did not bring the claude.ai tab to the front (${error.message}); its clicks may not take.`));
-    outcome = await uploadNewVersion(bidiPage(wire, context, input.plugin), input.file, { log: input.log, wait: seams.wait });
+    const run = await uploadAndWatch(bidiPage(wire, context, input.plugin), input);
+    outcome = run.outcome;
+    done = outcome.Uploaded || run.watched;
   } catch (error) {
     outcome = failure((error as Error).message);
   } finally {
-    if (outcome.Uploaded && context) await wire.send('browsingContext.close', { context }).catch(() => {});
+    if (done && context) await wire.send('browsingContext.close', { context }).catch(() => {});
     // The Firefox this command started runs under remote control, so it closes. Firefox dropping the
-    // connection on its way out is browser.close doing its job, not a failure.
-    if (outcome.Uploaded && endpoint.Launched) {
+    // connection on its way out, or the user having closed it during the watch, is not a failure.
+    if (done && endpoint.Launched) {
       closeError = await wire.send('browser.close').then(() => '', (error: Error) => error instanceof ConnectionClosed ? '' : error.message);
     } else await wire.send('session.end').catch(() => {});
     wire.close();
   }
   // A Firefox started for this upload stays under remote control until it is closed, whatever the
   // failure, so the outcome says so.
-  if (!outcome.Uploaded && endpoint.Launched) {
+  if (!outcome.Uploaded && !done && endpoint.Launched) {
     outcome = { ...outcome, Reason: `${outcome.Reason}; the Firefox AgentKit started is still open under remote control, so close it when you are done there and open it again` };
   }
   if (closeError !== null && endpoint.WasOpen) {
     if (closeError) log(`Firefox did not close after the upload (${closeError}); it is still open under remote control, so close it and open it again.`);
-    else if (await until(() => !running(profile), 30_000, wait)) {
+    else if (await until(() => !running(profile), 30_000, wait, seams.clock)) {
       launch(browser, ['-profile', profile], error => log(`Firefox could not be started again: ${error.message}`));
       log('Started Firefox again; its tabs come back if it is set to open previous windows and tabs.');
     } else log('Firefox had not finished closing 30 seconds after the upload, so it was not started again; open it yourself.');
   }
-  return { outcome, pageOpen: !outcome.Uploaded && !!context };
+  return { outcome, pageOpen: !done && !!context };
 }
 
 export async function uploadInBrowser(input: BrowserUploadInput): Promise<BrowserUploadOutcome> {

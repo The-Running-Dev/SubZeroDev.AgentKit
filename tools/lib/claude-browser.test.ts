@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { bidiPage, browserCandidates, cdpPage, connectBrowser, connectFirefox, ConnectionClosed, engineOf, finders, findBrowser, firefoxProfile, firefoxRunning,
-  launchDetached, uploadInBrowser, uploadNewVersion, Wire } from './claude-browser.ts';
-import type { Probe, UploadPage, WireSocket } from './claude-browser.ts';
+  launchDetached, uploadInBrowser, uploadNewVersion, watchHandOver, Wire } from './claude-browser.ts';
+import type { BrowserUploadInput, Probe, UploadPage, WireSocket } from './claude-browser.ts';
 import { temp } from './fixtures.ts';
 
 const now = async () => {};
@@ -129,7 +129,7 @@ function fakePage(start: { url?: string; signInAfter?: number; closes?: boolean;
 
 test('uploads through the menu, the dialog and the file, and reports the new version', async () => {
   const { page, state, clicks } = fakePage();
-  assert.deepEqual(await uploadNewVersion(page, 'C:\\x\\agentkit-chat.skill', { wait: now }), { Uploaded: true, Version: 'v4' });
+  assert.deepEqual(await uploadNewVersion(page, 'C:\\x\\agentkit-chat.skill', { wait: now }), { Uploaded: true, Version: 'v4', By: 'automation' });
   assert.deepEqual(clicks, ['menu', 'upload-item', 'upload-button']);
   assert.equal(state.file, 'C:\\x\\agentkit-chat.skill');
 });
@@ -146,7 +146,7 @@ test('waits for a sign-in in the window, and gives up after the wait', async () 
 
   const never = fakePage({ url: 'https://claude.ai/login' });
   assert.deepEqual(await uploadNewVersion(never.page, 'f', { wait: now, stepMs: 0, signInMs: 0 }),
-    { Uploaded: false, SignInNeeded: true, Reason: 'claude.ai was not signed in to in the AgentKit browser window' });
+    { Uploaded: false, SignInNeeded: true, Reason: 'claude.ai was not signed in to in the AgentKit browser window', Step: 'sign-in', Baseline: null });
 });
 
 test('reports, rather than guesses, when the page does not go the expected way', async () => {
@@ -166,12 +166,12 @@ test('reports, rather than guesses, when the page does not go the expected way',
 test('tries the upload dialog again when a click on "Upload new version" opens nothing (#550)', async () => {
   // The menu closed under the click: it is reopened and the item clicked again.
   const closed = fakePage({ misses: 1 });
-  assert.deepEqual(await uploadNewVersion(closed.page, 'f', { wait: now, stepMs: 0 }), { Uploaded: true, Version: 'v4' });
+  assert.deepEqual(await uploadNewVersion(closed.page, 'f', { wait: now, stepMs: 0 }), { Uploaded: true, Version: 'v4', By: 'automation' });
   assert.deepEqual(closed.clicks, ['menu', 'upload-item', 'menu', 'upload-item', 'upload-button']);
 
   // The click landed while the menu was still opening: the item is clicked again, the menu left as it is.
   const opening = fakePage({ misses: 2, miss: 'stays' });
-  assert.deepEqual(await uploadNewVersion(opening.page, 'f', { wait: now, stepMs: 0 }), { Uploaded: true, Version: 'v4' });
+  assert.deepEqual(await uploadNewVersion(opening.page, 'f', { wait: now, stepMs: 0 }), { Uploaded: true, Version: 'v4', By: 'automation' });
   assert.deepEqual(opening.clicks, ['menu', 'upload-item', 'upload-item', 'upload-item', 'upload-button']);
 });
 
@@ -200,7 +200,7 @@ test('names a Cloudflare bot check and leaves it alone, at once or after a sign-
   blocked.page.has = async () => false;
   const lines: string[] = [];
   assert.deepEqual(await uploadNewVersion(blocked.page, 'f', { wait: now, log: line => lines.push(line) }),
-    { Uploaded: false, SignInNeeded: false, Reason: 'claude.ai showed the browser AgentKit drives a Cloudflare bot check, which AgentKit does not try to get past' });
+    { Uploaded: false, SignInNeeded: false, Reason: 'claude.ai showed the browser AgentKit drives a Cloudflare bot check, which AgentKit does not try to get past', Step: 'bot-check', Baseline: null });
   assert.deepEqual(blocked.clicks, [], 'nothing on the check is clicked');
   assert.deepEqual(lines, [], 'no sign-in is asked for');
 
@@ -227,7 +227,146 @@ test('counts only a "Replaced" that the upload put there, or a changed version',
   assert.ok(!unread.Uploaded && /could not be read to compare/.test(unread.Reason));
 
   // A dialog that stays open in a progress state still succeeds once the evidence shows.
-  assert.deepEqual(await uploadNewVersion(fakePage({ closes: false }).page, 'f', { wait: now, stepMs: 0 }), { Uploaded: true, Version: 'v4' });
+  assert.deepEqual(await uploadNewVersion(fakePage({ closes: false }).page, 'f', { wait: now, stepMs: 0 }), { Uploaded: true, Version: 'v4', By: 'automation' });
+});
+
+// Simulated time: every wait moves the clock on, so a deadline is reached without waiting for it.
+function simulated() {
+  let time = 0;
+  return { wait: async (ms: number) => { time += ms; }, clock: () => time, elapsed: () => time, advance: (ms: number) => { time += ms; } };
+}
+
+test('ends a stalled upload within the whole upload\'s time once the plugin page is ready, naming the step (S40.1)', async () => {
+  // Defaults: a page that never confirms ends at the confirm step, inside 180 seconds.
+  const quiet = simulated();
+  const silent = await uploadNewVersion(fakePage({ text: 'Agentkit chat\nVersion\nv3' }).page, 'f', { wait: quiet.wait, clock: quiet.clock });
+  assert.ok(!silent.Uploaded && silent.Step === 'confirm');
+  assert.ok(quiet.elapsed() <= 180_000, `ended after ${quiet.elapsed()} ms`);
+
+  // A longer upload wait than the whole is cut at the whole, and the step says time ran out.
+  const capped = simulated();
+  const late = await uploadNewVersion(fakePage({ closes: false, text: 'Agentkit chat\nVersion\nv3' }).page, 'f',
+    { wait: capped.wait, clock: capped.clock, uploadMs: 900_000 });
+  assert.ok(!late.Uploaded && late.Step === 'time');
+  assert.match((late as { Reason: string }).Reason, /^the upload did not finish within 180 seconds of the plugin page being ready: the upload dialog was still open/);
+  assert.equal(capped.elapsed(), 180_000);
+
+  // The sign-in wait is not part of it: minutes signing in, then the whole 180 seconds still.
+  const signIn = simulated();
+  const page = fakePage({ url: 'https://claude.ai/login', signInAfter: 900, closes: false, text: 'Agentkit chat\nVersion\nv3' });
+  const location = page.page.location;
+  let readyAt = -1;
+  page.page.location = async () => {
+    const url = await location();
+    if (readyAt < 0 && !/login/.test(url)) readyAt = signIn.elapsed();
+    return url;
+  };
+  const after = await uploadNewVersion(page.page, 'f', { wait: signIn.wait, clock: signIn.clock, uploadMs: 900_000 });
+  assert.ok(!after.Uploaded && after.Step === 'time');
+  assert.ok(readyAt > 200_000, `ready after ${readyAt} ms`);
+  assert.equal(signIn.elapsed() - readyAt, 180_000);
+
+  // A step that throws is that step's failure, not an escaped error.
+  const throwing = fakePage();
+  throwing.page.attach = async () => { throw new Error('no such node'); };
+  const thrown = await uploadNewVersion(throwing.page, 'f', { wait: now, stepMs: 0 });
+  assert.deepEqual(thrown, { Uploaded: false, SignInNeeded: false, Reason: 'no such node', Step: 'file', Baseline: { Version: 'v3', Replaced: 0 } });
+});
+
+test('every failure names its step and the page as it was once ready (S40.2)', async () => {
+  const at = async (start: Parameters<typeof fakePage>[0], options: object = {}) => {
+    const outcome = await uploadNewVersion(fakePage(start).page, 'f', { wait: now, stepMs: 0, uploadMs: 0, ...options });
+    assert.ok(!outcome.Uploaded);
+    return [outcome.Step, outcome.Baseline];
+  };
+  const v3 = { Version: 'v3', Replaced: 0 };
+  assert.deepEqual(await at({ url: 'https://claude.ai/login' }, { signInMs: 0 }), ['sign-in', null]);
+  assert.deepEqual(await at({ misses: 9 }), ['dialog', v3]);
+  assert.deepEqual(await at({ misses: 9, menuReopens: false }), ['dialog', v3]);
+  assert.deepEqual(await at({ text: 'Replaced Agentkit chat\nVersion\nv3' }), ['confirm', { Version: 'v3', Replaced: 1 }]);
+
+  const noMenu = fakePage();
+  noMenu.page.has = async () => false;
+  const page = await uploadNewVersion(noMenu.page, 'f', { wait: now, stepMs: 0 });
+  assert.ok(!page.Uploaded && page.Step === 'page' && page.Baseline === null);
+
+  const noItem = fakePage();
+  noItem.page.has = async probe => probe === 'menu';
+  const menu = await uploadNewVersion(noItem.page, 'f', { wait: now, stepMs: 0 });
+  assert.ok(!menu.Uploaded && menu.Step === 'menu' && /has no "Upload new version" item/.test(menu.Reason));
+
+  const refused = fakePage();
+  const has = refused.page.has;
+  refused.page.has = async probe => probe !== 'upload-button' && has(probe);
+  const file = await uploadNewVersion(refused.page, 'f', { wait: now, stepMs: 0 });
+  assert.ok(!file.Uploaded && file.Step === 'file' && /did not accept the file/.test(file.Reason));
+});
+
+// The plugin page as the user leaves it while uploading by hand: each read shows the next text.
+function watchedPage(texts: (string | Error)[], url = 'https://claude.ai/plugins/id/agentkit-chat%40My%20Uploads') {
+  let read = 0;
+  const page: UploadPage = {
+    location: async () => url,
+    has: async probe => probe === 'menu' && !isCheck(texts[Math.min(read, texts.length) - 1]),
+    click: async () => {}, attach: async () => {},
+    text: async () => {
+      const text = texts[Math.min(read++, texts.length - 1)];
+      if (text instanceof Error) throw text;
+      return text;
+    },
+  };
+  return { page, reads: () => read };
+}
+const isCheck = (text: string | Error | undefined) => typeof text === 'string' && text === CLOUDFLARE;
+
+test('the hand-over watch confirms a new "Replaced" or version, and gives up after its time or a closed window (S40.3)', async () => {
+  const v3 = 'Agentkit chat\nVersion\nv3', v4 = 'Agentkit chat\nVersion\nv4\nReplaced Agentkit chat';
+  const baseline = { Version: 'v3', Replaced: 0 };
+
+  const done = simulated();
+  assert.deepEqual(await watchHandOver(watchedPage([v3, v3, v3, v4]).page, baseline, done), { Confirmed: true, Version: 'v4' });
+  assert.equal(done.elapsed(), 3_000);
+
+  // The version alone changing is evidence too; a notice that was already there is not.
+  const renumbered = simulated();
+  assert.deepEqual(await watchHandOver(watchedPage(['Replaced x\nVersion\nv3', 'Replaced x\nVersion\nv5']).page, { Version: 'v3', Replaced: 1 }, renumbered),
+    { Confirmed: true, Version: 'v5' });
+
+  const never = simulated();
+  assert.deepEqual(await watchHandOver(watchedPage([v3]).page, baseline, never),
+    { Confirmed: false, Reason: 'claude.ai showed no new version in the 15 minutes AgentKit watched the window' });
+  assert.equal(never.elapsed(), 900_000);
+
+  const closed = simulated();
+  assert.deepEqual(await watchHandOver(watchedPage([v3, new ConnectionClosed()]).page, baseline, closed),
+    { Confirmed: false, Reason: 'the browser window AgentKit was watching closed before claude.ai showed a new version' });
+  assert.equal(closed.elapsed(), 1_000, 'it ends at the read that found the window gone');
+
+  // A page caught loading is read again; one that stays unreadable ends the watch.
+  const loading = simulated();
+  assert.deepEqual(await watchHandOver(watchedPage([v3, new Error('no such frame'), v4]).page, baseline, loading), { Confirmed: true, Version: 'v4' });
+  const gone = simulated();
+  assert.deepEqual(await watchHandOver(watchedPage([new Error('no such frame')]).page, baseline, gone),
+    { Confirmed: false, Reason: 'the page AgentKit was watching could not be read (no such frame)' });
+});
+
+test('with no baseline the watch takes the first plugin page it sees, past a bot check and a sign-in (S40.3)', async () => {
+  // A "Replaced" already on the first plugin page is that page's, not the user's upload.
+  const stale = 'Replaced Agentkit chat\nVersion\nv3', fresh = 'Replaced Agentkit chat\nReplaced Agentkit chat\nVersion\nv3';
+  const checked = simulated();
+  const past = watchedPage([CLOUDFLARE, CLOUDFLARE, stale, stale, fresh]);
+  assert.deepEqual(await watchHandOver(past.page, null, checked), { Confirmed: true, Version: 'v3' });
+  assert.equal(past.reads(), 5);
+
+  const first = simulated();
+  assert.deepEqual(await watchHandOver(watchedPage([stale]).page, null, { ...first, watchMs: 10_000 }),
+    { Confirmed: false, Reason: 'claude.ai showed no new version in the 0 minutes AgentKit watched the window' });
+
+  // A sign-in page is not the plugin page, whatever it says.
+  const signIn = simulated();
+  const login = watchedPage(['Agentkit chat\nVersion\nv4\nReplaced'], 'https://claude.ai/login');
+  assert.equal((await watchHandOver(login.page, { Version: 'v3', Replaced: 0 }, { ...signIn, watchMs: 5_000 })).Confirmed, false);
+  assert.equal(login.reads(), 0);
 });
 
 test('finds the plugin\'s own menu, not a chat\'s, and only an enabled Upload button', () => {
@@ -341,7 +480,9 @@ test('drives a Chromium page over DevTools: scripts in the session, mouse events
 });
 
 // claude.ai's plugin page over BiDi, from the menu to the "Replaced" notice, for the whole Firefox run.
-function claudeOverBidi(closeAnswer: object | 'drop', sessionAnswer: object = { type: 'success', result: {} }, botCheck = false) {
+// control: what the page shows from then on, for a hand-over the user finishes by hand.
+function claudeOverBidi(closeAnswer: object | 'drop', sessionAnswer: object = { type: 'success', result: {} }, botCheck = false,
+  control: { botCheck?: boolean; text?: () => string } = {}) {
   const find = finders('agentkit-chat');
   const state = { menu: false, dialog: false, file: false, uploaded: false, aimed: '' as Probe | '' };
   const probeOf = (expression: string) => (['upload-button', 'file-input', 'upload-item', 'menu', 'dialog'] as Probe[]).find(probe => expression.includes(find[probe]));
@@ -359,7 +500,8 @@ function claudeOverBidi(closeAnswer: object | 'drop', sessionAnswer: object = { 
     const expression: string = params.expression, probe = probeOf(expression);
     let value: unknown;
     if (expression === 'location.href') value = 'https://claude.ai/plugins/id/agentkit-chat%40My%20Uploads';
-    else if (botCheck) value = expression.includes('innerText') ? CLOUDFLARE : false;
+    else if (control.text !== undefined && expression.includes('innerText')) value = control.text();
+    else if (control.botCheck ?? botCheck) value = expression.includes('innerText') ? CLOUDFLARE : false;
     else if (expression.includes('innerText')) value = state.uploaded ? 'Agentkit chat\nVersion\nv4\nReplaced Agentkit chat' : 'Agentkit chat\nVersion\nv3';
     else if (expression.includes('getBoundingClientRect')) { state.aimed = probe ?? ''; value = JSON.stringify({ x: 5, y: 5 }); }
     else if (probe === 'file-input' && !expression.startsWith('!!')) return { type: 'success', result: { type: 'success', result: { type: 'node', sharedId: 'n1' } } };
@@ -369,15 +511,18 @@ function claudeOverBidi(closeAnswer: object | 'drop', sessionAnswer: object = { 
   });
 }
 
-function firefoxRun(browser: FakeBrowser, endpoint = { WebSocketUrl: 'ws://fake/session', Launched: true, WasOpen: true }) {
+function firefoxRun(browser: FakeBrowser, endpoint = { WebSocketUrl: 'ws://fake/session', Launched: true, WasOpen: true },
+  handOver?: BrowserUploadInput['handOver']) {
   const dir = temp(), executable = join(dir, 'firefox.exe'), launches: string[][] = [], lines: string[] = [];
+  let time = 0;
   writeFileSync(executable, '');
   const run = uploadInBrowser({
     url: 'https://claude.ai/plugins/id/agentkit-chat%40My%20Uploads', file: 'C:\\x\\agentkit-chat.skill', plugin: 'agentkit-chat',
-    chromiumProfile: join(dir, 'chromium'), firefoxProfile: join(dir, 'profile'), browser: executable, log: line => lines.push(line),
-    seams: { connect: async () => endpoint, open: async () => new Wire(browser), launch: (_, args) => launches.push(args), running: () => false, wait: now },
+    chromiumProfile: join(dir, 'chromium'), firefoxProfile: join(dir, 'profile'), browser: executable, log: line => lines.push(line), handOver,
+    seams: { connect: async () => endpoint, open: async () => new Wire(browser), launch: (_, args) => launches.push(args), running: () => false,
+      wait: async ms => { time += ms; }, clock: () => time },
   });
-  return { run, launches, lines, profile: join(dir, 'profile') };
+  return { run, launches, lines, profile: join(dir, 'profile'), elapsed: () => time };
 }
 
 test('uploads in Firefox, closes the Firefox it started, and starts it again when it was open before', async () => {
@@ -427,4 +572,56 @@ test('a Firefox that started but would not take a session is named in the reason
   const outcome = await run;
   assert.ok(!outcome.Uploaded && !outcome.PageOpen);
   assert.ok(!outcome.Uploaded && /session not created: busy; the Firefox this command started is still open under remote control/.test(outcome.Reason));
+});
+
+test('hands a failed Firefox upload over, watches the page, and puts Firefox back whatever the watch finds (S40.5)', async () => {
+  // A bot check the user passes, then their own upload: confirmed by the watch.
+  const control: { botCheck?: boolean; text?: () => string } = {};
+  const browser = claudeOverBidi('drop', undefined, true, control);
+  const reasons: string[] = [];
+  const passed = firefoxRun(browser, undefined, reason => {
+    reasons.push(reason);
+    // The check passed, the page as it was for a while, then the user's upload.
+    let reads = 0;
+    control.botCheck = false;
+    control.text = () => ++reads > 2 ? 'Agentkit chat\nVersion\nv4\nReplaced Agentkit chat' : 'Agentkit chat\nVersion\nv3';
+  });
+  const confirmed = await passed.run;
+  assert.deepEqual(reasons, ['claude.ai showed the browser AgentKit drives a Cloudflare bot check, which AgentKit does not try to get past']);
+  assert.deepEqual(confirmed, { Uploaded: true, Version: 'v4', By: 'hand-over', Browser: confirmed.Browser, PageOpen: false });
+  assert.ok(browser.methods().includes('browsingContext.close') && browser.methods().includes('browser.close'));
+  assert.deepEqual(passed.launches, [['-profile', passed.profile]], 'the user\'s Firefox is started again');
+
+  // A watch that runs out: the build is not uploaded, and Firefox is still put back.
+  const quiet = firefoxRun(claudeOverBidi('drop', undefined, true), undefined, () => {});
+  const ran = await quiet.run;
+  assert.ok(!ran.Uploaded && !ran.PageOpen);
+  assert.equal(ran.Reason, 'claude.ai showed the browser AgentKit drives a Cloudflare bot check, which AgentKit does not try to get past; '
+    + 'then claude.ai showed no new version in the 15 minutes AgentKit watched the window');
+  assert.ok(quiet.elapsed() >= 900_000);
+  assert.deepEqual(quiet.launches, [['-profile', quiet.profile]]);
+
+  // The user closing the window AgentKit watched ends the watch at once; Firefox is still started again.
+  const shut = claudeOverBidi('drop', undefined, true);
+  const closed = firefoxRun(shut, undefined, () => queueMicrotask(() => shut.close()));
+  const gone = await closed.run;
+  assert.ok(!gone.Uploaded && /then the browser window AgentKit was watching closed before claude\.ai showed a new version$/.test(gone.Reason));
+  assert.ok(closed.elapsed() < 900_000);
+  assert.deepEqual(closed.launches, [['-profile', closed.profile]]);
+});
+
+test('a sign-in that never came is not handed over, and the window stays open for it', async () => {
+  const handed: string[] = [];
+  const browser = claudeOverBidi('drop');
+  const signedOut = new FakeBrowser(command => {
+    if (command.method === 'script.evaluate' && command.params.expression === 'location.href') {
+      return { type: 'success', result: { type: 'success', result: { type: 'string', value: 'https://claude.ai/login' } } };
+    }
+    return browser.answer(command);
+  });
+  const run = firefoxRun(signedOut, undefined, reason => handed.push(reason));
+  const outcome = await run.run;
+  assert.ok(!outcome.Uploaded && outcome.Step === 'sign-in' && outcome.PageOpen);
+  assert.deepEqual(handed, []);
+  assert.deepEqual(run.launches, []);
 });
