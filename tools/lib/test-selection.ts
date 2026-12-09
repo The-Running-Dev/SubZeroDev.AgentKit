@@ -10,6 +10,12 @@ export const SELECT_ALL_PATHS: readonly string[] = [
   'tools/test-runner.ts', 'tools/lib/test-run.ts', 'tools/lib/test-reporter.ts', 'tools/lib/test-selection.ts',
 ];
 
+// Tests that walk a folder or build a path inside it from parts, which the textual scan cannot see:
+// a change anywhere under the folder selects them (#577).
+export const FOLDER_TESTS: Readonly<Record<string, readonly string[]>> = {
+  'skills/': ['tools/build-chat-bundle.test.ts', 'tools/model-profile.test.ts'],
+};
+
 export interface SelectionInput {
   TestFiles: string[];                  // repo-relative, forward slashes
   Sources: ReadonlyMap<string, string>; // every .ts file under tools/: path → text
@@ -59,6 +65,9 @@ export function selectTests(input: SelectionInput): Selection {
     const text = input.Sources.get(test) ?? '';
     return named.some(path => text.includes(path));
   };
-  const files = input.TestFiles.filter(test => reaches(test) || names(test));
+  const walked = new Set(Object.entries(FOLDER_TESTS)
+    .filter(([folder]) => [...changed].some(path => path.startsWith(folder)))
+    .flatMap(([, tests]) => tests));
+  const files = input.TestFiles.filter(test => reaches(test) || names(test) || walked.has(test));
   return { All: false, Files: [...new Set(files)].sort() };
 }
