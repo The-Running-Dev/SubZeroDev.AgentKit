@@ -48,3 +48,46 @@ gets only its own `design/` and `AGENTS.md`.
 
 Windows host (Node >= 22.18 and TypeScript for scripts; the kit also runs on macOS and Linux), projects under `D:\Dropbox\Projects\`. Concurrency is
 sequential by policy, not by lock: one build session per repository at a time.
+
+## Round 2026-12-09 — a cheaper decision log and a calmer chat-bundle upload
+
+The plan above is finished. This round adds two improvements the user chose on 2026-12-09 from the
+evidence then on hand; no GitHub issue was open.
+
+**Problem.** `design/90-decisions.md` in this repository is 524 KB: 184 entries, median 2.7 KB, the
+largest 8.4 KB. `/design`, `/align`, `/next`'s end-of-plan reconciliation and the shared contract
+tell agents to read it, so each of those reads costs roughly 130 000 tokens, to find the one or two
+entries that matter. Every repository that uses the kit grows the same way. Separately, the
+claude.ai chat-bundle upload drives claude.ai's own page and needed four fixes in one day (#544,
+#547, #548, #550). When it fails, the user waits out the time-outs and then has to remember to run
+`--uploaded` once the upload they did by hand has gone through.
+
+**Goal.** Reading the decision log costs what the lookup needs, in every kit repository, with no
+step the user runs. A failed chat-bundle upload hands over at once and confirms the hand-over on
+its own.
+
+**Done when**
+
+- A plain read of `design/90-decisions.md` in any kit repository stays under a fixed size, however
+  many entries it has, and every entry is still findable by its heading.
+- No entry's text changes; old entries move word for word.
+- The automated upload's time after the page is ready is capped; on failure the command hands over
+  and records the upload itself once claude.ai shows it, without `--uploaded`.
+- A build that claude.ai's synced copy already carries is never reported as pending.
+
+**Non-goals**
+
+- Rewriting, summarising or shortening any decision entry.
+- A per-repository migration step, or a CI job that writes to branches.
+- Making the browser driver resilient to future claude.ai page changes; it fails fast and hands over.
+- Any route past a Cloudflare bot check.
+
+**Premises agreed 2026-12-09**
+
+1. An agent reading the log is looking up one topic, to avoid deciding again or to cite it, so an
+   index of headings plus the entries that matter is enough.
+2. The append-only rule forbids changing what an entry says; moving it word for word into an archive
+   file is allowed.
+3. The fix ships in the kit's commands and tools and applies itself in every kit repository.
+4. claude.ai's page will keep changing without warning, and the user is at the machine whenever the
+   bundle is uploaded, so the upload aims to fail fast and make the hand-over cheap.

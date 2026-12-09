@@ -125,3 +125,188 @@ private Notes archive the user names, outside the repository (`90-decisions.md`,
 - While a plan is being built, `/next` edits `design/` only to set a slice's `Status:` line and
   to append to `90-decisions.md`. Once the plan is finished it corrects the documents where the
   answer is settled, in one pull request, and leaves the rest to `/align`.
+
+## Round 2026-12-09 — rolling decision log and self-confirming upload
+
+Specified here and not yet built; `design/10-design.md` § *Round 2026-12-09* is the design. Until
+the slices land, the tables above describe the shipped surface.
+
+### Invariants
+
+- **An entry's text is byte-identical wherever it sits.** Rotation never changes, merges, splits or
+  reorders an entry; the entries read from the live file and then each archive file, newest file
+  first, are the same texts in the same order before and after. Maintained by
+  `tools/lib/decision-log.ts` (`rotate`, which checks it before returning) and enforced by
+  `tools/decisions.ts`, which writes nothing when the check fails.
+- **Every entry appears exactly once**, in exactly one file, and has exactly one index line.
+  Maintained by `rotate`; detected by `test-design.ts` (`DecisionIndexStale`, `DecisionDuplicated`).
+- **The live file's entry bytes are at or under `DECISION_LOG_LIMIT` after a rotation**, unless its
+  only entry is itself larger. Maintained by `rotate`.
+- **Only `tools/decisions.ts` writes `## Index` and `design/decisions/`.** Commands append entries
+  to the live file only, as now. Maintained by the skills' text, checked by
+  `test-shared-contract.test.ts`.
+- **An archive file other than the newest is never written again.** Maintained by `rotate`.
+- **A chat-bundle build is recorded as uploaded only on evidence**: a "Replaced" notice or version
+  change the driver saw on the page after this run took its baseline, a synced copy carrying the
+  build's SHA, or the user's `--uploaded`. Maintained by `tools/lib/claude-browser.ts` and
+  `tools/lib/chat-bundle-state.ts`.
+- **The automated upload never runs longer than `totalMs` after the page is ready.** The sign-in
+  wait and the hand-over watch are outside it. Maintained by `uploadNewVersion`.
+- **A status read never writes the record.** Maintained by `chatBundleStatus`.
+
+### Public surface
+
+`tools/lib/decision-log.ts` — pure, no file system:
+
+```ts
+export const DECISION_LOG_LIMIT = 65_536; // bytes of entries in the live file or one archive file
+export const LIVE_PATH = 'design/90-decisions.md';
+export const ARCHIVE_DIR = 'design/decisions';
+
+export interface DecisionEntry {
+  Heading: string;  // the whole `### ` line, without its line break
+  Date: string;     // YYYY-MM-DD from the heading; '' when the heading has none
+  Title: string;    // the heading after the date and dash
+  Text: string;     // heading through the last line that is neither blank nor a bare `---`, ending in '\n'
+  Path: string;     // LIVE_PATH or `${ARCHIVE_DIR}/<name>.md`
+}
+export type Block =
+  | { Kind: 'entry'; Entry: DecisionEntry }
+  | { Kind: 'section'; Heading: string; Text: string };
+export interface ParsedFile { Path: string; Preamble: string; Blocks: Block[] }
+export interface LogFiles { Live: string; Archives: { Path: string; Text: string }[] } // any order
+
+export function parseLogFile(path: string, text: string): ParsedFile;                 // throws DecisionLogError
+export function allEntries(files: LogFiles): DecisionEntry[];                          // newest first, across files
+export interface Rotation {
+  Changed: boolean; Moved: number;
+  Live: string;                                   // the new live file text
+  Archives: { Path: string; Text: string }[];     // only the archive files written or created
+}
+export function rotate(files: LogFiles, limit?: number): Rotation;                    // throws DecisionLogError
+export function renderIndex(entries: DecisionEntry[]): string;                         // the whole `## Index` section
+export function indexIsCurrent(files: LogFiles): boolean;
+export function findEntries(files: LogFiles, words: string): DecisionEntry[];          // case-insensitive, every word in the heading
+export function entriesSince(files: LogFiles, date: string): DecisionEntry[];          // Date >= date, newest first
+
+export class DecisionLogError extends Error {
+  Code: 'Unparseable' | 'ReadBackMismatch' | 'Duplicated';
+  Path: string; Line: number;
+}
+```
+
+`tools/decisions.ts` — the command line:
+
+| Options | Result |
+|---|---|
+| `--rotate [--repo-root --limit]` | `State` Rotated / Unchanged / Refused with `Moved`, `Written` (paths), `Refusal` (`Code`, `Path`, `Line`, `Message`); exit 0 / 1 (Refused) |
+| `--show <words> [--repo-root]` | `State` Found / NotFound with `Entries` (`Heading`, `Path`, `Text`); exit 0 / 1 (NotFound) |
+| `--since <YYYY-MM-DD> [--repo-root]` | `State` Found / NotFound with `Entries`; exit 0 / 1 |
+
+Exactly one of `--rotate`, `--show` and `--since`. `--show` and `--since` are read-only.
+
+`tools/test-design.ts` adds the findings `DecisionIndexStale` and `DecisionDuplicated` to
+`Findings`; neither changes `State` from Passed, since `test-design.ts` reports and never gates.
+
+`tools/lib/claude-browser.ts`, changes only:
+
+```ts
+export interface UploadOptions {
+  signInMs?: number;  // 300_000, unchanged; outside totalMs
+  stepMs?: number;    // 15_000, unchanged
+  uploadMs?: number;  // 120_000, unchanged; now also bounded by totalMs
+  totalMs?: number;   // 180_000: the whole automated upload once the page is ready
+  watchMs?: number;   // 900_000: the hand-over watch
+  wait?: (ms: number) => Promise<void>;
+  log?: (line: string) => void;
+}
+export type UploadStep = 'page' | 'sign-in' | 'bot-check' | 'menu' | 'dialog' | 'file' | 'confirm' | 'time';
+export interface PageBaseline { Version: string; Replaced: number }
+export type UploadOutcome =
+  | { Uploaded: true; Version: string; By: 'automation' | 'hand-over' }
+  | { Uploaded: false; Reason: string; SignInNeeded: boolean; Step: UploadStep; Baseline: PageBaseline | null };
+
+export function uploadNewVersion(page: UploadPage, file: string, options?: UploadOptions): Promise<UploadOutcome>;
+// Watches the page the failed upload left open for a change against the baseline; the first plugin
+// page seen sets the baseline when there was none (a bot check was in the way).
+export function watchHandOver(page: UploadPage, baseline: PageBaseline | null, options?: UploadOptions):
+  Promise<{ Confirmed: true; Version: string } | { Confirmed: false; Reason: string }>;
+```
+
+`BrowserUploadOutcome` and `uploadInBrowser` keep their shapes, with the outcome's new fields; the
+hand-over watch runs inside `uploadInBrowser` before Firefox is restored, when
+`input.handOver` is set:
+
+```ts
+export interface BrowserUploadInput { /* existing fields */ handOver?: (reason: string) => void }
+```
+
+`tools/lib/chat-bundle-state.ts`:
+
+```ts
+// The pending build a synced copy already carries, or null. Read-only.
+export function settledPending(home: string): BuiltBundle | null;
+// Promotes a settled pending build to published; null when there is none. Writes the record.
+export function settlePending(home: string, settledAt: string): BuiltBundle | null;
+```
+
+`chatBundleStatus` reports `Pending: null` when `settledPending` returns the pending build.
+
+`tools/publish-chat-bundle.ts` keeps its options. A run calls `settlePending` before it builds. On a
+failed automated upload it prints the hand-over, which no longer ends with the `--uploaded` step but
+with "AgentKit is watching this window and records the upload when claude.ai shows it", and exits 0
+when the watch confirms. `--uploaded` stays, for a watch that ran out or a `--manual` upload.
+
+### Persisted schemas
+
+**Live file**, `design/90-decisions.md`:
+
+```
+<preamble: everything before the first `## ` or `### ` heading>
+## Index
+
+Generated by `node tools/decisions.ts --rotate`; edits here are overwritten.
+
+- <YYYY-MM-DD> — <title>
+- <YYYY-MM-DD> — <title> → decisions/<file>.md
+…
+<the remaining sections and the live entries, in their existing order>
+```
+
+One index line per entry, newest first; a live entry's line has no arrow. The section appears only
+once something has been archived. A heading without a date is listed by its full text.
+
+**Archive file**, `design/decisions/<YYYY-MM-DD>.md`, or `<YYYY-MM-DD>-<n>.md` from `n` = 2 when
+the name is taken, where the date is its oldest entry's:
+
+```
+# Decision log archive
+
+Entries moved word for word from `design/90-decisions.md` by `node tools/decisions.ts --rotate`.
+Newest first.
+
+<entries>
+```
+
+Files order by name, the `-<n>` suffix numerically, oldest file first.
+
+**Chat-bundle record** (`~/.agent-kit-state/chat-bundle.json`): unchanged.
+
+### Error semantics
+
+| Module | Raises | When | Retryable | The caller |
+|---|---|---|---|---|
+| `decision-log.ts` | `DecisionLogError` `Unparseable` | An unclosed code fence, or an archive file without the archive header | no | `decisions.ts` refuses, naming file and line; the agent fixes the file in its branch and runs `--rotate` again |
+| `decision-log.ts` | `DecisionLogError` `ReadBackMismatch` | The rotated texts differ from the input (a bug) | no | `decisions.ts` refuses and writes nothing; the agent opens an issue and leaves the log unrotated, which only costs reading size |
+| `decision-log.ts` | `DecisionLogError` `Duplicated` | An entry's text appears in two files (an interrupted rotation) | no | `decisions.ts` refuses; the copy in the live file is removed by hand and `--rotate` run again |
+| `decisions.ts` | exit 1, `NotFound` | No entry matches `--show` or `--since` | — | The decision is treated as not recorded |
+| `decisions.ts` | a file-system error | A write or rename fails | yes | Rerun `--rotate`; the temporary files are replaced, and a half-finished rename is caught as `Duplicated` |
+| `claude-browser.ts` | `Uploaded: false` with `Step` | Any automated step fails, or `totalMs` runs out | no, within the run | `publish-chat-bundle.ts` hands over and watches |
+| `claude-browser.ts` | `Confirmed: false` | `watchMs` runs out, the window closes, or the connection drops | no | The build stays pending; the run exits 1 with the reason and the `--uploaded` step |
+| `chat-bundle-state.ts` | none | an unreadable synced copy counts as absent | — | — |
+
+### Unresolved
+
+- How long claude.ai takes to sync a new version back to `~/.claude/skills/synced/`, and so how
+  soon a `--manual` upload settles on its own.
+- Whether the index itself should roll once it passes about 100 KB (about 1 000 entries).

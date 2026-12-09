@@ -85,3 +85,160 @@ its tests hold that table to the one in `AGENTS.shared.md` § *Models*.
 - **A drift checker as a CI gate.** It turned every design edit into a repair task and was the
   largest source of the friction this redesign removes. Reconciliation is once, at the end of the
   plan, plus `/align` on request.
+
+## Round 2026-12-09 — a rolling decision log and a self-confirming upload
+
+The scope and the four agreed premises are in `00-brief.md` § *Round 2026-12-09*. The approaches
+chosen are a **rolling archive** for the decision log and **bounded automation with a
+self-confirming hand-over** for the chat-bundle upload (`90-decisions.md`, 2026-12-09).
+
+### Data model
+
+**Decision log.** A repository's log is `design/90-decisions.md` plus, once it has grown past the
+limit, the archive files in `design/decisions/`. Both are Markdown in the repository; nothing is
+held anywhere else.
+
+- **Block.** The log reads as a *preamble* (everything before the first `## ` or `### ` heading),
+  then blocks, each running from its heading line to the line before the next `## ` or `### `
+  heading. A block whose heading starts `### ` is an *entry*; any other is a *section* (`## Open`,
+  and the `## Index` below). Headings inside a fenced code block do not count. A block's text ends
+  at its last line that is neither blank nor a bare `---`; the blank and `---` lines between blocks
+  are layout, which rotation rewrites as one blank line.
+- **Entry.** Identity: its heading line, `### <YYYY-MM-DD> — <title>`, plus its position among
+  entries with the same heading (a heading is not guaranteed unique). Its bytes, heading included,
+  never change after it is written. Age is position, not date: the log is newest-first, so the last
+  entry in the live file is its oldest, and every archived entry is older than every live one.
+- **Live file.** Preamble, the `## Index` section (once anything has been archived), the remaining
+  sections in their places, and the newest entries in full. Its *entry bytes* (the sum of its
+  entries' sizes) are kept at or under the limit, 64 KiB, roughly 16 000 tokens. A single entry
+  larger than the limit is never split: it stays alone in the live file until a newer entry pushes it
+  out.
+- **Index.** Derived, never hand-edited: one line per entry, live and archived, newest first, giving
+  the heading's date and title and, for an archived entry, the archive file that holds it. It is
+  regenerated from the files on every rotation. At this repository's median line length it costs
+  about 25 bytes per kilobyte of entries; its own growth is accepted (see *Open questions*).
+- **Archive file.** `design/decisions/<YYYY-MM-DD>.md`, named for the date of its oldest entry,
+  which never changes once the file exists, holding entries newest-first in the live file's order,
+  under a short header that names the live file. Each holds at most the same 64 KiB of entries, so
+  opening one is as cheap as opening the live file. Entries leave the live file oldest first and go
+  to the top of the newest archive file until it is full; then a new file opens. The newest archive
+  file is the only one that ever grows; older ones are never touched again.
+- **Sections stay.** This repository's log has entries above and below `## Open`. Sections never
+  move to an archive and keep their order relative to the live entries; `## Index` sits directly
+  after the preamble.
+
+**Chat-bundle record.** `~/.agent-kit-state/chat-bundle.json` keeps its shape. What changes is how
+`Pending` is read: a pending build whose SHA a synced copy under `~/.claude/skills/synced/` already
+carries is *settled*: every status read reports it as not pending, and the next publish run promotes
+it to published and writes that down. Reads stay read-only; only a publish run writes the record.
+
+### Module boundaries
+
+```
+skills (design, align, next) + AGENTS.shared.md ──► tools/decisions.ts ──► tools/lib/decision-log.ts
+tools/test-design.ts ─────────────────────────────────────────────────────► tools/lib/decision-log.ts
+
+tools/publish-chat-bundle.ts ──► tools/lib/claude-browser.ts
+             └─────────────────► tools/lib/chat-bundle-state.ts ◄── skill reader notice
+```
+
+- **`tools/lib/decision-log.ts`** owns the block grammar, rotation and index rendering. Pure: text
+  in, text out, no file system. Depends on nothing in the kit.
+- **`tools/decisions.ts`** owns the files: reads the live file and the archive folder, calls the
+  library, writes the result. It is the only writer of `## Index` and of `design/decisions/`.
+  Exposes `--rotate`, `--show` and `--since`.
+- **`tools/test-design.ts`** gains one read-only finding, a stale index, through the library.
+- **The skills and the shared contract** call `decisions.ts`: `/next` after it appends a slice's
+  entries, `/design` and `/align` after they append theirs, and every command that reads the log
+  reads the live file and opens archived entries through `--show`.
+- **`tools/lib/claude-browser.ts`** owns driving the page: a total time cap on the automated steps
+  and, after a failure that leaves the page usable, a watch on that page for the hand-over.
+- **`tools/lib/chat-bundle-state.ts`** owns the record and the settled-pending rule.
+- **`tools/publish-chat-bundle.ts`** owns the order: build, upload, hand over, record.
+
+Every arrow points from caller to callee and none points back; the graph is acyclic.
+
+### Control flow
+
+**A command appends a decision.** `/next` writes the slice's entries above the newest one, as now,
+then runs `decisions.ts --rotate` in the same branch. Rotation parses the live file and the newest
+archive file, moves the oldest live entries into the newest archive file (opening a new one when that
+is full) until the live entry bytes are at or under the limit, regenerates `## Index`, and checks
+that the entries read back from all files are the same bytes in the same order as before. Below the
+limit with nothing archived, it changes nothing. Everything it wrote rides in the slice's pull request.
+
+**An agent looks a decision up.** It reads `design/90-decisions.md`: the index and the newest
+entries. For an archived one it runs `decisions.ts --show "<words from the heading>"`, which prints
+every entry whose heading contains them. `/next`'s reconciliation uses `--since <date>` for the
+entries added during the plan, wherever they now sit.
+
+**A chat-bundle upload fails.** The driver stops at the first failed step, or when the cap runs out,
+and names the step. When the page is still usable (signed in, the plugin page loaded, any bot check
+left for the user to pass), the command prints the hand-over steps, puts the file path on the
+clipboard and keeps that same page under watch. The user uploads by hand in that window; once the
+page shows a new "Replaced" notice or a changed version number, the command records the upload and
+restores Firefox, exactly as after an automated upload. If the watch runs out, or the window is
+closed, the build stays pending as today, and a later synced copy settles it.
+
+### Distribution
+
+Both ship inside the kit checkout (`~/.agent-kit`) by the normal release and `/sync` or `setup.ts`
+update, and the changed skills and contract reach claude.ai with the next chat-bundle upload. A kit
+repository needs nothing done to it: its log is rotated the first time a kit command appends a
+decision after the update, and the archive folder appears only then.
+
+### Failure modes
+
+| Where | What fails | Detected by | What happens | Left behind |
+|---|---|---|---|---|
+| Rotation | The live file does not parse as preamble and blocks (an unclosed code fence, say) | the parser | Refuses, naming the line; writes nothing | the files as they were |
+| Rotation | Read-back differs from the entries before | the byte check | Refuses; writes nothing | the files as they were |
+| Rotation | Interrupted while writing | the next rotation or `test-design.ts` | Every file is written to a temporary name and renamed over its target only after all have been prepared, the archive first and the live file last; an interruption between renames leaves an entry in two places, which the next rotation detects as a duplicate across files and refuses to resolve. The user removes the copy from the live file. | at most one duplicated run of entries, named |
+| Rotation | Two branches both rotate | git, at merge or rebase | Conflict in `90-decisions.md` and the newest archive file; resolved by taking the default branch's files, re-adding the branch's own entries and re-running `--rotate` | a conflict, never a lost entry |
+| Index | Hand-edited, or an entry added without rotating | `test-design.ts`: `DecisionIndexStale` | Reported, never a gate; the next `--rotate` regenerates it | a stale index |
+| Lookup | `--show` matches nothing | exit status 1 with the query | The agent treats the decision as not recorded | nothing |
+| Upload | A step does not finish, or the cap runs out | the driver | Names the step and hands over | pending build |
+| Upload | The hand-over watch runs out or the window closes | the watch, the closed connection | Says so; the build stays pending | pending build, settled later by the synced copy or `--uploaded` |
+| Upload | The page shows a change that was not this build (the user uploaded another file) | not detectable on the page | Recorded as uploaded; the synced copy's SHA later disagrees and the skill reader reports claude.ai behind | a record that self-corrects through the synced copy |
+| Upload | Cloudflare bot check | the existing check | Named; the user may pass it in the same window, and the watch still applies | pending build |
+
+### Concurrency and ordering
+
+Rotation has one writer per branch, the agent building on it, and the kit's policy of one build
+session per repository at a time; nothing locks. Rotation is deterministic from the ordered list of
+entries, so two branches that rotate converge once one is rebased and rotated again. The chat-bundle
+record has one writer, a publish run, and one publish run happens at a time because it holds the
+browser profile; a second run finds the profile in use and stops, as today. Status reads may run at
+any time, since they never write.
+
+### Alternatives considered
+
+- **Approach for the log: rolling archive** over a read-path index and one file per decision.
+  The index alone leaves the file growing, and a host that opens it directly still pays for all of
+  it. One file per decision means migrating 184 entries and changing how every skill appends, for
+  the same reading cost.
+- **Archive files bounded by size** over one file per year or month. This repository wrote about
+  100 entries in October 2026, roughly 300 KB, so a month file would be as costly to open as the log
+  is now.
+- **An index of every entry** over an index of recent ones only. A lookup needs the whole history,
+  and the full index is about a fortieth of the entries' size.
+- **Rotation run by the appending command** over a CI job and a git hook. CI would have to push to
+  pull request branches. A hook would write files the agent did not stage by name.
+- **Age by position** over age by the heading's date. Dates in the log are not strictly ordered,
+  and moving by date could reorder entries, which the byte check forbids.
+- **Approach for the upload: bounded automation with a self-confirming hand-over** over manual by
+  default. Automation succeeded on the last run, and the watch removes most of the cost of its
+  failures. Manual by default would cost a drag on every release, even when automation would have
+  worked.
+- **Confirmation from the watched page and the synced copy** over the synced copy alone. How long
+  claude.ai takes to sync back is not known (see *Open questions*), while the page shows the change
+  within seconds.
+
+### Open questions
+
+1. How long after an upload does claude.ai sync the bundle back to `~/.claude/skills/synced/`? It
+   decides how soon a `--manual` upload is settled without `--uploaded`. The design holds either
+   way, because the watched page covers the common path.
+2. The index grows by a line per entry. At about 1 000 entries it would pass 100 KB. When it gets
+   there, should the index itself roll into the archive, with the live index covering a recent span?
+   Not needed for some years at the current rate.
