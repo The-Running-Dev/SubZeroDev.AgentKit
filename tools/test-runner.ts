@@ -100,8 +100,10 @@ interface FileRun { Events: TestEvent[]; Output: string }
 
 // How long a file whose tree was ended may take to report its exit before it is settled anyway.
 const KILL_GRACE_MS = 5_000;
-// The process of every file still running, ended if the runner itself is interrupted (#574).
+// The process of every file still running, and of every file that has exited but not yet settled:
+// an interrupted runner ends both, the first by its tree, the second only by its group (#574).
 const live = new Set<number>();
+const exitedPids = new Set<number>();
 
 // Ends a running file and everything it started. Only for a process that has not been seen to exit,
 // since the plain-PID fallback must not reach a reused PID.
@@ -153,7 +155,8 @@ function runFile(path: string, name: string, eventsDir: string, index: number, t
       timedOut = true;
       if (pid !== undefined) endTree(pid);
       // A file that does not report its exit after being ended still settles, as timed out.
-      deadline = setTimeout(() => { release(); finish(null); }, KILL_GRACE_MS);
+      // The child handle is let go too, or a file that survived its kill would keep the runner alive.
+      deadline = setTimeout(() => { release(); child.unref(); finish(null); }, KILL_GRACE_MS);
     }, timeoutMs);
     const finish = (code: number | null) => {
       if (settled) return;
@@ -162,6 +165,7 @@ function runFile(path: string, name: string, eventsDir: string, index: number, t
       clearTimeout(deadline);
       if (pid !== undefined) {
         live.delete(pid);
+        exitedPids.delete(pid);
         if (exited) endLeftovers(pid);
       }
       const events: TestEvent[] = [];
@@ -183,6 +187,8 @@ function runFile(path: string, name: string, eventsDir: string, index: number, t
     child.on('exit', code => {
       // The limit is for a file still running; one that has exited is never recorded as timed out.
       exited = true;
+      // From here its PID may be reused, so it is never again ended by PID or by taskkill.
+      if (pid !== undefined) { live.delete(pid); exitedPids.add(pid); }
       clearTimeout(timer);
       clearTimeout(deadline);
       const drained = setTimeout(() => {
@@ -208,6 +214,7 @@ export async function execute(paths: string[], concurrency: number | undefined, 
   // is its own process group, so a terminal's Ctrl-C reaches only the runner (#574).
   const interrupted = (signal: NodeJS.Signals) => {
     for (const pid of live) endTree(pid);
+    for (const pid of exitedPids) endLeftovers(pid);
     rmSync(eventsDir, { recursive: true, force: true });
     process.exit(signal === 'SIGINT' ? 130 : 143);
   };
