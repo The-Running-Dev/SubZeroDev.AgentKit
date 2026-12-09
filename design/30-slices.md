@@ -263,6 +263,147 @@ Acceptance:
   - S41.4 An unreadable synced copy counts as absent: no error, and nothing settles.
 Out of scope: measuring claude.ai's sync delay; changing the record's shape.
 
+## S42 — A test run checks every file, in parallel, and names the one that came up short
+Status: todo
+Delivers: Someone running the kit's tests learns which file failed, loaded nothing, crashed or
+hung. A short run can no longer pass silently, and the full suite finishes sooner because files
+run side by side.
+Touches: `tools/lib/test-run.ts` (new), `tools/test-runner.ts`, `tools/test-runner.test.ts`,
+`tools/lib/test-run.test.ts` (new), `package.json`, the serial marker in the test files that need it,
+`design/20-contract.md` § *Round 2026-12-09* § *Unresolved* where it settles.
+Depends on: none
+Acceptance:
+  - S42.1 `account` over a listed file with no `pass` or `fail` event, and an `end` with code 0,
+    records it `empty`. With an `end` code other than 0 and no failed test, it records `crashed`.
+    With `TimedOut: true`, it records `timed-out`. With no `end` event, it records `crashed`. Any of
+    these makes `Passed: false`. Suite events add nothing to the test counts.
+  - S42.2 `planRun` puts every file whose text `isSerial` accepts into `Serial` and the rest into
+    `Parallel`, each listed once. With `parallelism` 4 and no override, `Concurrency` is 3; with 1,
+    it is 1; with an override of 2, it is 2.
+  - S42.3 A fixture tree with one passing file, one file that defines no test and one that exits
+    with code 1 before any test makes `node tools/test-runner.ts` exit 1. It prints one line for
+    each of the two files, naming its outcome, and then the totals.
+  - S42.4 A fixture file that never finishes is ended at the per-file limit (shortened by the test)
+    and recorded `timed-out`. A passing file in the same run is still recorded `passed`. This is
+    shown on every Node in the CI matrix. Where `run()`'s `timeout` does not end the process, the
+    runner starts one `node --test` process per file instead, and the criterion holds either way.
+  - S42.5 Two serial fixture files that each write the time they start and end to a shared file
+    never overlap, and both start after every parallel file has ended.
+  - S42.6 `package.json`'s `test` script is exactly `node tools/test-runner.ts`, with no
+    `--test-force-exit`, and a test fails if it changes. `npm test` on this repository reports a
+    `Files` total equal to the number of `*.test.ts` files under `tools/`, and more than 800 tests.
+    The pull request quotes the counts and the Windows Node 24 job's time before and after.
+  - S42.7 `--concurrency 0` and an unknown option exit 2. `--json` prints the `RunVerdict`, and
+    `--concurrency 1` runs the files one at a time in path order.
+Out of scope: `--changed` and the selection (S43); sharding across CI jobs; making a flaky test
+reliable beyond giving it a temporary directory or the serial marker.
+
+## S43 — An agent runs only the tests its change can affect before pushing
+Status: todo
+Delivers: An agent building a slice in the kit waits minutes, not twenty, for its local tests.
+The pull request still runs every test before anything merges.
+Touches: `tools/lib/test-selection.ts` (new), `tools/lib/test-selection.test.ts` (new),
+`tools/test-runner.ts`, `tools/test-gates-cache.ts`, `tools/test-gates-cache.test.ts`,
+`.github/gates.json`, `package.json`, `skills/next/SKILL.md`.
+Depends on: S42
+Acceptance:
+  - S43.1 With one fixture source file changed, `selectTests` selects a test file that imports a
+    file that imports it, and does not select one that imports neither. `import type` counts.
+  - S43.2 A test file that names a changed `skills/next/SKILL.md` as a literal string is
+    selected. A changed test file is selected itself.
+  - S43.3 `Changed: null`, or a change to any path in `SELECT_ALL_PATHS`, returns `All: true`
+    with a `Reason` that names the cause.
+  - S43.4 `node tools/test-runner.ts --changed` with nothing selected exits 0 and prints that no
+    test file was affected. With files selected, it runs only those, through the same accounting
+    as S42. Uncommitted and untracked files count as changed.
+  - S43.5 `test-gates-cache.ts` passes a gate's `local` through to its output, and returns
+    `Invalid` for a `local` that is present and is not a non-empty string. A `gates.json` without
+    `local` gives the same output as before.
+  - S43.6 This repository's `node / test` gate carries `"local": "npm run test:changed"`. No
+    workflow runs `test:changed`, and a test that reads `.github/workflows/` fails if one does.
+  - S43.7 `/next`'s gate step says to run `local` where a gate has one and `command` otherwise,
+    and a test fails if that sentence is removed.
+Out of scope: CI's own selection, since CI always runs everything; caching test results between
+runs.
+
+## S44 — Every script calls gh one way, and gh's warnings can no longer break a merge
+Status: todo
+Delivers: Someone merging or releasing with the kit is not stopped by a note a new gh version
+prints. Every script reads gh's data the same way and treats its failures the same way.
+Touches: `tools/lib/github.ts` (new), `tools/lib/github.test.ts` (new),
+`tools/wait-pull-request-check.ts`, `tools/merge-pull-request.ts`, `tools/get-next-slice.ts`,
+`tools/publish-release.ts`, `tools/lib/merged-pr-evidence.ts`, and their tests.
+Depends on: none
+Acceptance:
+  - S44.1 `ghEnvironment` removes every name in `AGENT_ENV`, sets `GH_PROMPT_DISABLED=1`,
+    `NO_COLOR=1` and `GH_NO_UPDATE_NOTIFIER=1`, and leaves every other variable as it was.
+  - S44.2 `json` on exit 0 with valid JSON on stdout and any text on stderr returns `Ok: true`
+    with the parsed data. Invalid JSON on stdout returns `Unparseable`, with the parse error in
+    `Detail`.
+  - S44.3 `classifyFailure` maps a missing executable to `GhMissing` and a time-out to
+    `TimedOut`. Through one table, it maps gh's current wording for authentication, not found, no
+    checks reported and rate limit to `AuthRequired`, `NotFound`, `NoChecks` and `RateLimited`.
+    Anything else is `Failed`.
+  - S44.4 A test scanning every non-test `.ts` file under `tools/` finds `gh` passed as the
+    command to a runner or a spawn only in `tools/lib/github.ts`. Comparing a command with `'gh'`,
+    as a fake runner does, is not a call.
+  - S44.5 `wait-pull-request-check.ts` no longer exports `ghJson`, `ghText`, `ghFailure` or
+    `ghDetail`. Each caller's existing tests pass with unchanged result shapes and failure names.
+    The #533 and #535 regression tests, which put an agent hint on stderr, still pass.
+Out of scope: changing any caller's refusal names or retry policy; a CI job running the real gh.
+
+## S45 — Main does not test again a tree its pull request already tested
+Status: todo
+Delivers: After a pull request merges, the release goes out in a few minutes instead of waiting
+for the whole test matrix to run a second time on identical code.
+Touches: `tools/reuse-pr-verification.ts` (new), `tools/reuse-pr-verification.test.ts` (new),
+`.github/workflows/verify.yml`, `.github/gates.json` if a step name changes, `README.md`'s CI
+section.
+Depends on: S44
+Acceptance:
+  - S45.1 With a fake gh returning one merged pull request whose head tree equals the commit's
+    tree, and a successful `pull_request` verify run for that head, `reusePrVerification` returns
+    `Verified: true` and `Reason: 'Verified'`.
+  - S45.2 No pull request, two pull requests, a different tree, a newest run that failed or has
+    not finished, and a failed gh call return `Verified: false` with `NoPullRequest`,
+    `SeveralPullRequests`, `TreeDiffers`, `VerifyNotSucceeded` and `GhFailed` respectively. When
+    the newest run failed, an older successful run does not count.
+  - S45.3 `--github-output` appends exactly one `verified=true` or `verified=false` line. A missing
+    `--repository` or `--sha` exits 2. Every other outcome exits 0.
+  - S45.4 In `verify.yml`, the `reuse` job runs only on `push`, and the `node` job's condition runs
+    it on every `pull_request` and whenever `verified` is not `true`. The `checks` job has no such
+    condition. A test reading the workflow fails if any of the three changes.
+  - S45.5 After this slice merges, the pull request or its follow-up comment quotes the main
+    verify run for the merge commit: the `node` matrix was skipped, the workflow concluded
+    `success`, and `release.yml` ran for that commit.
+Out of scope: skipping anything on pull requests; changing `release.yml` or `publish-release.ts`.
+
+## S46 — The chat bundle uploads by hand, with one command and no browser to close
+Status: todo
+Delivers: Someone publishing the chat bundle runs one command. It opens the upload page, gives
+them the file and notices on its own when claude.ai has the new version. Nothing drives a
+browser, and nothing asks them to close Firefox first.
+Touches: `tools/publish-chat-bundle.ts`, `tools/publish-chat-bundle.test.ts`,
+`tools/lib/claude-browser.ts` and `tools/lib/claude-browser.test.ts` (removed), `README.md`'s
+upload section, `skills/` text that mentions `--browser` or the driver.
+Depends on: none
+Acceptance:
+  - S46.1 With a fake runner and a fake clock, a publish run validates the URL, settles, builds,
+    records the build pending, copies the archive's path to the clipboard, opens the URL and
+    prints the steps, in that order. `--no-open` skips the open and prints the URL.
+  - S46.2 When a synced copy carrying the build's SHA appears before `--wait-seconds` runs out,
+    the run reports `Confirmed`, records the build published through `settlePending` and exits 0.
+    When none appears, it reports `HandedOver`, leaves the build pending, prints the `--uploaded`
+    step and exits 0. `--wait-seconds 0` returns `HandedOver` without polling.
+  - S46.3 A synced copy carrying a different SHA does not confirm the run.
+  - S46.4 `--manual` gives the same result as no flag. `--browser` exits with the unknown-option
+    error. `uploadChatBundle`, `AutoPublishInput` and `WATCHING` are no longer exported.
+  - S46.5 `tools/lib/claude-browser.ts` and its test no longer exist, and no file in `tools/`,
+    `skills/` or `README.md` names them, `--browser`, or closing Firefox. A test fails if one does.
+    `~/.agent-kit-state/claude-browser/` is not touched.
+Out of scope: deleting the user's old browser profile; measuring claude.ai's sync delay; any
+upload API.
+
 ## Landed
 
 | Slice | Name | Issue | Criteria | Body complete at |
