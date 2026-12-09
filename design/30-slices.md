@@ -299,7 +299,7 @@ Out of scope: `--changed` and the selection (S43); sharding across CI jobs; maki
 reliable beyond giving it a temporary directory or the serial marker.
 
 ## S43 — An agent runs only the tests its change can affect before pushing
-Status: todo
+Status: done
 Delivers: An agent building a slice in the kit waits minutes, not twenty, for its local tests.
 The pull request still runs every test before anything merges.
 Touches: `tools/lib/test-selection.ts` (new), `tools/lib/test-selection.test.ts` (new),

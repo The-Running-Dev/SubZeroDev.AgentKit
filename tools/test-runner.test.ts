@@ -15,7 +15,7 @@ function tree(t: TestContext, files: Record<string, string>) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, 'tools', 'lib'), { recursive: true });
   copyFileSync(new URL('../package.json', import.meta.url), join(root, 'package.json'));
-  for (const path of ['package.json', 'test-runner.ts', 'lib/runtime.ts', 'lib/test-run.ts', 'lib/test-reporter.ts']) {
+  for (const path of ['package.json', 'test-runner.ts', 'lib/runtime.ts', 'lib/test-run.ts', 'lib/test-reporter.ts', 'lib/test-selection.ts']) {
     copyFileSync(new URL(`./${path}`, import.meta.url), join(root, 'tools', path));
   }
   for (const [path, text] of Object.entries(files)) {
@@ -210,4 +210,82 @@ test('naming files runs exactly those files', t => {
   assert.equal(result.code, 0, result.stdout + result.stderr);
   const verdict = JSON.parse(result.stdout) as RunVerdict;
   assert.deepEqual(verdict.Files.map(file => file.Path), ['tools/two.test.ts']);
+});
+
+// A fixture under git: everything committed on a `base` branch, then HEAD moves on from it.
+function git(root: string, ...args: string[]) {
+  const result = run('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'core.autocrlf=false', ...args], { cwd: root });
+  assert.equal(result.code, 0, `git ${args.join(' ')}: ${result.stderr}`);
+}
+function repository(t: TestContext, files: Record<string, string>) {
+  const root = tree(t, files);
+  git(root, 'init', '--quiet', '--initial-branch=base');
+  git(root, 'add', '--all');
+  git(root, 'commit', '--quiet', '-m', 'base');
+  git(root, 'checkout', '--quiet', '-b', 'work');
+  return root;
+}
+const importing = (from: string) => `
+import { test } from 'node:test';
+import { value } from ${JSON.stringify(from)};
+test('imports', () => { if (value !== 1) throw new Error('value'); });
+`;
+const lib = { 'tools/lib/value.ts': 'export const value = 1;\n', 'tools/lib/other.ts': 'export const value = 1;\n' };
+
+test('--changed with nothing affected exits 0 and says no test file was affected', t => {
+  const root = repository(t, { ...lib, 'tools/uses.test.ts': importing('./lib/value.ts') });
+  writeFileSync(join(root, 'README.md'), 'not a test input\n');
+  const result = runner(root, ['--changed', 'base']);
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /No test file was affected by the change since base \([0-9a-f]{7}\)\./);
+  assert.match(result.stdout, /Files: 0 {2}Tests: 0 .*Result: passed/);
+});
+
+test('--changed runs only the files a committed, an uncommitted and an untracked change affect', t => {
+  const root = repository(t, {
+    ...lib,
+    'tools/a-uses-value.test.ts': importing('./lib/value.ts'),
+    'tools/b-uses-other.test.ts': importing('./lib/other.ts'),
+    'tools/c-edited.test.ts': passing('edited'),
+    'tools/d-untouched.test.ts': passing('untouched'),
+  });
+  writeFileSync(join(root, 'tools/lib/value.ts'), 'export const value = 1; // committed\n');
+  git(root, 'commit', '--quiet', '-am', 'change value');
+  writeFileSync(join(root, 'tools/c-edited.test.ts'), passing('edited again'));
+  writeFileSync(join(root, 'tools/e-new.test.ts'), passing('new'));
+  const result = runner(root, ['--changed', 'base', '--json']);
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  const verdict = JSON.parse(result.stdout) as RunVerdict;
+  assert.deepEqual(verdict.Files.map(file => [file.Path, file.Outcome]), [
+    ['tools/a-uses-value.test.ts', 'passed'], ['tools/c-edited.test.ts', 'passed'], ['tools/e-new.test.ts', 'passed'],
+  ]);
+  assert.match(result.stderr, /Running 3 test files affected by the change since base/);
+});
+
+test('--changed accounts a selected file like a full run: an empty one fails the run', t => {
+  const root = repository(t, { ...lib, 'tools/uses.test.ts': importing('./lib/value.ts') });
+  writeFileSync(join(root, 'tools/empty.test.ts'), '// no test yet\n');
+  const result = runner(root, ['--changed', 'base']);
+  assert.equal(result.code, 1);
+  assert.match(result.stdout, /^empty\s+tools\/empty\.test\.ts/m);
+  assert.match(result.stdout, /Files: 1 .*Result: failed/);
+});
+
+test('--changed runs everything when the runner changed or the base cannot be found, and says why', t => {
+  const root = repository(t, { ...lib, 'tools/a.test.ts': passing('a'), 'tools/b.test.ts': passing('b') });
+  const missing = runner(root, ['--changed', 'no-such-base']);
+  assert.equal(missing.code, 0, missing.stdout + missing.stderr);
+  assert.match(missing.stdout, /Running every test file: the change could not be read from git\./);
+  assert.match(missing.stdout, /Files: 2 /);
+  writeFileSync(join(root, 'tools/test-runner.ts'), `${readFileSync(join(root, 'tools/test-runner.ts'), 'utf8')}\n// edited\n`);
+  const edited = runner(root, ['--changed', 'base']);
+  assert.match(edited.stdout, /Running every test file: tools\/test-runner\.ts changed\./);
+  assert.match(edited.stdout, /Files: 2 /);
+});
+
+test('--changed with named files runs exactly those files', t => {
+  const root = repository(t, { ...lib, 'tools/a.test.ts': passing('a'), 'tools/b.test.ts': passing('b') });
+  const result = runner(root, ['--changed', 'tools/b.test.ts', '--json']);
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  assert.deepEqual((JSON.parse(result.stdout) as RunVerdict).Files.map(file => file.Path), ['tools/b.test.ts']);
 });

@@ -28,16 +28,20 @@ export function manifestHash(root: string): string {
   parts.push(`projects:${projects.sort((a, b) => a.localeCompare(b)).join('|')}`);
   return createHash('sha256').update(parts.join('\n---\n')).digest('hex');
 }
-export function validGates(gates: unknown): gates is { name: string; command: string }[] {
-  return Array.isArray(gates) && gates.length > 0 && gates.every(g => g && !Array.isArray(g) &&
-    ['name', 'command'].every(p => typeof g[p] === 'string' && g[p].trim()));
+// A gate may carry `local`, the command an agent runs on its own machine in place of `command`;
+// CI ignores it. Present, it must be a nonblank string like the others.
+export type Gate = { name: string; command: string; local?: string };
+export function validGates(gates: unknown): gates is Gate[] {
+  const text = (value: unknown) => typeof value === 'string' && value.trim() !== '';
+  return Array.isArray(gates) && gates.length > 0 && gates.every(g => g && typeof g === 'object' && !Array.isArray(g) &&
+    text(g.name) && text(g.command) && (!Object.hasOwn(g, 'local') || text(g.local)));
 }
 // A repository may commit its gates in .github/gates.json (CI checks it against the workflows),
 // and then that list is the answer and the cache is not used.
 export const committedPath = '.github/gates.json';
 export type GatesResult = {
   Status: 'Committed' | 'Invalid' | 'Written' | 'Fresh' | 'Stale' | 'Missing'; Path?: string; Detail?: string;
-  ManifestHash?: string; Generated?: string; GateCount?: number; Gates?: { name: string; command: string }[];
+  ManifestHash?: string; Generated?: string; GateCount?: number; Gates?: Gate[];
 };
 export function testGatesCache(repoRoot = process.cwd(), write = false, gatesJson?: string): GatesResult {
   if (write && !gatesJson) throw new Error('--write requires --gates-json.');
@@ -48,11 +52,11 @@ export function testGatesCache(repoRoot = process.cwd(), write = false, gatesJso
     let file;
     try { file = JSON.parse(readFileSync(committed, 'utf8').replace(/^﻿/, '')); } catch { file = undefined; }
     if (file && !Array.isArray(file) && validGates(file.gates)) return { Status: 'Committed', Path: committedPath, Gates: file.gates };
-    return { Status: 'Invalid', Path: committedPath, Gates: [], Detail: `${committedPath} must be an object whose 'gates' is a nonempty array of objects with nonblank string name and command.` };
+    return { Status: 'Invalid', Path: committedPath, Gates: [], Detail: `${committedPath} must be an object whose 'gates' is a nonempty array of objects with nonblank string name and command, and a nonblank string local where one is given.` };
   }
   if (write) {
     const gates = JSON.parse(gatesJson!);
-    if (!validGates(gates)) throw new Error('--gates-json must be a nonempty array of objects with nonblank string name and command.');
+    if (!validGates(gates)) throw new Error('--gates-json must be a nonempty array of objects with nonblank string name and command, and a nonblank string local where one is given.');
     const now = new Date(); const generated = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, JSON.stringify({ manifestHash: hash, generated, gates }, null, 2));
