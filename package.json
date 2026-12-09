@@ -5,7 +5,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "check:no-runtime-dependencies": "node tools/test-no-runtime-dependencies.ts",
-    "test": "node --test --test-timeout=300000 --test-force-exit tools/test-runner.ts"
+    "test": "node tools/test-runner.ts"
   },
   "devDependencies": {
     "@types/node": "^22.18.0",

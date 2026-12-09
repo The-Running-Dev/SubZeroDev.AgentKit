@@ -264,7 +264,7 @@ Acceptance:
 Out of scope: measuring claude.ai's sync delay; changing the record's shape.
 
 ## S42 — A test run checks every file, in parallel, and names the one that came up short
-Status: todo
+Status: done
 Delivers: Someone running the kit's tests learns which file failed, loaded nothing, crashed or
 hung. A short run can no longer pass silently, and the full suite finishes sooner because files
 run side by side.

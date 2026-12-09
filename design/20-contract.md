@@ -521,9 +521,10 @@ No other file is added. The test runner, the selection and the reuse proof persi
 
 ### Unresolved
 
-- Whether `run()`'s `timeout` ends a hung file's process under process isolation on every Node in
-  the matrix. If it does not, the runner starts one `node --test` process per file itself, and the
-  surface above is unchanged.
+- ~~Whether `run()`'s `timeout` ends a hung file's process under process isolation on every Node in
+  the matrix.~~ Settled by S42: it does not on Node 26, so the runner starts each file itself as
+  `node <file>` with its own reporters and ends the whole process tree at the limit. The surface
+  above is unchanged.
 - The final list of serial test files.
 - How long claude.ai takes to sync a new version back, and so whether 600 seconds catches most
   uploads.
