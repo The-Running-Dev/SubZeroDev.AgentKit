@@ -5,7 +5,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symli
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { conversation } from './conversation.ts';
-import { temp, put, git } from './lib/fixtures.ts';
+import { temp, put, git, removeTree } from './lib/fixtures.ts';
 import { run } from './lib/process.ts';
 import { commandProfiles } from './invoke-codex-command.ts';
 
@@ -123,11 +123,11 @@ syncBuiltinESMExports();
     assert.match(failed.stderr, /EPERM|EBUSY|EACCES/);
     assert.ok(existsSync(join(f.archive, '.conversation-lock')));
     release();
-    rmSync(join(f.archive, '.conversation-lock'), { recursive: true, maxRetries: 10, retryDelay: 100 });
+    removeTree(join(f.archive, '.conversation-lock'));
     assert.deepEqual(snapshot(f.archive), before);
   } finally {
     release();
-    rmSync(f.base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    removeTree(f.base);
   }
 });
 
