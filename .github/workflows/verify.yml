@@ -8,10 +8,42 @@ on:
 permissions: {}
 
 jobs:
+  # On a push to main only: is the pushed tree the one merged pull request's head tree, whose newest
+  # pull_request run of this workflow succeeded? Then `node` has already tested it and is skipped.
+  # Any failed read, or a failure of this job's step, leaves `verified` unset and `node` runs.
+  # A failure of the job itself (setup, time-out) does the same and does not fail the workflow,
+  # so it never stops a release on its own.
+  reuse:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      verified: ${{ steps.proof.outputs.verified }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.18.0"
+      - id: proof
+        name: Prove the pull request already tested this tree
+        shell: bash
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node tools/reuse-pr-verification.ts --repository "${{ github.repository }}" --sha "${{ github.sha }}" --github-output "$GITHUB_OUTPUT"
+
   # Typecheck, the no-runtime-dependency check and the Node tests on every OS and on the
   # Node floor, Node 24 and Node 26, through the shared library. Its `node / Result` check
-  # is the one a ruleset requires.
+  # is the one a ruleset requires. It runs on every pull request, and on a push unless `reuse`
+  # proved its pull request already tested the same tree.
   node:
+    needs: reuse
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.reuse.outputs.verified != 'true') }}
     uses: The-Running-Dev/GitHub-ActionTemplates/.github/workflows/node-ci.yml@v2
     permissions:
       contents: read
