@@ -5,13 +5,19 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { run } from './lib/process.ts';
 
-function fixture(t: TestContext, fail = false) {
+function fixture(t: TestContext, fail = false, hang = false) {
   // Spaces also exercise file-URL imports and command arguments on Windows.
   const root = mkdtempSync(join(tmpdir(), 'agentkit test runner '));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, 'tools', 'lib', 'nested'), { recursive: true });
   // Exercise the real package test command and runner, not a second discovery implementation.
   copyFileSync(new URL('../package.json', import.meta.url), join(root, 'package.json'));
+  if (hang) {
+    // Keep the real flags but shorten the per-test limit, so a hang is proven in seconds.
+    const manifest = readFileSync(join(root, 'package.json'), 'utf8');
+    assert.match(manifest, /--test-timeout=300000 --test-force-exit/);
+    writeFileSync(join(root, 'package.json'), manifest.replace('--test-timeout=300000', '--test-timeout=2000'));
+  }
   copyFileSync(new URL('./package.json', import.meta.url), join(root, 'tools', 'package.json'));
   copyFileSync(new URL('./test-runner.ts', import.meta.url), join(root, 'tools', 'test-runner.ts'));
   copyFileSync(new URL('./lib/runtime.ts', import.meta.url), join(root, 'tools', 'lib', 'runtime.ts'));
@@ -31,6 +37,12 @@ test(${JSON.stringify(name)}, () => {
 });
 `);
   }
+  // A test that never settles and leaves a timer behind: without a per-test limit and a forced
+  // exit, the run waits forever.
+  if (hang) writeFileSync(join(root, 'tools', 'hang.test.ts'), `
+import { test } from 'node:test';
+test('never settles', () => new Promise(() => { setInterval(() => {}, 1000); }));
+`);
   // These are legitimate CLIs, not tests; default test-* discovery would execute them.
   for (const name of ['test-no-attribution.ts', 'test-review-ledger.ts', 'helper.ts', 'ignored.test.ts.txt']) {
     writeFileSync(join(root, 'tools', name), `throw new Error(${JSON.stringify(`CLI must not run: ${name}`)});\n`);
@@ -59,4 +71,12 @@ test('package test command propagates a genuine nested test failure', t => {
   assert.equal(result.code, 1, result.stdout + result.stderr);
   assert.deepEqual(executed, ['nested', 'root']);
   assert.match(result.stdout + result.stderr, /intentional nested test failure/);
+});
+
+test('package test command fails a hung test by name instead of waiting forever', t => {
+  const { result, executed } = fixture(t, false, true);
+  assert.equal(result.code, 1, result.stdout + result.stderr);
+  assert.deepEqual(executed, ['nested', 'root']);
+  assert.match(result.stdout + result.stderr, /never settles/);
+  assert.match(result.stdout + result.stderr, /timed out after 2000ms/);
 });
