@@ -6,5 +6,3 @@ Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldes
 
 ## Open
 <Questions still undecided. A *todo* noticed while building is a GitHub issue, not an entry here.>
-
----

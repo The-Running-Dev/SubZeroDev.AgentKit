@@ -155,3 +155,82 @@ test('S38.5 a never-rotated log is rotated by the first append that follows /nex
   assert.match(files[LIVE_PATH], /^## Index$/m);
   assert.ok(archives.length > 0);
 });
+
+const busy = (code: string) => Object.assign(new Error(`${code}: resource busy`), { code });
+function recordingFs(root: string, failures: (to: string, attempt: number) => Error | null) {
+  const log: string[] = []; const attempts = new Map<string, number>();
+  const rel = (p: string) => p.slice(root.length + 1).replaceAll('\\', '/');
+  const fs: WriteFs = {
+    mkdirSync: () => undefined,
+    writeFileSync: (path) => { log.push(`write ${rel(path)}`); },
+    renameSync: (_from, to) => {
+      const n = (attempts.get(to) ?? 0) + 1; attempts.set(to, n);
+      const error = failures(rel(to), n);
+      log.push(`rename ${rel(to)}${error ? ' failed' : ''}`);
+      if (error) throw error;
+    },
+    rmSync: (path) => { log.push(`rm ${rel(path)}`); },
+    sleep: (ms) => { log.push(`sleep ${ms}`); },
+  };
+  return { fs, log };
+}
+
+test('#559 a rename Windows refuses for a moment is retried, then succeeds', () => {
+  const root = temp(); put(root, LIVE_PATH, LOG);
+  const { fs, log } = recordingFs(root, (to, n) => to === 'design/decisions/2026-01-03.md' && n <= 2 ? busy('EPERM') : null);
+  const result = rotateRepository(root, 2500, fs);
+  assert.equal(result.State, 'Rotated');
+  assert.deepEqual(log.filter(l => !l.startsWith('write')), [
+    'rename design/decisions/2026-01-01.md',
+    'rename design/decisions/2026-01-03.md failed', 'sleep 100', 'rename design/decisions/2026-01-03.md failed', 'sleep 200',
+    'rename design/decisions/2026-01-03.md', `rename ${LIVE_PATH}`,
+  ]);
+});
+
+test('#559 a rename that keeps failing removes the unrenamed temporary files and says how far it got', () => {
+  const root = temp(); put(root, LIVE_PATH, LOG);
+  const { fs, log } = recordingFs(root, to => to === 'design/decisions/2026-01-03.md' ? busy('EBUSY') : null);
+  assert.throws(() => rotateRepository(root, 2500, fs), (e: Error) =>
+    /^Could not write the rotation: EBUSY: resource busy\. 1 of 3 files were already replaced \(design\/decisions\/2026-01-01\.md\)/.test(e.message)
+    && e.message.includes('refuses as Duplicated'));
+  assert.equal(log.filter(l => l === 'rename design/decisions/2026-01-03.md failed').length, 6);
+  assert.deepEqual(log.filter(l => l.startsWith('rm')), ['rm design/decisions/2026-01-03.md.rotate-tmp', `rm ${LIVE_PATH}.rotate-tmp`]);
+});
+
+test('#559 an error that is not transient is not retried; nothing renamed means nothing changed', () => {
+  const root = temp(); put(root, LIVE_PATH, LOG);
+  const { fs, log } = recordingFs(root, () => busy('ENOSPC'));
+  assert.throws(() => rotateRepository(root, 2500, fs), /ENOSPC: resource busy\. No file was changed\.$/);
+  assert.equal(log.filter(l => l.startsWith('rename')).length, 1);
+  assert.ok(!log.some(l => l.startsWith('sleep')));
+  assert.equal(log.filter(l => l.startsWith('rm')).length, 3);
+});
+
+test('#559 the entry point leaves no temporary file behind when a rename fails', () => {
+  const root = temp(); put(root, LIVE_PATH, LOG); put(root, 'design/decisions/2026-01-01.md/keep', 'a directory where a file must go');
+  const before = readFileSync(join(root, LIVE_PATH), 'utf8');
+  const out = cli('--rotate', '--repo-root', root, '--limit', '2500');
+  assert.equal(out.code, 1);
+  assert.match(out.stderr, /Could not write the rotation: .*No file was changed\./);
+  assert.ok(!readdirSync(join(root, 'design/decisions')).some(n => n.endsWith('.rotate-tmp')));
+  assert.ok(!readdirSync(join(root, 'design')).some(n => n.endsWith('.rotate-tmp')));
+  assert.equal(readFileSync(join(root, LIVE_PATH), 'utf8'), before);
+});
+
+test('#557 --since refuses a date that does not exist; --limit and a repeated mode option are refused outside --rotate', () => {
+  const root = temp(); put(root, LIVE_PATH, ARCHIVED); put(root, 'design/decisions/2026-11-01.md', ARCHIVE);
+  for (const date of ['2026-02-30', '2026-13-01', '2026-00-10', '2025-02-29']) {
+    const out = cli('--since', date, '--repo-root', root);
+    assert.equal(out.code, 1, date);
+    assert.match(out.stderr, new RegExp(`--since takes a real date as YYYY-MM-DD \\(got '${date}'\\)`));
+  }
+  const leap = cli('--since', '2024-02-29', '--repo-root', root);
+  assert.equal(leap.code, 0, leap.stderr);
+  assert.equal(JSON.parse(leap.stdout).State, 'Found');
+  const limit = cli('--show', 'slice', '--limit', '10', '--repo-root', root);
+  assert.equal(limit.code, 1); assert.match(limit.stderr, /--limit applies only to --rotate/);
+  const twice = cli('--show', 'slice', '--show', 'keep', '--repo-root', root);
+  assert.equal(twice.code, 1); assert.match(twice.stderr, /Give --show once/);
+  const sinceTwice = cli('--since=2026-01-01', '--since', '2026-11-01', '--repo-root', root);
+  assert.equal(sinceTwice.code, 1); assert.match(sinceTwice.stderr, /Give --since once/);
+});

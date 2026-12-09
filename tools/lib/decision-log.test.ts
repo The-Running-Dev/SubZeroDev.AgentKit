@@ -145,3 +145,36 @@ test('S37.7 duplicates across files and a failed read-back are refused', () => {
   assert.throws(() => rotate({ Live: log([a]), Archives: [{ Path: 'design/decisions/x.md', Text: b }] }),
     (e: unknown) => e instanceof DecisionLogError && e.Code === 'Unparseable');
 });
+
+test('#555 two identical entries a rotation would split across files are refused before anything is written', () => {
+  const same = entry(day(1), 'twice', 1000);
+  const live = log([entry(day(3), 'newest', 1000), same, entry(day(2), 'between', 1000), same]);
+  assert.throws(() => rotate({ Live: live, Archives: [] }, 2500), (e: unknown) =>
+    e instanceof DecisionLogError && e.Code === 'Duplicated' && e.Path === LIVE_PATH
+    && /appears 2 times word for word, and rotating would put the copies in different files; remove one copy/.test(e.message));
+  // Both copies moving to the same archive is allowed, and the log reads back unchanged.
+  const half = entry(day(1), 'twice', 500);
+  const together = log([entry(day(3), 'newest', 1000), half, half]);
+  const r = rotate({ Live: together, Archives: [] }, 1100);
+  assert.equal(r.Moved, 2); assert.equal(r.Archives.length, 1);
+  assert.deepEqual(allEntries(apply({ Live: together, Archives: [] }, r)).map(e => e.Text), [entry(day(3), 'newest', 1000), half, half]);
+});
+
+test('#555 a duplicate between two archive files does not tell the user to edit the live file', () => {
+  const [a, b] = [entry('2026-01-02', 'a', 1000), entry('2026-01-01', 'b', 1000)];
+  const one = `# Decision log archive\n\n${b}`; const two = `# Decision log archive\n\n${a}\n${b}`;
+  assert.throws(() => rotate({ Live: log([]), Archives: [{ Path: 'design/decisions/2026-01-01.md', Text: one }, { Path: 'design/decisions/2026-01-02.md', Text: two }] }),
+    (e: unknown) => e instanceof DecisionLogError && e.Code === 'Duplicated' && /remove one of the two copies/.test(e.message) && !e.message.includes(`from ${LIVE_PATH}`));
+});
+
+test('#555 an archive file that gains nothing is left byte for byte, whatever its layout', () => {
+  const old = entry(day(0), 'old', 300);
+  const odd = `# Decision log archive\r\n\r\nHand-kept notes.\n\n\n${old}\n---\n`;
+  const path = `design/decisions/${day(0)}.md`;
+  const live = log(entries(3, 1000));
+  const r = rotate({ Live: live, Archives: [{ Path: path, Text: odd }] }, 5000);
+  assert.ok(!r.Archives.some(a => a.Path === path));
+  const moved = rotate({ Live: log(entries(4, 1000).slice(0, 3)), Archives: [{ Path: path, Text: odd }] }, 2200);
+  assert.equal(moved.Moved, 1);
+  assert.ok(moved.Archives.some(a => a.Path === path), 'an archive that gains an entry is rewritten');
+});

@@ -1,7 +1,7 @@
 // The decision log's files: reads design/90-decisions.md and design/decisions/, rotates them
 // through tools/lib/decision-log.ts and writes the result (--rotate), or looks entries up in all of
 // them without writing (--show, --since). The only writer of `## Index` and of design/decisions/.
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { integerOption, parseOptions } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
@@ -40,22 +40,53 @@ export interface WriteFs {
   mkdirSync: (path: string, options: { recursive: true }) => unknown;
   writeFileSync: (path: string, text: string) => void;
   renameSync: (from: string, to: string) => void;
+  rmSync?: (path: string, options: { force: true }) => void;
+  sleep?: (ms: number) => void;
 }
-const realFs: WriteFs = { mkdirSync, writeFileSync, renameSync };
+const realFs: WriteFs = { mkdirSync, writeFileSync, renameSync, rmSync };
+const sleepSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+// Windows refuses a rename for a moment while another process still holds the target open: the
+// initial attempt plus five retries, at most 1.5 seconds of backoff.
+export const RENAME_RETRIES = 5;
+const TRANSIENT = ['EACCES', 'EBUSY', 'EPERM'];
+function renameWithRetry(fs: WriteFs, from: string, to: string) {
+  for (let attempt = 0; ; attempt++) {
+    try { fs.renameSync(from, to); return; }
+    catch (error) {
+      if (attempt >= RENAME_RETRIES || !TRANSIENT.includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+      (fs.sleep ?? sleepSync)(100 * (attempt + 1));
+    }
+  }
+}
 
 // Every file goes to a temporary name first; only once all are prepared are they renamed over
 // their targets, the archives first and the live file last. An interruption between renames
-// leaves an entry in two files, which the next rotation refuses as Duplicated.
+// leaves an entry in two files, which the next rotation refuses as Duplicated. On a failure the
+// temporary files not yet renamed are removed, and the error says how far the rotation got.
 export function writeRotation(root: string, rotation: Rotation, fs: WriteFs = realFs): string[] {
   const files = [...rotation.Archives];
   if (rotation.Changed) files.push({ Path: LIVE_PATH, Text: rotation.Live });
-  const staged = files.map(f => {
-    const target = join(root, f.Path); const temp = `${target}.rotate-tmp`;
-    fs.mkdirSync(dirname(target), { recursive: true });
-    fs.writeFileSync(temp, f.Text);
-    return { path: f.Path, target, temp };
-  });
-  for (const s of staged) fs.renameSync(s.temp, s.target);
+  const staged: { path: string; target: string; temp: string }[] = [];
+  let renamed = 0;
+  try {
+    for (const f of files) {
+      const target = join(root, f.Path); const temp = `${target}.rotate-tmp`;
+      fs.mkdirSync(dirname(target), { recursive: true });
+      staged.push({ path: f.Path, target, temp });
+      fs.writeFileSync(temp, f.Text);
+    }
+    for (const s of staged) { renameWithRetry(fs, s.temp, s.target); renamed++; }
+  } catch (error) {
+    for (const s of staged.slice(renamed)) {
+      try { (fs.rmSync ?? rmSync)(s.temp, { force: true }); } catch { /* the original error matters more */ }
+    }
+    const reason = error instanceof Error ? error.message : String(error);
+    const state = renamed === 0
+      ? 'No file was changed.'
+      : `${renamed} of ${staged.length} files were already replaced (${staged.slice(0, renamed).map(s => s.path).join(', ')}); the live file still holds the moved entries, so the next --rotate refuses as Duplicated and names each one to remove from ${LIVE_PATH}.`;
+    throw new Error(`Could not write the rotation: ${reason}. ${state}`);
+  }
   return staged.map(s => s.path);
 }
 
@@ -81,14 +112,26 @@ export function lookup(root: string, query: { show?: string; since?: string }): 
   };
 }
 
+// A calendar date: the form YYYY-MM-DD and a day that exists, so 2026-02-30 is refused.
+export function isDate(text: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return false;
+  const day = new Date(`${text}T00:00:00Z`);
+  return !Number.isNaN(day.getTime()) && day.toISOString().slice(0, 10) === text;
+}
+
 if (isMain(import.meta.url)) await main(() => {
-  const o = parseOptions(options);
+  const args = process.argv.slice(2);
+  const o = parseOptions(options, args);
+  for (const name of ['show', 'since']) {
+    if (args.filter(a => a === `--${name}` || a.startsWith(`--${name}=`)).length > 1) throw new Error(`Give --${name} once.`);
+  }
   const modes = [o.rotate ? '--rotate' : '', o.show !== undefined ? '--show' : '', o.since !== undefined ? '--since' : ''].filter(Boolean);
   if (modes.length !== 1) throw new Error(`Give exactly one of --rotate, --show and --since${modes.length ? ` (got ${modes.join(', ')})` : ''}.`);
   const root = o['repo-root'] ?? process.cwd();
   if (o.show !== undefined || o.since !== undefined) {
     if (o.show !== undefined && o.show.trim() === '') throw new Error('--show needs words from the heading.');
-    if (o.since !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(o.since)) throw new Error('--since takes a date as YYYY-MM-DD.');
+    if (o.limit !== undefined) throw new Error('--limit applies only to --rotate.');
+    if (o.since !== undefined && !isDate(o.since)) throw new Error(`--since takes a real date as YYYY-MM-DD (got '${o.since}').`);
     const result = lookup(root, { show: o.show, since: o.since });
     writeJson(result);
     if (result.State === 'NotFound') process.exitCode = 1;
