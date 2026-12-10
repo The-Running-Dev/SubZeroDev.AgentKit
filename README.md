@@ -16,6 +16,7 @@ skills/<name>/SKILL.md        slash commands, owned by the kit
 tools/*.ts                    Node scripts the commands call; no PowerShell needed
   merge-pull-request.ts       merges only when every check on the exact head passed
   wait-pull-request-check.ts  waits for checks on an exact head SHA
+  check-fold-scope.ts         a review fold commit changes only the deliverable's own files
   invoke-housekeeping.ts      post-merge branch cleanup, no model call
   invoke-done-housekeeping.ts confirmed-merged branch deletion
   measure-session.ts          what a session actually cost, from the transcript

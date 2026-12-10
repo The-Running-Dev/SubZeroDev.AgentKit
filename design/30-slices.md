@@ -582,7 +582,7 @@ Out of scope: writing a declaration into any repository; changing `tools/wait-pu
 any merge path other than `NoChecksConfigured`.
 
 ## S53 — Small evidenced review fixes land in the slice they were found in
-Status: todo
+Status: done
 Delivers: A developer stops getting a follow-up issue and a whole extra pull request for each
 small review finding in code the slice already changed; the fix rides in the slice's one
 correction, and a check stops it spreading to other files.

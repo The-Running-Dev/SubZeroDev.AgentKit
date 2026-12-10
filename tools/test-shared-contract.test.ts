@@ -49,3 +49,15 @@ test('fix counts failed attempts per diagnosis across invocations', () => { asse
 test('shared asks every question as a card with the recommendation first and a text fallback', () => { assert.match(shared, /^## Asking the user$/m); assert.match(shared, /The recommended option comes first/); assert.match(shared, /use the `AskUserQuestion` tool/); assert.match(shared, /options as a numbered list, recommended first/); assert.match(shared, /A card is how to ask, never a reason to/); assert.match(shared, /`\/next` still never asks mid-run/); });
 test('every command that asks the user points at the card rule', () => { for (const name of ['interview', 'design', 'align', 'redteam', 'install-review', 'setup-project', 'install']) assert.match(read(`skills/${name}/SKILL.md`), /§ \*Asking the user\*/, name); assert.match(read('INSTALL.md'), /§ \*Asking the user\*/); });
 test('redteam reads the review ledger before a deliverable pass', () => { assert.match(redteam, /node tools\/test-review-ledger\.ts --path reviews\/<deliverable>\.md/); assert.match(redteam, /runs once per request/); });
+test('S53.6 shared folds an evidenced NON-BLOCKING fix inside the deliverable into the one correction, budget unchanged', () => {
+  assert.match(shared, /Only `BLOCKING` forces a correction\. A `NON-BLOCKING` finding with evidence whose fix stays inside the files the deliverable already changes, and needs no new decision, is fixed in the same correction as one commit of its own, checked by `tools\/check-fold-scope\.ts`; the rest go into one follow-up issue or nowhere\./);
+  assert.match(shared, /the budget is unchanged, and the one re-review covers the fold commit too/);
+  assert.match(shared, /A proposed improvement is taken only if[^\n]*A fold-in meets this rule\./);
+});
+test('S53.7 next triages a fold-in ahead of non-blocking and checks its scope before the push; fix names the same rule', () => {
+  const foldIn = next.indexOf('**A fold-in**'), nonBlocking = next.indexOf('**Non-blocking but not a fold-in');
+  assert.ok(foldIn > 0 && nonBlocking > foldIn);
+  assert.match(next, /Before the push, run `node tools\/check-fold-scope\.ts --repo-root \. --reviewed <reviewed sha> --fold <fold commit>`/);
+  assert.match(next, /`Outside` \(exit 1\)[^\n]*move those findings to the follow-up issue/);
+  assert.match(fix, /is a fold-in[^\n]*`node tools\/check-fold-scope\.ts/);
+});

@@ -111,8 +111,9 @@ Entry point: <the command run and its result, or not run and why>
 2. If a check failed, read its log (`gh run view --log-failed`), fix it, push, and wait again.
 3. Read the review threads (`gh api graphql` on `pullRequest.reviewThreads`, paginated; fields `id isResolved isOutdated path line comments`). The review budget (`AGENTS.shared.md` § *Review budget*) holds here: the first review round is triaged in full and its fixes go out as one consolidated push; every later thread — including those a review action posts again on the new head — is a re-review, acted on only for a new `BLOCKING` defect with evidence. For each unresolved thread:
    - **A real defect** (`BLOCKING`) — fix it with the round's other fixes, push once, wait for CI, then resolve the thread (`resolveReviewThread`).
+   - **A fold-in** — `NON-BLOCKING`, with evidence, its fix inside the files this slice already changes and needing no new decision — fix it in the same correction, as one commit of its own holding every fold-in. Before the push, run `node tools/check-fold-scope.ts --repo-root . --reviewed <reviewed sha> --fold <fold commit>`: `Within` (exit 0) pushes; `Outside` (exit 1) names paths outside the slice, so take the fixes touching them out of the fold commit, move those findings to the follow-up issue below, and run the check again; `Invalid` (exit 2) means rebuild the fold commit on top of the reviewed revision. Resolve the thread once CI passes.
    - **A repeat of a resolved thread** (`DUPLICATE`) — reply with the link to the original and resolve it.
-   - **Non-blocking or speculative** — collect it into one follow-up issue for the pull request, reply with the link, resolve it.
+   - **Non-blocking but not a fold-in, or speculative** — collect it into one follow-up issue for the pull request, reply with the link, resolve it.
    - **Wrong, or already handled** — reply with the evidence (`path:line`) and resolve it.
    - **Real but outside this slice** — open a GitHub issue for it, reply with the link, resolve it.
    - **Needs the user's judgement** (a product decision, not a code question) — leave it open; this is a blocker.
