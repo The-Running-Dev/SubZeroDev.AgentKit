@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { run } from './lib/process.ts';
 import { findExecutable } from './lib/executable.ts';
+import { removePath } from './lib/held-files.ts';
 
 test('fresh dry run and real install work with PowerShell removed from PATH', {
   skip: process.platform !== 'linux' || process.env.AGENTKIT_PROVE_NO_PWSH !== '1',
@@ -34,5 +35,5 @@ test('fresh dry run and real install work with PowerShell removed from PATH', {
     assert.equal(settings.hooks.SessionEnd[0].hooks[0].command, 'node');
     assert.equal(invoke(['--uninstall']).State, 'Uninstalled');
     assert.equal(existsSync(join(home, '.agent-kit-state/installed.json')), false);
-  } finally { rmSync(temp, { recursive: true, force: true }); }
+  } finally { removePath(temp, { Recursive: true, Force: true }); }
 });

@@ -475,7 +475,7 @@ Out of scope: test files (S49); retrying operations other than delete and rename
 caller's handling of an error the helper throws.
 
 ## S49 — No test can delete or rename a file without the held-file retry
-Status: todo
+Status: done
 Delivers: The Windows test flakes from files held for a moment stop for good: every test that
 cleans up goes through the same retry, and a new test that forgets fails at once with the file
 and line.

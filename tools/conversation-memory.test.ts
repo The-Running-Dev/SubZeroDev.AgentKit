@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { conversation } from './conversation.ts';
 import { conversationMemory } from './conversation-memory.ts';
 import { accept, context, createContext, show } from './memorykit.ts';
 import { put, temp } from './lib/fixtures.ts';
 import { run } from './lib/process.ts';
+import { removePath } from './lib/held-files.ts';
 
 // Executable stand-in follows the adapter tests' CLI protocol (JSON, exit codes,
 // operation identity, revisions). Disk persistence lets the actual entry point restart.
@@ -79,7 +80,7 @@ function fixture(realCli?: string) {
   return { base, archive, store, config, env, configFile, fork, result, propose, storing, invoke, ctx, db };
 }
 type Fixture = ReturnType<typeof fixture>;
-function it(name: string, fn: (f: Fixture) => void) { test(name, () => { const f = fixture(); try { fn(f); } finally { rmSync(f.base, { recursive: true, force: true }); } }); }
+function it(name: string, fn: (f: Fixture) => void) { test(name, () => { const f = fixture(); try { fn(f); } finally { removePath(f.base, { Recursive: true, Force: true }); } }); }
 
 it('MEM cleanup: CLI retries transient lock errors, preserves replay and reports permanent failures', f => {
   const attempts = join(f.base, 'cleanup-attempts');
@@ -124,7 +125,7 @@ syncBuiltinESMExports();
     const blocked = invoke(code, 0);
     assert.equal(JSON.parse(blocked.stdout).code, 'ArchiveLocked');
     assert.ok(existsSync(lock));
-    rmSync(lock, { recursive: true });
+    removePath(lock, { Recursive: true });
   }
   assert.equal(f.invoke(f.propose).value.State, 'Proposed');
   assert.deepEqual(readFileSync(review), before);
@@ -180,7 +181,7 @@ syncBuiltinESMExports();
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
       }
     }
-    rmSync(f.base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    removePath(f.base, { Recursive: true, Force: true });
   }
 });
 
@@ -245,7 +246,7 @@ it('MEM-1/2: rejects paraphrases marked source, secrets, missing attribution and
   f.invoke(f.propose);
   for (const selected of [['decision', 'missing'], ['credential'], ['unknown']]) assert.equal(f.invoke(f.storing(selected)).value.code, 'IneligibleProposal');
   assert.equal(existsSync(join(f.store, 'db.json')), false);
-  const source = join(f.archive, f.result.Sources[0].path); rmSync(source);
+  const source = join(f.archive, f.result.Sources[0].path); removePath(source);
   const missing = f.invoke({ ...f.propose, reviewId: 'missing-source' });
   assert.equal(missing.value.proposals[0].eligible, false); assert.match(missing.value.proposals[0].warnings.join('\n'), /Missing source file/);
   assert.equal(f.invoke(f.storing()).value.code, 'IneligibleProposal');
@@ -316,9 +317,9 @@ it('MEM-1/4: review immutability, branch revision, pending writes and archive lo
   assert.equal(f.invoke(changed).value.code, 'ReviewConflict');
   put(f.archive, '.conversation-lock/owner.json', '{"pid":0}');
   assert.equal(f.invoke(f.storing()).value.code, 'ArchiveLocked');
-  rmSync(join(f.archive, '.conversation-lock'), { recursive: true });
+  removePath(join(f.archive, '.conversation-lock'), { Recursive: true });
   put(f.archive, '.conversation-pending.json', '{}'); assert.equal(f.invoke(f.storing()).value.code, 'IncompleteWrite');
-  rmSync(join(f.archive, '.conversation-pending.json'));
+  removePath(join(f.archive, '.conversation-pending.json'));
   conversation(f.archive, { schemaVersion: 1, action: 'attach', branchId: 'synthetic', operationId: 'later', expectedRevision: 1, handoff: [f.fork.handoff[0]] });
   assert.equal(f.invoke(f.storing()).value.code, 'RevisionConflict');
   assert.equal(existsSync(join(f.store, 'db.json')), false);
@@ -349,5 +350,5 @@ test('MEM-6: real MemoryKit CLI runs the extraction entry point with isolated ca
     assert.equal(show(f.ctx, decision.id).Memory.state, 'superseded');
     assert.equal(context(f.ctx).State, 'Empty');
     assert.equal(f.invoke({ ...f.storing(['fix']), reviewId: 'real-correction' }).code, 0);
-  } finally { rmSync(f.base, { recursive: true, force: true }); }
+  } finally { removePath(f.base, { Recursive: true, Force: true }); }
 });

@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { conversation } from './conversation.ts';
 import { temp, put } from './lib/fixtures.ts';
 import { run } from './lib/process.ts';
+import { removePath } from './lib/held-files.ts';
 
 // Faults occur at the filesystem boundary in separate CLI processes. Everything
 // else, including pending plans, receipts and retry delays, uses production code.
@@ -36,7 +37,7 @@ fs[method] = function(...args) {
 syncBuiltinESMExports();
 `);
   const invoke = (tool: string, input: unknown, method: string, target: string, count = 2, code = 'EPERM') => {
-    rmSync(log, { force: true });
+    removePath(log, { Force: true });
     const requestFile = put(root, 'request.json', JSON.stringify(input));
     return run(process.execPath, ['--require', preload, resolve('tools', tool), '--archive-root', root, '--request-file', requestFile], {
       timeout: 20000, env: { ...process.env, FAULT_METHOD: method, FAULT_TARGET: target, FAULT_COUNT: String(count), FAULT_CODE: code, FAULT_LOG: log },
@@ -71,7 +72,7 @@ test('host CLI retries lock cleanup through prepare, dispatch, record and replay
     assert.ok(heldUntilDeadline(f.attempts()), String(f.attempts()));
     assert.equal(JSON.parse(readFileSync(join(f.root, 'Journal/raw/conversation-synthetic/open.host-operation.json'), 'utf8')).state, 'success');
     assert.ok(existsSync(join(f.root, '.conversation-lock')));
-  } finally { rmSync(f.root, { recursive: true, force: true }); }
+  } finally { removePath(f.root, { Recursive: true, Force: true }); }
 });
 
 test('portable CLI retries rename, preserves target and pending plan on exhaustion, and recovers the exact request', () => {
@@ -92,7 +93,7 @@ test('portable CLI retries rename, preserves target and pending plan on exhausti
     assert.equal(existsSync(join(f.root, '.conversation-pending.json')), false);
     const replay = f.invoke('conversation.ts', attach, 'renameSync', target.replaceAll('/', sep));
     assert.equal(replay.code, 0, replay.stderr); assert.equal(JSON.parse(replay.stdout).Revision, 2);
-  } finally { rmSync(f.root, { recursive: true, force: true }); }
+  } finally { removePath(f.root, { Recursive: true, Force: true }); }
 });
 
 test('atomic rename fails immediately for non-transient errors and never deletes the destination', () => {
@@ -103,7 +104,7 @@ test('atomic rename fails immediately for non-transient errors and never deletes
     const result = run(process.execPath, ['--require', f.preload, driver], { env: { ...process.env, FAULT_METHOD: 'renameSync', FAULT_TARGET: 'target.txt', FAULT_COUNT: '99', FAULT_CODE: 'EIO', FAULT_LOG: f.log } });
     assert.notEqual(result.code, 0); assert.equal(f.attempts(), 1);
     assert.equal(readFileSync(destination, 'utf8'), 'Original synthetic bytes');
-  } finally { rmSync(f.root, { recursive: true, force: true }); }
+  } finally { removePath(f.root, { Recursive: true, Force: true }); }
 });
 
 test('Windows atomic replacement survives a real destination handle without delete sharing', { skip: process.platform !== 'win32' }, async () => {
@@ -112,7 +113,7 @@ test('Windows atomic replacement survives a real destination handle without dele
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 const rename = fs.renameSync;
-fs.renameSync = (...args) => { try { return rename(...args); } catch (error) { fs.writeFileSync(${JSON.stringify(release)}, error.code); throw error; } };
+fs.renameSync = (...args) => { try { return rename(...args); } catch (error) { fs.writeFileSync(${JSON.stringify(release)}, error.code); throw error; } }; // held-files: direct — the fault-injection preload wraps the real rename it reports on
 syncBuiltinESMExports();
 const { atomic } = await import(${JSON.stringify(pathToFileURL(resolve('tools/conversation.ts')).href)});
 atomic(${JSON.stringify(destination)}, Buffer.from('Replacement'));
@@ -140,6 +141,6 @@ atomic(${JSON.stringify(destination)}, Buffer.from('Replacement'));
     assert.equal(readFileSync(destination, 'utf8'), 'Replacement');
   } finally {
     holder.kill(); await exited;
-    rmSync(root, { recursive: true, force: true });
+    removePath(root, { Recursive: true, Force: true });
   }
 });

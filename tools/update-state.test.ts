@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, rmSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getSkill, readState, updatePolicy } from './get-agentkit-skill.ts';
 import { put, temp } from './lib/fixtures.ts';
 import { run } from './lib/process.ts';
 import type { ProcessResult } from './lib/process.ts';
+import { removePath } from './lib/held-files.ts';
 
 const entry = fileURLToPath(new URL('./get-agentkit-skill.ts', import.meta.url));
 const commands = [
@@ -31,7 +32,7 @@ function refused(result: ProcessResult, path: string, problem: RegExp) {
 
 for (const command of commands) {
   test(`${command.name}: malformed JSON is refused without changing its bytes or disclosing it`, t => {
-    const home = temp(); t.after(() => rmSync(home, { recursive: true, force: true }));
+    const home = temp(); t.after(() => removePath(home, { Recursive: true, Force: true }));
     const path = put(home, `.agent-kit-state/${command.file}`, `{"private":"${secret}",\r\n`);
     const before = readFileSync(path);
     refused(invoke(home, command.args), path, /not valid JSON.*Back up and fix it, or move it aside/);
@@ -39,7 +40,7 @@ for (const command of commands) {
   });
 
   test(`${command.name}: every non-object JSON shape is refused and left byte-identical`, t => {
-    const home = temp(); t.after(() => rmSync(home, { recursive: true, force: true }));
+    const home = temp(); t.after(() => removePath(home, { Recursive: true, Force: true }));
     for (const text of ['null', '[]', `["${secret}"]`, `"${secret}"`, '42', 'true', 'false']) {
       const path = put(home, `.agent-kit-state/${command.file}`, ` \r\n${text}\r\n`), before = readFileSync(path);
       refused(invoke(home, command.args), path, /does not hold a JSON object.*Back up and fix it, or move it aside/);
@@ -48,7 +49,7 @@ for (const command of commands) {
   });
 
   test(`${command.name}: unreadable existing files are refused even when an existence probe fails`, t => {
-    const home = temp(); t.after(() => rmSync(home, { recursive: true, force: true }));
+    const home = temp(); t.after(() => removePath(home, { Recursive: true, Force: true }));
     const path = put(home, `.agent-kit-state/${command.file}`, ` {"private":"${secret}"}\r\n`), before = readFileSync(path);
     // Inject at the filesystem boundary in a child process: chmod is ineffective
     // under root and differs on Windows. The file and all writes remain real.
@@ -70,7 +71,7 @@ syncBuiltinESMExports();
   });
 
   test(`${command.name}: a missing state file can be initialized`, t => {
-    const home = temp(); t.after(() => rmSync(home, { recursive: true, force: true }));
+    const home = temp(); t.after(() => removePath(home, { Recursive: true, Force: true }));
     const result = invoke(home, command.args);
     assert.equal(result.code, 0, result.stderr); assert.equal(result.stderr, '');
     const saved = JSON.parse(readFileSync(statePath(home, command.file), 'utf8'));
@@ -79,7 +80,7 @@ syncBuiltinESMExports();
   });
 
   test(`${command.name}: valid unrelated settings, including modelProfiles, survive`, t => {
-    const home = temp(); t.after(() => rmSync(home, { recursive: true, force: true }));
+    const home = temp(); t.after(() => removePath(home, { Recursive: true, Force: true }));
     const unrelated = { modelProfiles: { implement: { openai: { effort: 'high' }, anthropic: { model: 'sonnet' } } }, other: { keep: [1, true, null] }, sessions: ['existing-session'] };
     put(home, `.agent-kit-state/${command.file}`, JSON.stringify({ ...unrelated, ...(command.policy ? { autoUpdate: false, updatePolicy: 'off' } : { snoozedUntil: '2000-01-01T00:00:00Z' }) }));
     const otherFile = command.file === 'config.json' ? 'update-check.json' : 'config.json';
@@ -94,7 +95,7 @@ syncBuiltinESMExports();
 }
 
 test('passive skill reading tolerates invalid state without replacing either state file', t => {
-  const home = temp(); t.after(() => rmSync(home, { recursive: true, force: true }));
+  const home = temp(); t.after(() => removePath(home, { Recursive: true, Force: true }));
   const root = join(home, 'kit'); put(root, 'skills/next/SKILL.md', 'Synthetic skill body.');
   put(home, '.agent-kit-state/installed.json', JSON.stringify({ installRoot: root, version: 'abcdef1' }));
   for (const text of [`{"private":"${secret}",`, 'null', '[1, 2]']) {
