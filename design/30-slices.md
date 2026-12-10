@@ -404,6 +404,142 @@ Acceptance:
 Out of scope: deleting the user's old browser profile; measuring claude.ai's sync delay; any
 upload API.
 
+## S47 — Main skips the tests whenever its pull request already tested the same files
+Status: todo
+Delivers: After a pull request merges, the release goes out in minutes even when main moved
+while the pull request was open, as long as the files that land are the ones the pull request
+tested.
+Touches: `.github/workflows/verify.yml` (`checks` job), `tools/reuse-pr-verification.ts`,
+`tools/reuse-pr-verification.test.ts`, the workflow test that reads `verify.yml`, `README.md`'s
+CI section.
+Depends on: none
+Acceptance:
+  - S47.1 On a `pull_request` event, the `checks` job uploads an artifact named
+    `tested-tree-<git rev-parse HEAD^{tree}>`, whose one file holds that SHA and a newline, kept
+    7 days, through `actions/upload-artifact` pinned by commit SHA. On a `push` event the step
+    does not run. A test reading `verify.yml` fails if the event condition, the name or the pin
+    changes.
+  - S47.2 With a fake gh returning one merged pull request, a newest successful `pull_request`
+    run on the head's branch, and an artifact list containing `tested-tree-<pushed tree>`,
+    `reusePrVerification` returns `Verified: true`, `Reason: 'Verified'`, and the run's
+    `RunId` and the pushed `Tree`. It does so when the head's own tree differs from the pushed
+    tree, and when the commit is not a descendant of the head.
+  - S47.3 With the same fake gh and an empty artifact list, the result is `Verified: false`,
+    `Reason: 'TreeNotTested'`, with `RunId` set. An artifact whose name carries a different tree
+    does not count. An artifact marked expired does count.
+  - S47.4 `NoPullRequest`, `SeveralPullRequests`, `VerifyNotSucceeded` and `GhFailed` behave as
+    S45.2 states, and a failed artifact read gives `GhFailed`. `TreeDiffers` and `BaseNotInHead`
+    no longer exist in `ReuseReason`, and no read of the head's tree, of ancestry or of other
+    pull requests sharing the head remains.
+  - S47.5 The run list asks gh for `databaseId`, and the artifacts are read through
+    `tools/lib/github.ts` from `repos/<repository>/actions/runs/<id>/artifacts` filtered by name.
+  - S47.6 After this slice merges, the pull request or its follow-up comment quotes the main
+    verify run for a merge commit whose pull request branch was behind main when its last run
+    started: the `node` matrix was skipped and the workflow concluded `success`. Where no such
+    merge happens within the plan, the comment quotes one where it was skipped and says the
+    behind-main case was not observed.
+Out of scope: skipping anything on pull requests; changing `release.yml`; the `node` job's
+condition, which already reads `verified`.
+
+## S48 — Kit scripts survive a Windows file that is held for a moment
+Status: todo
+Delivers: Someone running kit commands on Windows no longer sees a delete or rename fail because
+an antivirus scan or a closing process held a file for a second; the command waits it out, and a
+real failure still reports the original error.
+Touches: `tools/lib/held-files.ts` (new), `tools/lib/held-files.test.ts` (new),
+`tools/conversation.ts`, `tools/decisions.ts`, `tools/lib/fixtures.ts`, `tools/install-agentkit.ts`,
+`tools/test-runner.ts`, `tools/build-chat-bundle.ts`, `tools/memorykit-benchmark.ts`, and the tests
+of the helpers it replaces.
+Depends on: none
+Acceptance:
+  - S48.1 With a fake clock and sleep, `retryHeld` around an action that throws `EBUSY` twice and
+    then returns returns that value after pauses of 50 and 100 ms. Pauses grow by 50 ms per
+    attempt and stop growing at 500 ms, and the last pause is cut to what is left of the deadline.
+  - S48.2 An action throwing a code outside `HELD_CODES` is called once and its error is thrown
+    as the same object. An action throwing `EPERM` past the deadline (10 000 ms by default,
+    `TimeoutMs` when given) throws the last error as the same object.
+  - S48.3 `renamePath` onto an existing destination that fails with a held code retries the
+    rename only; the destination is never removed by the helper. `removePath` with `Force` on a
+    missing path returns without error.
+  - S48.4 `retryFilesystem` (conversation.ts), `renameWithRetry` and `RENAME_RETRIES`
+    (decisions.ts) no longer exist. `decisions.ts` passes its `WriteFs.sleep` as `Sleep`.
+    `removeTree(path)` takes one parameter and calls `removePath` with `Recursive` and `Force`.
+    The existing tests of conversation cleanup, decision rotation and fixtures pass unchanged
+    apart from those signatures.
+  - S48.5 No non-test `.ts` file under `tools/` other than `held-files.ts` calls `rmSync`,
+    `renameSync`, `unlinkSync`, `rmdirSync`, or `rm`, `rename`, `unlink` or `rmdir` from
+    `node:fs/promises` directly, except on a line that passes it to `retryHeld` or carries
+    `// held-files: direct` and a reason. `findBypasses` reports `File`, `Line` and `Text` for
+    each such call, and a test runs it over every non-test source.
+Out of scope: test files (S49); retrying operations other than delete and rename; changing any
+caller's handling of an error the helper throws.
+
+## S49 — No test can delete or rename a file without the held-file retry
+Status: todo
+Delivers: The Windows test flakes from files held for a moment stop for good: every test that
+cleans up goes through the same retry, and a new test that forgets fails at once with the file
+and line.
+Touches: `tools/lib/held-files.test.ts`, every `tools/**/*.test.ts` with a direct delete or rename.
+Depends on: S48
+Acceptance:
+  - S49.1 The bypass scan from S48.5 runs over every `.ts` file under `tools/`, tests included,
+    and finds none. A fixture text with one direct `rmSync` call, one passed to `retryHeld` and
+    one carrying the marker with a reason makes `findBypasses` report only the first, by line.
+  - S49.2 A marker with no reason after it counts as a bypass.
+  - S49.3 The full test suite passes on the CI matrix (Windows, macOS, Ubuntu; Node 22.18, 24
+    and 26) for the slice's head commit.
+Out of scope: rewriting what a test asserts; tests outside `tools/`.
+
+## S50 — Checks in a fresh worktree install their own packages, once
+Status: todo
+Delivers: An agent starting work in a new worktree runs the project's checks and they simply
+work: packages are installed the first time and skipped afterwards, and the check list no longer
+installs them twice.
+Touches: `tools/ensure-packages.ts` (new), `tools/ensure-packages.test.ts` (new),
+`.github/gates.json`, `.github/workflows/verify.yml` (one marker), `README.md` where it lists the
+gates.
+Depends on: none
+Acceptance:
+  - S50.1 With a fake runner, a project whose `node_modules/.agentkit-lock-sha256` holds the
+    lockfile's SHA-256 reports `Current` and runs nothing. A missing or different record runs
+    `npm ci` in that project's folder through `tools/lib/process.ts`, then writes the record and
+    reports `Installed`.
+  - S50.2 When `npm ci` exits non-zero or cannot start, the project reports `Failed` with npm's
+    last output lines, no record is written, `Ok` is false and the CLI exits 1. Projects are
+    handled in the order given.
+  - S50.3 A project with `package.json` and no `package-lock.json` reports `NoLockfile` and runs
+    nothing; one with no `package.json` reports `NoPackages`. Neither fails the run.
+    `npm install` is never run.
+  - S50.4 An unknown option, or a `--project` that is not a folder inside `--repo-root`, exits 2
+    with `USAGE`. With no `--project`, the root alone is handled.
+  - S50.5 `.github/gates.json` has exactly one gate whose command runs `npm ci`: `node / install`,
+    with `local` set to `node tools/ensure-packages.ts --repo-root . --project . --project videos`.
+    The `checks` job's install step no longer carries `# verification: true`. The gates test
+    fails if either changes.
+  - S50.6 In a fresh worktree of this repository with no `node_modules`, running the gate list's
+    `local` commands in order installs both projects and then passes `npm run typecheck`; a
+    second run reports `Current` for both. The pull request quotes both runs.
+Out of scope: changing how `/next` reads gates; other repositories' gate lists; `npm install`
+for a project without a lockfile.
+
+## S51 — The chat-bundle upload finishes inside an agent's command limit
+Status: todo
+Delivers: An agent publishing the chat bundle sees the command finish and print its result,
+instead of being cut off at ten minutes, and is pointed straight at the command that confirms the
+upload later.
+Touches: `tools/publish-chat-bundle.ts`, `tools/publish-chat-bundle.test.ts`, `README.md`'s upload
+section, `skills/` text that states the wait.
+Depends on: none
+Acceptance:
+  - S51.1 `DEFAULT_WAIT_SECONDS` is 480. With a fake clock and no synced copy, a run with no
+    `--wait-seconds` returns `HandedOver` once 480 seconds have passed, not before.
+  - S51.2 `--wait-seconds 900` waits 900 seconds; it is not capped.
+  - S51.3 A `HandedOver` result's `Next` names `node tools/publish-chat-bundle.ts --check` before
+    `--uploaded`.
+  - S51.4 No file in `tools/`, `skills/` or `README.md` states 600 seconds or ten minutes as the
+    upload's default wait.
+Out of scope: measuring claude.ai's sync time; running the upload in the background.
+
 ## Landed
 
 | Slice | Name | Issue | Criteria | Body complete at |
