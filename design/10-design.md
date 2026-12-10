@@ -685,3 +685,216 @@ The typecheck and the other gates then find their packages.
   that deadline.
 - How long claude.ai takes to sync a new version back, and so how often 480 seconds ends in a
   hand-over. Carried over from the last two rounds.
+
+## Round 2026-12-10 — a checked review fold, a declared no-CI merge and a verify that names each change
+
+The scope and the five agreed premises are in `00-brief.md` § *Round 2026-12-10 — small review
+fixes ride in the slice*. The approaches chosen are **the fold rule with a scope check**, **a
+no-CI declaration that is also checked against the repository's required checks**, and **one
+issue line per changed registration plus a structured list** (`90-decisions.md`, 2026-12-10).
+
+### Data model
+
+**Fold-in.** A review finding of the first round, severity `NON-BLOCKING`, that meets three tests:
+
+- it has evidence: a `path:line` and a demonstrated defect, however small, not a preference;
+- its fix changes only files the deliverable's diff already changes at the reviewed revision;
+- its fix needs no new design decision, so nothing would be appended to `90-decisions.md` for it.
+
+A finding that fails any test is handled as today: one follow-up issue, or nowhere. `SPECULATIVE`
+and `DUPLICATE` findings are never folded. A fold-in's status in a review ledger is `resolved`, as
+for a `BLOCKING` finding that was fixed.
+
+**Fold commit.** The folded fixes of one correction, as one commit of their own, after the
+`BLOCKING` fixes. It is the last commit before the correction's one push.
+A correction with no fold-ins has no fold commit.
+
+**Slice files.** The paths the deliverable's diff changes at the reviewed revision: the diff from
+the merge base of the default branch and the reviewed revision, to the reviewed revision, with
+renames counted as a deletion and an addition. A fold commit is within scope when every path it
+changes is a slice file. A new file is never a slice file unless the slice itself added it.
+
+**No-checks declaration.** A JSON file on the repository's default branch saying the repository
+runs no CI on pull requests, with a one-line reason. Only the copy at the default branch's tip
+counts, so a pull request cannot add one for itself. The kit never writes it; a person decides a
+repository has no CI.
+
+**Confirmed no checks.** A pull request may merge without checks only when every one of these
+holds at the moment of merging:
+
+- `gh pr checks` reported no checks for it;
+- the pull request's base is the default branch;
+- the default branch's tip carries a valid declaration;
+- neither the head nor the default branch's tip has a file under `.github/workflows/`;
+- the head's status rollup is empty: no check run and no commit status, in any state;
+- the default branch requires no status checks: its classic protection has none, and its active
+  rules include no required-status-checks or required-workflows rule.
+
+Each read must give a definite answer. GitHub answers some of them with a refusal instead of data,
+and two of those answers are definite. "Branch not protected" means no classic protection. The
+private-repository plan message, "Upgrade to GitHub Pro or make this repository public", means the
+feature cannot be configured on this repository at all, so nothing can be required through it.
+SubZeroDev.Settings answers both protection reads that way (checked 2026-12-10). Any other refusal,
+including a missing admin permission, is not definite, and the merge refuses.
+
+**Changed registration.** A registration in the install manifest that is not what AgentKit wrote,
+by the same test verify uses today. Each carries one reason, the first that applies:
+
+| Reason | Meaning |
+|---|---|
+| `OtherRoot` | The manifest records it for a different kit root |
+| `Missing` | Nothing is at its path |
+| `ReplacedByLink` | AgentKit wrote a folder, and a link or junction is there |
+| `Retargeted` | AgentKit wrote a link, and it points somewhere else |
+| `Replaced` | Something of another kind is there: a file, or a folder where a link was written |
+| `Edited` | AgentKit's folder is there, with files added, removed or changed |
+| `Unreadable` | Reading it failed; the error is kept |
+
+A link's **target** is where it resolves. Its **repository** is the nearest folder at or above the
+target that holds a `.git` entry, or nothing. `Edited` names the files that differ. A replacement
+whose files match AgentKit's byte for byte is still changed: its owner can change it later.
+
+### Module boundaries
+
+```
+/next step 5 (triage) ──► tools/check-fold-scope.ts ──► tools/lib/process.ts ──► git
+/fix review step      ──┘
+
+tools/merge-pull-request.ts ── NoChecksConfigured ──► confirmNoChecks ──► tools/lib/github.ts ──► gh
+tools/lib/github.ts: two more failure classes from gh's wording
+
+setup.ts --verify ──► tools/install-agentkit.ts (verify) ──► describeChange ──► node:fs
+```
+
+- **`AGENTS.shared.md` § *Review budget*** owns the fold rule. `skills/next/SKILL.md`'s triage
+  step and `skills/fix/SKILL.md`'s review step apply it and name the check. Nothing else changes in
+  either command.
+- **`tools/check-fold-scope.ts`** owns the scope test. It reads git only, through
+  `tools/lib/process.ts`, and writes nothing. It knows nothing of reviews or findings; it compares
+  two path sets.
+- **`tools/merge-pull-request.ts`** owns the no-checks confirmation. It is reached only from the
+  `NoChecksConfigured` refusal. Every other path through the merge script is unchanged.
+  `tools/wait-pull-request-check.ts` is unchanged and still reports `NoChecksConfigured`.
+- **`tools/lib/github.ts`** stays the one place that reads gh's wording. It learns two classes:
+  the plan message and "Branch not protected". The merge script maps them to "nothing required";
+  every other caller treats them as it treats any failure.
+- **`tools/install-agentkit.ts`** owns the change description. `owned` stays the test of whether a
+  registration is AgentKit's; the description runs only on a registration that fails it, and never
+  writes.
+
+### Control flow
+
+**A review correction.**
+
+1. Triage the first review round as today. Mark each `NON-BLOCKING` finding that passes the three
+   tests as a fold-in.
+2. Fix the `BLOCKING` findings and commit as usual.
+3. Fix the fold-ins and commit them as one fold commit.
+4. Run the scope check with the reviewed revision and the fold commit. `Within` lets the
+   correction be pushed. `Outside` names the paths: move the findings whose fixes touch them to the
+   follow-up issue, take those fixes out of the fold commit, and run the check again.
+5. Push once, wait for CI, reply on each fixed thread with the commit and resolve it, as for a
+   `BLOCKING` fix.
+6. The re-review covers the `BLOCKING` fixes and the fold commit alike. A new evidenced defect a
+   fold-in caused is a re-review finding like any other.
+
+**The scope check.** Resolve the default branch's remote ref, the reviewed revision and the fold
+commit. Refuse unless the fold commit has exactly one parent and the reviewed revision is its
+ancestor. Read the slice files and the fold commit's own paths, renames split, and report the fold
+paths that are not slice files.
+
+**A merge with no checks.**
+
+1. The merge script runs as today until the check wait answers `NoChecksConfigured`.
+2. Read the pull request's base and the repository's default branch. A different base refuses.
+3. Read the declaration at the default branch's tip. Missing or invalid refuses.
+4. List `.github/workflows/` at the head and at the default branch's tip. Any workflow file
+   refuses.
+5. Read the head's status rollup. Any entry refuses.
+6. Read the default branch's classic protection, then its active rules. A required check, a
+   required workflow, or an answer that is not definite refuses.
+7. Continue as today: unresolved threads, the head check again, then `gh pr merge` with
+   `--match-head-commit`. The result says the merge had no checks and why.
+
+A refusal at steps 2–6 keeps today's refusal name, `NoChecksConfigured`, and its detail names the
+step that failed, so a caller that handled it before handles it the same way.
+
+**A verify run.** For each host, each registration that fails `owned` is described: reason,
+target, repository and differing files. Each becomes one issue line, and all of them form the
+result's list. Health is `Unhealthy` exactly when it was before.
+
+### Distribution
+
+- The fold rule ships in `AGENTS.shared.md`, which every kit repository reads, and in the `/next`
+  and `/fix` skills. `tools/check-fold-scope.ts` ships in the kit like every other script.
+- The no-checks path ships in the merge script, so it reaches every repository at the next install.
+  It does nothing in a repository without a declaration.
+- SubZeroDev.Settings gets its declaration through one pull request. The merge script cannot merge
+  that pull request, because the declaration is not yet on the default branch, so the user merges
+  it by hand. Its later pull requests merge through the script.
+- The verify change reaches every machine with the next install. Its JSON gains a field; no field
+  is removed.
+
+### Failure modes
+
+- **A fold-in touches another file.** The scope check names it, and the finding goes to the
+  follow-up issue. The cost is one more check run, locally.
+- **A fold-in is wrong.** The re-review sees it with the rest of the correction. A new evidenced
+  `BLOCKING` defect after the re-review ends the slice `BLOCKED`, as today.
+- **An agent skips the check.** Nothing in CI catches it. The re-review reads the fold commit, and
+  the pull request lists the folded findings, so a stray file is visible to the reviewer.
+- **The declaration is wrong**, and the repository does have CI. A workflow file or a reported
+  status refuses the merge. A check that only an outside service runs, with nothing required and
+  nothing reported yet, is not caught: the declaration said there would be none.
+- **GitHub changes its wording.** An unrecognised refusal is not definite, so the merge refuses.
+  The cost is a hand merge until the wording is updated.
+- **The token lacks admin rights.** The classic-protection read is refused for a reason that is not
+  definite, and the merge refuses.
+- **A link's target does not exist.** The reason is still `ReplacedByLink` or `Retargeted`; the
+  target is reported as the link reads, and the repository is empty.
+- **A registration cannot be read** (permissions). It is reported as `Unreadable`, with the error
+  in its issue line, as verify reports other read errors now.
+
+### Concurrency and ordering
+
+- The scope check runs before the correction's only push, on local commits, so nothing remote
+  changes under it.
+- The default branch can move during a no-checks merge. The declaration and the rules are read at
+  its tip at that moment; a later commit can only add to them, and `--match-head-commit` still pins
+  the pull request's head.
+- A check can start between the status read and the merge. The head is re-read just before
+  merging, as today, and the declaration has said no check will start. This window is accepted.
+- Verify reads only. Two verify runs, or a verify beside a sync that is changing links, can each
+  see a different moment; neither writes.
+
+### Alternatives considered
+
+- **Rule text only, without a scope check.** Rejected by the user on 2026-12-10: "the slice's own
+  files" would be the agent's judgement with no guard.
+- **One cleanup pull request per plan**, collecting every follow-up at the end. Rejected: fixes
+  wait days, and later slices can move the code they were meant for.
+- **Fold every non-blocking finding.** Rejected: a fix in other files or one needing a decision is
+  new work, and the review budget's improvement rule keeps it out of the slice.
+- **Treat every "no checks reported" as no CI.** Rejected: it cannot be told apart from CI that has
+  not started yet, which is why the script refuses today.
+- **The declaration alone, without reading required checks.** Rejected by the user on 2026-12-10:
+  a repository that requires a check is not one without CI, whatever a file says.
+- **Read the declaration from the pull request's head.** Rejected: a pull request could then grant
+  itself the right to merge unchecked.
+- **A tiny CI workflow in each repository without CI.** Rejected: a workflow to maintain and Actions
+  minutes spent in every such repository, to satisfy a check that tests nothing.
+- **Verify repairs or converts foreign registrations.** Rejected by premise 4: the replacement
+  belongs to someone else, and the Settings sync showed a second owner rewriting the same paths.
+- **Count a byte-equal replacement as AgentKit's.** Rejected by premise 5: its owner can change it
+  at any time.
+- **A `--details` flag on verify.** Rejected: the count without names was the problem; a flag that
+  has to be known about does not fix it.
+
+### Open questions
+
+- Whether GitHub's plan message and "Branch not protected" wording stay stable. A change refuses
+  the merge, which is safe.
+- Whether a check that only an outside service reports, never required, should block a declared
+  no-CI repository. The design does not wait for one.
+- Whether folded findings change how often a re-review finds a new defect. The review budget makes
+  any such defect visible, not prevented.
