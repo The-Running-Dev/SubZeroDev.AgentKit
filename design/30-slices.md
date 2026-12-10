@@ -540,6 +540,125 @@ Acceptance:
     upload's default wait.
 Out of scope: measuring claude.ai's sync time; running the upload in the background.
 
+## S52 — A repository that says it has no CI merges through the guarded script
+Status: todo
+Delivers: A developer whose repository deliberately runs no CI can let the agent merge its pull
+requests safely, instead of merging each one by hand, while a repository whose CI simply has not
+started is still refused.
+Touches: `tools/lib/github.ts`, `tools/lib/github.test.ts`, `tools/merge-pull-request.ts`,
+`tools/merge-pull-request.test.ts`, `README.md` where it describes the merge script.
+Depends on: none
+Acceptance:
+  - S52.1 `classifyFailure` maps gh stderr containing "Branch not protected" to `NotProtected`, and
+    stderr containing "Upgrade to GitHub Pro or make this repository public" to
+    `PlanUnavailable`, each case-insensitively, including when the same text carries "HTTP 404"
+    or "HTTP 403". Every earlier wording still maps as before.
+  - S52.2 With a fake gh, a pull request whose check wait reports `NoChecksConfigured`, whose base
+    is the default branch, with `.github/agentkit-no-checks.json` at the default branch's tip
+    holding `{"checks":"none","reason":"r"}`, no `.github/workflows/` at the head or that tip, an
+    empty status rollup on the head, protection answering `NotProtected` and branch rules
+    answering `PlanUnavailable`, ends `Merged` with `Unchecked: true` and `UncheckedReason: "r"`,
+    and `gh pr merge` gets `--match-head-commit <head>`. With `--dry-run` it ends `WouldMerge`,
+    also `Unchecked: true`.
+  - S52.3 Starting from S52.2's fake, each of these alone ends `NotEvaluated`,
+    `Refusal: 'NoChecksConfigured'`, exit 2, `gh pr merge` never called, and `Detail` naming the
+    step: a base other than the default branch (`Base`); the declaration missing, unparseable,
+    with a third key, `checks` other than `"none"` or an empty `reason` (`Declaration`); a file
+    under `.github/workflows/` at the head, or at the default branch's tip (`Workflows`); one check
+    run or one commit status of any state on the head (`Statuses`); protection listing a required
+    context, or answering any failure other than `NotProtected` or `PlanUnavailable`
+    (`Protection`); a branch rule of type `required_status_checks` or `workflows`, or any failure
+    other than `PlanUnavailable` (`Rules`).
+  - S52.4 The declaration is read at the default branch's tip, never at the head: a fake whose
+    head carries a valid declaration and whose default branch does not ends `NotEvaluated` at
+    `Declaration`.
+  - S52.5 A pull request with passing checks, failing checks or pending checks gives exactly the
+    result it gave before this slice, with `Unchecked: false`; `confirmNoChecks` is not called.
+  - S52.6 Every gh call goes through `tools/lib/github.ts`; the adapter's bypass scan passes.
+  - S52.7 The merge script's CLI, run with `--dry-run` on this slice's own pull request once its
+    checks pass, ends `WouldMerge` with `Unchecked: false`; the pull request quotes the output.
+    The refusing path against a real repository is S55.2.
+Out of scope: writing a declaration into any repository; changing `tools/wait-pull-request-check.ts`;
+any merge path other than `NoChecksConfigured`.
+
+## S53 — Small evidenced review fixes land in the slice they were found in
+Status: todo
+Delivers: A developer stops getting a follow-up issue and a whole extra pull request for each
+small review finding in code the slice already changed; the fix rides in the slice's one
+correction, and a check stops it spreading to other files.
+Touches: `tools/check-fold-scope.ts` (new), `tools/check-fold-scope.test.ts` (new),
+`AGENTS.shared.md` § *Review budget*, `skills/next/SKILL.md` step 5, `skills/fix/SKILL.md`'s
+review paragraph, `README.md` where it lists the tools.
+Depends on: none
+Acceptance:
+  - S53.1 In a temporary git repository, a default branch, a slice branch changing `a.ts` and
+    `b.ts` reviewed at revision R, and a fold commit on R changing only `a.ts`: the check reports
+    `Within`, `Outside: []`, `SliceFiles: ["a.ts","b.ts"]`, exit 0.
+  - S53.2 The same with the fold commit also changing `c.ts`: `Outside`, `Outside: ["c.ts"]`,
+    exit 1. A fold commit renaming `a.ts` to `d.ts` reports `Outside: ["d.ts"]`.
+  - S53.3 A fold commit that adds a file the slice itself added at R is `Within`.
+  - S53.4 `Invalid`, exit 2, when `--reviewed` or `--fold` does not resolve, when the fold commit
+    is a merge commit, or when R is not an ancestor of the fold commit. A missing required option
+    exits 2 with the usage text.
+  - S53.5 With no `--base`, the base is `origin/HEAD` resolved; with `--base main`, `main`.
+  - S53.6 `AGENTS.shared.md` § *Review budget* states that a `NON-BLOCKING` finding with
+    evidence, whose fix stays inside the files the deliverable already changes and needs no new
+    decision, is fixed in the same correction as one commit of its own, checked by
+    `tools/check-fold-scope.ts`, and that the budget and re-review are unchanged. The shared
+    contract test passes, and the installed-copy check sees the same text.
+  - S53.7 `skills/next/SKILL.md` step 5 triage lists the fold-in case ahead of the non-blocking
+    case, and the correction step runs the check before its push and moves any `Outside`
+    finding to the follow-up issue. `skills/fix/SKILL.md` names the same rule.
+Out of scope: changing the budget's size, the review ledger's statuses, or how `BLOCKING`
+findings are fixed.
+
+## S54 — Verify names each registration that changed and why
+Status: todo
+Delivers: A developer whose install check reports changes sees exactly which registrations
+changed, how, and which repository now owns a replaced one, so the cause is found from the
+report instead of by searching.
+Touches: `tools/install-agentkit.ts`, `tools/install-agentkit.test.ts`, `README.md` where it
+shows the verify output.
+Depends on: none
+Acceptance:
+  - S54.1 After a healthy install, verify reports `OK` and `Changed: []`.
+  - S54.2 With one installed skill file overwritten, verify reports `Unhealthy`, one `Changed`
+    entry with `Reason: 'Edited'` and `Files` naming that file, and one issue line beginning
+    `<host>: <path> changed outside AgentKit:` that names the file. The file is left as written.
+  - S54.3 With an installed skill folder replaced by a junction (a symlink where junctions are
+    unavailable) to a folder inside a temporary git repository, the entry is `ReplacedByLink`,
+    `Target` is that folder and `Repository` the repository's root, and the issue line names
+    both. Byte-equal contents do not change the result.
+  - S54.4 A deleted registration is `Missing`; a link registration pointing elsewhere is
+    `Retargeted` with its new target; a file where a folder was written is `Replaced`; a manifest
+    entry for another kit root is `OtherRoot`. A link to a folder outside any git repository has
+    `Repository: ''` and no repository clause.
+  - S54.5 With three changed registrations on one host, there are exactly three issue lines for
+    that host and three `Changed` entries, in manifest order; the per-host count line is gone.
+  - S54.6 Verify writes nothing in any of S54.2–S54.5: a snapshot before and after is equal.
+  - S54.7 `node setup.ts --verify` on this machine prints its result; the pull request quotes it.
+Out of scope: repairing, converting or removing a changed registration; changing install,
+update or uninstall.
+
+## S55 — SubZeroDev.Settings declares that it has no CI
+Status: todo
+Delivers: The developer's settings repository becomes the first to use the declared no-CI merge,
+so its sync fixes merge through the guarded script from then on.
+Touches: `.github/agentkit-no-checks.json` in SubZeroDev.Settings (new); nothing in this
+repository.
+Depends on: S52
+Acceptance:
+  - S55.1 A non-draft pull request in SubZeroDev.Settings adds only
+    `.github/agentkit-no-checks.json` holding `{"checks":"none","reason":"<one line>"}`, the reason
+    saying the repository holds synced settings and runs no CI.
+  - S55.2 The guarded merge script, run on that pull request, refuses at `Declaration`, since the
+    declaration is not yet on the default branch; the report quotes the refusal and asks the user
+    to merge it by hand.
+  - S55.3 After the user merges it, the merge script run with `--dry-run` on the next Settings
+    pull request, or `confirmNoChecks` against its default branch when none is open, confirms no
+    checks; the report quotes it.
+Out of scope: changing any Settings script; adding CI to Settings; any other repository.
+
 ## Landed
 
 | Slice | Name | Issue | Criteria | Body complete at |
