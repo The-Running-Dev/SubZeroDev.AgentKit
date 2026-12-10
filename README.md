@@ -130,7 +130,7 @@ node "<kit-root>/setup.ts" --uninstall
 node "<kit-root>/setup.ts" --uninstall --force
 ```
 
-`--prefix ak-` installs names such as `$ak-next` and `$ak-next-routed`. Foreign or edited registrations are preserved and reported as collisions. Uninstall removes only unchanged owned registrations, pointers and hooks; adding `--force` also removes the validated checkout. Verify is read-only. Dry runs make no checkout or host changes; the initial bootstrap clone itself is a write.
+`--prefix ak-` installs names such as `$ak-next` and `$ak-next-routed`. Foreign or edited registrations are preserved and reported as collisions. Uninstall removes only unchanged owned registrations, pointers and hooks; adding `--force` also removes the validated checkout. Verify is read-only. It names each registration changed outside AgentKit and how, one issue line each and in its `Changed` list: missing, files that differ, replaced by a link (with where the link points and the git repository holding that folder), retargeted, replaced, or recorded for another kit root. Dry runs make no checkout or host changes; the initial bootstrap clone itself is a write.
 
 Project memory through [MemoryKit](https://github.com/The-Running-Dev/SubZeroDev.MemoryKit) is opt-in. Create a store with MemoryKit's CLI (`node "<memorykit>/dist/cli/main.js" init "<store>"`), then name both:
 
