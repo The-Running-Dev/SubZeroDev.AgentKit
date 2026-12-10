@@ -83,6 +83,7 @@ surface is `git show v2026.09.24:design/20-contract.md`.
 | `test-gates-cache.ts` | `[--repo-root --write --gates-json]` | Returns a committed `.github/gates.json` as `Committed` (`Invalid` when malformed), and refuses `--write` beside it; otherwise reads or writes `.claude/gates.json`, keyed to a hash of the files that decide the gate list |
 | `test-verify-report.ts` | `[--path --quiet]` | Validates `.claude/verify-report.json` |
 | `test-review-ledger.ts` | `--path`, `[--quiet]` | `State` COMPLETE / READY_FOR_EXECUTION / BLOCKED / ACCEPTED_RISK / CANCELLED / CORRECTING / VERIFYING / Invalid / NotEvaluated with `Reviews`, `Corrections`, `NextReview`, `OpenBlocking`, `Problems`; read-only; exit 0 / 1 (Invalid) / 2 (NotEvaluated) |
+| `check-fold-scope.ts` | `--repo-root`, `--reviewed`, `--fold`, `[--base]` | `State` Within / Outside / Invalid with `Reviewed`, `Fold`, `Base`, `SliceFiles`, `FoldFiles`, `Outside`; exit 0 / 1 / 2. A fold commit is `Within` only when every path it changes is one the deliverable changes between `--base` and the reviewed revision |
 | `test-no-attribution.ts` | `--base-sha`, `--head-sha` | `RESULT=PASSED` or `FAILED` naming the commits |
 | `ensure-project-files.ts` | `[--repo-root --design (repeatable) --pointer --hook --kit-root --quiet]` | `Design`, `Pointer` and `Hook` entries with `Status` Created / Present / Inserted / Occupied / Ambiguous / Skipped, and `Written`; creates what is missing, never overwrites |
 | `new-design-docs.ts` | `[--target-repo --kit-root --force --quiet]` | Seeds `design/` from `templates/design/` |
@@ -722,6 +723,9 @@ checks reported, or verify's changed-registration issue, this section wins.
   `tools/merge-pull-request.ts`.
 - **Only two refusals are read as "nothing required"**: `NotProtected` and `PlanUnavailable`.
   Every other failure of a confirmation read refuses. Maintained by `confirmNoChecks`.
+- **A workflows read counts as an absent folder only on GitHub's plain "Not Found"**; a 404 saying
+  "No commit found for the ref" refuses. **A rules read returning 100 or more rules refuses**, since
+  the list is not paged. Maintained by `confirmNoChecks` (#610, from its review).
 - **Only `tools/lib/github.ts` reads gh's wording.** Unchanged; its test still scans for bypasses.
 - **The kit never writes `.github/agentkit-no-checks.json`.** Maintained by its absence from every
   writer.
@@ -820,9 +824,12 @@ export interface ChangedRegistration {
   Error: string;         // Unreadable: the error text; '' otherwise
 }
 export function describeChange(entry: Registration, root: string): ChangedRegistration;
+export function changeIssue(change: ChangedRegistration): string;   // the issue line below
 ```
 
 - The verify result gains `Changed: ChangedRegistration[]`, in manifest order.
+- A link registration that still points at the written target fails `owned` only when its
+  manifest entry has no target; `describeChange` reports it `Retargeted` (#614).
 - Each changed registration adds one `Issues` line, replacing the per-host count line:
   `<host>: <path> changed outside AgentKit: <reason words>.` The reason words are "it belongs to
   another kit root", "it is missing", "replaced by a link to <target>", "the link now points to

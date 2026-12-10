@@ -641,7 +641,7 @@ Out of scope: repairing, converting or removing a changed registration; changing
 update or uninstall.
 
 ## S55 — SubZeroDev.Settings declares that it has no CI
-Status: todo
+Status: done
 Delivers: The developer's settings repository becomes the first to use the declared no-CI merge,
 so its sync fixes merge through the guarded script from then on.
 Touches: `.github/agentkit-no-checks.json` in SubZeroDev.Settings (new); nothing in this
