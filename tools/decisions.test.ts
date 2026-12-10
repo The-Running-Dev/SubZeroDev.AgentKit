@@ -158,7 +158,7 @@ test('S38.5 a never-rotated log is rotated by the first append that follows /nex
 
 const busy = (code: string) => Object.assign(new Error(`${code}: resource busy`), { code });
 function recordingFs(root: string, failures: (to: string, attempt: number) => Error | null) {
-  const log: string[] = []; const attempts = new Map<string, number>();
+  const log: string[] = []; const attempts = new Map<string, number>(); let clock = 0;
   const rel = (p: string) => p.slice(root.length + 1).replaceAll('\\', '/');
   const fs: WriteFs = {
     mkdirSync: () => undefined,
@@ -170,7 +170,8 @@ function recordingFs(root: string, failures: (to: string, attempt: number) => Er
       if (error) throw error;
     },
     rmSync: (path) => { log.push(`rm ${rel(path)}`); },
-    sleep: (ms) => { log.push(`sleep ${ms}`); },
+    sleep: (ms) => { log.push(`sleep ${ms}`); clock += ms; },
+    now: () => clock,
   };
   return { fs, log };
 }
@@ -182,7 +183,7 @@ test('#559 a rename Windows refuses for a moment is retried, then succeeds', () 
   assert.equal(result.State, 'Rotated');
   assert.deepEqual(log.filter(l => !l.startsWith('write')), [
     'rename design/decisions/2026-01-01.md',
-    'rename design/decisions/2026-01-03.md failed', 'sleep 100', 'rename design/decisions/2026-01-03.md failed', 'sleep 200',
+    'rename design/decisions/2026-01-03.md failed', 'sleep 50', 'rename design/decisions/2026-01-03.md failed', 'sleep 100',
     'rename design/decisions/2026-01-03.md', `rename ${LIVE_PATH}`,
   ]);
 });
@@ -193,7 +194,8 @@ test('#559 a rename that keeps failing removes the unrenamed temporary files and
   assert.throws(() => rotateRepository(root, 2500, fs), (e: Error) =>
     /^Could not write the rotation: EBUSY: resource busy\. 1 of 3 files were already replaced \(design\/decisions\/2026-01-01\.md\)/.test(e.message)
     && e.message.includes('refuses as Duplicated'));
-  assert.equal(log.filter(l => l === 'rename design/decisions/2026-01-03.md failed').length, 6);
+  // Pauses of 50 to 500 ms, then 500 ms until the 10-second deadline: 26 attempts in all.
+  assert.equal(log.filter(l => l === 'rename design/decisions/2026-01-03.md failed').length, 26);
   assert.deepEqual(log.filter(l => l.startsWith('rm')), ['rm design/decisions/2026-01-03.md.rotate-tmp', `rm ${LIVE_PATH}.rotate-tmp`]);
 });
 

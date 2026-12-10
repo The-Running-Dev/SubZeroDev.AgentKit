@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { removePath, renamePath } from './lib/held-files.ts';
 import { parseOptions, requiredOption } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
 
@@ -115,20 +116,9 @@ export function inside(root: string, path: string): string {
 }
 const bytesAt = (path: string) => existsSync(path) ? readFileSync(path) : null;
 const hashAt = (path: string) => { const b = bytesAt(path); return b === null ? null : digest(b); };
-function retryFilesystem(action: () => void, codes: readonly string[]) {
-  // Initial attempt plus ten retries, at most 5.5 seconds of backoff. Node 22's
-  // native rmSync retry does not cover every Windows directory-handle failure.
-  for (let attempt = 0; ; attempt++) {
-    try { action(); return; }
-    catch (error) {
-      if (attempt >= 10 || !codes.includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100 * (attempt + 1));
-    }
-  }
-}
 // Call only after acquiring this lock; never remove another writer's lock.
 export function releaseConversationLock(lock: string) {
-  retryFilesystem(() => rmSync(lock, { recursive: true }), ['EBUSY', 'EMFILE', 'ENFILE', 'ENOTEMPTY', 'EPERM']);
+  removePath(lock, { Recursive: true });
 }
 export function atomic(path: string, data: Buffer) {
   mkdirSync(dirname(path), { recursive: true });
@@ -137,13 +127,13 @@ export function atomic(path: string, data: Buffer) {
   const temporary = path + `.conversation-${digest(data)}.tmp`;
   if (existsSync(temporary)) {
     if (!lstatSync(temporary).isFile() || lstatSync(temporary).isSymbolicLink()) fail('UnsafePath', temporary);
-    rmSync(temporary);
+    removePath(temporary);
   }
   writeFileSync(temporary, data, { flag: 'wx' });
   // Retry the same atomic replacement. Never unlink the destination to work
   // around a sharing violation; on exhaustion its bytes and pending plan survive.
-  try { retryFilesystem(() => renameSync(temporary, path), ['EACCES', 'EBUSY', 'EMFILE', 'ENFILE', 'EPERM']); }
-  finally { rmSync(temporary, { force: true }); }
+  try { renamePath(temporary, path); }
+  finally { removePath(temporary, { Force: true }); }
 }
 function sourceBytes(root: string, source: Source): Buffer {
   const bytes = readFileSync(inside(root, source.path));
@@ -272,7 +262,7 @@ export function conversation(archiveRoot: string, value: unknown, config: { cwd?
       if (current !== c.before) fail('RecoveryConflict', `${c.path} changed during the write.`);
       atomic(path, after);
     }
-    rmSync(pendingFile);
+    removePath(pendingFile);
     return plan.result;
   } finally {
     releaseConversationLock(lock);

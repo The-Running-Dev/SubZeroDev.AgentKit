@@ -1,8 +1,9 @@
 // The decision log's files: reads design/90-decisions.md and design/decisions/, rotates them
 // through tools/lib/decision-log.ts and writes the result (--rotate), or looks entries up in all of
 // them without writing (--show, --since). The only writer of `## Index` and of design/decisions/.
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { removePath, retryHeld } from './lib/held-files.ts';
 import { integerOption, parseOptions } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
 import { ARCHIVE_DIR, DECISION_LOG_LIMIT, DecisionLogError, LIVE_PATH, entriesSince, findEntries, rotate } from './lib/decision-log.ts';
@@ -42,23 +43,9 @@ export interface WriteFs {
   renameSync: (from: string, to: string) => void;
   rmSync?: (path: string, options: { force: true }) => void;
   sleep?: (ms: number) => void;
+  now?: () => number;
 }
-const realFs: WriteFs = { mkdirSync, writeFileSync, renameSync, rmSync };
-const sleepSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-
-// Windows refuses a rename for a moment while another process still holds the target open: the
-// initial attempt plus five retries, at most 1.5 seconds of backoff.
-export const RENAME_RETRIES = 5;
-const TRANSIENT = ['EACCES', 'EBUSY', 'EPERM'];
-function renameWithRetry(fs: WriteFs, from: string, to: string) {
-  for (let attempt = 0; ; attempt++) {
-    try { fs.renameSync(from, to); return; }
-    catch (error) {
-      if (attempt >= RENAME_RETRIES || !TRANSIENT.includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
-      (fs.sleep ?? sleepSync)(100 * (attempt + 1));
-    }
-  }
-}
+const realFs: WriteFs = { mkdirSync, writeFileSync, renameSync, rmSync: path => removePath(path, { Force: true }) };
 
 // Every file goes to a temporary name first; only once all are prepared are they renamed over
 // their targets, the archives first and the live file last. An interruption between renames
@@ -76,10 +63,12 @@ export function writeRotation(root: string, rotation: Rotation, fs: WriteFs = re
       staged.push({ path: f.Path, target, temp });
       fs.writeFileSync(temp, f.Text);
     }
-    for (const s of staged) { renameWithRetry(fs, s.temp, s.target); renamed++; }
+    // Windows refuses a rename for a moment while another process still holds the target open.
+    for (const s of staged) { retryHeld(() => fs.renameSync(s.temp, s.target), { Sleep: fs.sleep, Now: fs.now }); renamed++; }
   } catch (error) {
+    const discard = fs.rmSync ?? realFs.rmSync!;
     for (const s of staged.slice(renamed)) {
-      try { (fs.rmSync ?? rmSync)(s.temp, { force: true }); } catch { /* the original error matters more */ }
+      try { discard(s.temp, { force: true }); } catch { /* the original error matters more */ }
     }
     const reason = error instanceof Error ? error.message : String(error);
     const state = renamed === 0
