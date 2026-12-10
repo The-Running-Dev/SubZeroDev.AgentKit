@@ -70,7 +70,10 @@ export function confirmNoChecks(repository: string, pullRequest: number, headSha
     const workflows = api('contents/.github/workflows?ref=' + encodeURIComponent(ref));
     if (workflows.Ok) {
       if (!Array.isArray(workflows.Data) || workflows.Data.length) return refuse('Workflows', '.github/workflows holds files at ' + label + '.');
-    } else if (workflows.Failure !== 'NotFound') return refuse('Workflows', '.github/workflows could not be read at ' + label + ': ' + said(workflows));
+    // Only GitHub's plain "Not Found" means the folder is absent; "No commit found for the ref"
+    // is also a 404, and means nothing was read.
+    } else if (workflows.Failure !== 'NotFound' || !/\bnot found\b/i.test(workflows.Detail) || /no commit found/i.test(workflows.Detail))
+      return refuse('Workflows', '.github/workflows could not be read at ' + label + ': ' + said(workflows));
   }
   const rollup = gh.json(['pr', 'view', String(pullRequest), '--json', 'statusCheckRollup', ...repositoryArgs(repository)]);
   if (!rollup.Ok) return refuse('Statuses', 'the status rollup could not be read: ' + said(rollup));
@@ -86,6 +89,7 @@ export function confirmNoChecks(repository: string, pullRequest: number, headSha
   const rules = api('rules/branches/' + pathSegment(branch) + '?per_page=100');
   if (rules.Ok) {
     if (!Array.isArray(rules.Data)) return refuse('Rules', unreadable('Branch rules are not a list'));
+    if (rules.Data.length >= 100) return refuse('Rules', 'branch ' + branch + ' has 100 or more rules; they were not all read.');
     const blocking = rules.Data.filter(rule => !hasFields(rule, 'type') || ['required_status_checks', 'workflows'].includes(rule.type));
     if (blocking.length) return refuse('Rules', 'a branch rule on ' + branch + ' requires status checks or workflows.');
   } else if (rules.Failure !== 'PlanUnavailable') return refuse('Rules', 'branch rules on ' + branch + ' could not be read: ' + said(rules));

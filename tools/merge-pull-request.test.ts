@@ -221,6 +221,7 @@ test('S52.3: each unconfirmed condition alone refuses NoChecksConfigured at its 
     ['Workflows', { workflows: (ref: string) => ref === 'abc123' ? { stdout: [{ name: 'ci.yml' }] } : fail('gh: Not Found (HTTP 404)') }],
     ['Workflows', { workflows: (ref: string) => ref === 'main' ? { stdout: [{ name: 'ci.yml' }] } : fail('gh: Not Found (HTTP 404)') }],
     ['Workflows', { workflows: fail('gh: HTTP 500: Server Error') }],
+    ['Workflows', { workflows: (ref: string) => ref === 'abc123' ? fail('gh: No commit found for the ref abc123 (HTTP 404)') : fail('gh: Not Found (HTTP 404)') }],
     ['Statuses', { rollup: { stdout: { statusCheckRollup: [{ __typename: 'CheckRun', name: 'build', status: 'QUEUED' }] } } }],
     ['Statuses', { rollup: { stdout: { statusCheckRollup: [{ __typename: 'StatusContext', context: 'ci', state: 'SUCCESS' }] } } }],
     ['Protection', { protection: { stdout: { required_status_checks: { contexts: ['build'], checks: [{ context: 'build' }] } } } }],
@@ -230,6 +231,7 @@ test('S52.3: each unconfirmed condition alone refuses NoChecksConfigured at its 
     ['Rules', { rules: { stdout: [{ type: 'workflows' }] } }],
     ['Rules', { rules: fail('gh: Branch not protected (HTTP 404)') }],
     ['Rules', { rules: fail('gh: Not Found (HTTP 404)') }],
+    ['Rules', { rules: { stdout: Array.from({ length: 100 }, () => ({ type: 'deletion' })) } }],
   ];
   for (const [step, overrides] of cases) {
     const m = declared({ declaration: valid, ...overrides });
