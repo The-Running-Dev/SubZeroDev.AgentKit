@@ -25,6 +25,7 @@ tools/*.ts                    Node scripts the commands call; no PowerShell need
   get-next-slice.ts           the first unfinished slice in 30-slices.md
   new-design-docs.ts          seeds design/ from templates/design
   ensure-project-files.ts     creates a command's repo files on first use
+  ensure-packages.ts          runs npm ci only when a project's lockfile changed
   install-agentkit.ts         host registrations behind setup.ts
   get-agentkit-skill.ts       resolves a command's skill body and update check
   invoke-codex-command.ts     maps a command to its Codex profile

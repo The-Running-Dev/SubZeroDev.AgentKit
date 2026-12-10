@@ -491,7 +491,7 @@ Acceptance:
 Out of scope: rewriting what a test asserts; tests outside `tools/`.
 
 ## S50 — Checks in a fresh worktree install their own packages, once
-Status: todo
+Status: done
 Delivers: An agent starting work in a new worktree runs the project's checks and they simply
 work: packages are installed the first time and skipped afterwards, and the check list no longer
 installs them twice.

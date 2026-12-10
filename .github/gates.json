@@ -2,7 +2,8 @@
   "gates": [
     {
       "name": "node / install",
-      "command": "npm ci"
+      "command": "npm ci",
+      "local": "node tools/ensure-packages.ts --repo-root . --project . --project videos"
     },
     {
       "name": "node / typecheck",
@@ -16,10 +17,6 @@
       "name": "node / test",
       "command": "npm run test",
       "local": "npm run test:changed"
-    },
-    {
-      "name": "checks / Install Node development dependencies",
-      "command": "npm ci"
     },
     {
       "name": "checks / Fresh install without PowerShell",
