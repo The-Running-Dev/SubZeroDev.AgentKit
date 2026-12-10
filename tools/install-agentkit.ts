@@ -71,6 +71,48 @@ export function owned(entry: Registration, root: string): boolean {
   const files = readdirSync(entry.path, { withFileTypes: true });
   return files.length === Object.keys(entry.files).length && files.every(file => file.isFile() && Object.hasOwn(entry.files!, file.name) && hash(readFileSync(join(entry.path, file.name))) === entry.files![file.name]);
 }
+export type ChangeReason =
+  'OtherRoot' | 'Missing' | 'ReplacedByLink' | 'Retargeted' | 'Replaced' | 'Edited' | 'Unreadable';
+export interface ChangedRegistration {
+  Host: string; Name: string; Path: string; Reason: ChangeReason;
+  Target: string;        // a link's resolved target as it reads; '' otherwise
+  Repository: string;    // nearest folder at or above Target holding .git; '' when none
+  Files: string[];       // Edited: names added, removed or differing, sorted; [] otherwise
+  Error: string;         // Unreadable: the error text; '' otherwise
+}
+// The nearest folder at or above a link's target that holds a .git entry; '' when the target is gone or none does.
+function repositoryOf(target: string) {
+  if (!existsSync(target)) return '';
+  for (let dir = target; ; dir = dirname(dir)) { if (existsSync(join(dir, '.git'))) return dir; if (dirname(dir) === dir) return ''; }
+}
+// How a registration that fails `owned` differs from what AgentKit wrote: the first reason that applies.
+export function describeChange(entry: Registration, root: string): ChangedRegistration {
+  const change = (Reason: ChangeReason, extra: Partial<ChangedRegistration> = {}): ChangedRegistration =>
+    ({ Host: entry.host, Name: entry.name, Path: entry.path, Reason, Target: '', Repository: '', Files: [], Error: '', ...extra });
+  if (entry.root !== root) return change('OtherRoot');
+  try {
+    let item; try { item = lstatSync(entry.path); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return change('Missing'); throw error; }
+    const link = () => { const Target = resolve(dirname(entry.path), readlinkSync(entry.path)); return { Target, Repository: repositoryOf(Target) }; };
+    if (entry.kind === 'link') return item.isSymbolicLink() ? change('Retargeted', link()) : change('Replaced');
+    if (item.isSymbolicLink()) return change('ReplacedByLink', link());
+    if (!item.isDirectory()) return change('Replaced');
+    const written = entry.files ?? {}, present = readdirSync(entry.path, { withFileTypes: true }), names = new Set(present.map(file => file.name));
+    const Files = [...present.filter(file => !file.isFile() || !Object.hasOwn(written, file.name) || hash(readFileSync(join(entry.path, file.name))) !== written[file.name]).map(file => file.name),
+      ...Object.keys(written).filter(name => !names.has(name))].sort();
+    return change('Edited', { Files });
+  } catch (error) { return change('Unreadable', { Error: error instanceof Error ? error.message : String(error) }); }
+}
+// The issue line verify prints for one changed registration.
+export function changeIssue(change: ChangedRegistration) {
+  const repository = change.Repository ? ` (in the git repository ${change.Repository})` : '';
+  const words = {
+    OtherRoot: 'it belongs to another kit root', Missing: 'it is missing',
+    ReplacedByLink: `replaced by a link to ${change.Target}${repository}`, Retargeted: `the link now points to ${change.Target}${repository}`,
+    Replaced: 'replaced by something that is not what AgentKit wrote',
+    Edited: `${change.Files.length} file(s) differ: ${change.Files.slice(0, 5).join(', ')}`, Unreadable: `it could not be read: ${change.Error}`,
+  }[change.Reason];
+  return `${change.Host}: ${change.Path} changed outside AgentKit: ${words}.`;
+}
 export function hook(root: string) {
   return { hooks: [{ type: 'command', command: 'node', args: [forward(join(root, 'tools/measure-session.ts')), '--hook'], timeout: 30 }] };
 }
@@ -340,7 +382,7 @@ export function install(input: InstallOptions, config: { env?: NodeJS.ProcessEnv
   };
   if (input.verify) {
     const Issues: string[] = [], Notes: string[] = [];
-    if (!Object.keys(manifest).length) return result('NotInstalled', { Issues: [`No AgentKit manifest found at '${manifestPath}'. Nothing installed for this profile.`], Notes });
+    if (!Object.keys(manifest).length) return result('NotInstalled', { Issues: [`No AgentKit manifest found at '${manifestPath}'. Nothing installed for this profile.`], Notes, Changed: [] });
     if (!exists) Issues.push(`Canonical checkout missing at '${root}'.`);
     else {
       const origin = git(['remote', 'get-url', 'origin']), sha = git(['rev-parse', 'HEAD']);
@@ -349,10 +391,8 @@ export function install(input: InstallOptions, config: { env?: NodeJS.ProcessEnv
       if (manifest.commit && manifest.commit !== sha) Issues.push(`HEAD (${sha}) does not match manifest recorded commit (${manifest.commit}).`);
     }
     if (!manifest.registrations?.length) Notes.push('No host registrations recorded.');
-    for (const host of new Set(manifest.registrations?.map(r => r.host))) {
-      const entries = manifest.registrations!.filter(r => r.host === host), ok = entries.filter(r => owned(r, root)).length;
-      if (ok !== entries.length) Issues.push(`${host}: ${entries.length - ok} registration(s) changed outside AgentKit.`);
-    }
+    const Changed = (manifest.registrations ?? []).filter(entry => !owned(entry, root)).map(entry => describeChange(entry, root));
+    Issues.push(...Changed.map(changeIssue));
     for (const [path, block] of Object.entries(pointerBlocks)) {
       if (!existsSync(path)) { Issues.push(`Pointer file missing: '${path}'.`); continue; }
       const match = [...read(path).matchAll(pattern)][0];
@@ -379,7 +419,7 @@ export function install(input: InstallOptions, config: { env?: NodeJS.ProcessEnv
       } catch (error) { Issues.push(error instanceof Error ? error.message : String(error)); }
     }
     if (manifest.memoryKitHooks?.includes('codex')) Notes.push(CODEX_TRUST_NOTE);
-    return result(Issues.length ? 'Unhealthy' : 'OK', { Issues, Notes });
+    return result(Issues.length ? 'Unhealthy' : 'OK', { Issues, Notes, Changed });
   }
   if (input.uninstall) {
     oldRegistrations.forEach(removeRegistration); releaseContainer();

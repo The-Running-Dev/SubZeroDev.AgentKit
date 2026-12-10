@@ -7,7 +7,7 @@ import { temp, put, git } from './lib/fixtures.ts';
 import { run } from './lib/process.ts';
 import { getSkill } from './get-agentkit-skill.ts';
 import { install, installArguments, pointer, pointerStart, pointerEnd, hook, hash, memoryHook, CODEX_TRUST_NOTE } from './install-agentkit.ts';
-import type { InstallOptions, InstallResult, Manifest } from './install-agentkit.ts';
+import type { ChangedRegistration, InstallOptions, InstallResult, Manifest } from './install-agentkit.ts';
 import { HELD_TIMEOUT_MS, removePath } from './lib/held-files.ts';
 
 const kit = resolve(dirname(fileURLToPath(import.meta.url)), '..'), front = join(kit, 'setup.ts');
@@ -169,6 +169,52 @@ it('a selected-host update retains ownership of other installed hosts', f => { s
 it('Verify reports OK and changes nothing after a healthy install', f => { success(f); const before = snapshot(f); assert.equal(success(f, { verify: true }).State, 'OK'); assert.deepEqual(snapshot(f), before); });
 it('Verify reports a foreign-modified registration without repairing it', f => { success(f); const path = join(f.plugin, 'skills/next/SKILL.md'); writeFileSync(path, 'tampered outside AgentKit'); failure(f, /changed outside AgentKit/, { verify: true }); assert.equal(read(path), 'tampered outside AgentKit'); });
 it('Verify reports nothing installed when no manifest exists', f => { failure(f, /Nothing installed for this profile/, { verify: true }); });
+// S54: verify names each changed registration, how it changed, and which repository owns a link's target.
+function verifyChanged(f: Fixture) {
+  const before = snapshot(f), r = setup(f, { verify: true }), result = JSON.parse(r.stdout) as InstallResult & { Issues: string[]; Changed: ChangedRegistration[] };
+  assert.deepEqual(snapshot(f), before, 'verify wrote nothing'); return { code: r.code, result };
+}
+const entryAt = (f: Fixture, path: string) => state(f).registrations!.find(r => r.path === path)!;
+const junction = (target: string, path: string) => symlinkSync(target, path, process.platform === 'win32' ? 'junction' : 'dir');
+it('S54.1 a healthy install verifies OK with no changed registrations', f => {
+  success(f); const { code, result } = verifyChanged(f); assert.equal(code, 0); assert.equal(result.State, 'OK'); assert.deepEqual(result.Changed, []);
+});
+it('S54.2 an overwritten skill file is Edited, named in Files and in its issue line, and left as written', f => {
+  success(f); const path = join(f.plugin, 'skills/next'), file = join(path, 'SKILL.md'); writeFileSync(file, 'tampered outside AgentKit');
+  const { code, result } = verifyChanged(f); assert.notEqual(code, 0); assert.equal(result.State, 'Unhealthy');
+  assert.deepEqual(result.Changed, [{ Host: 'claude', Name: entryAt(f, path).name, Path: path, Reason: 'Edited', Target: '', Repository: '', Files: ['SKILL.md'], Error: '' }]);
+  assert.deepEqual(result.Issues.filter(i => i.includes('changed outside AgentKit')), [`claude: ${path} changed outside AgentKit: 1 file(s) differ: SKILL.md.`]);
+  assert.equal(read(file), 'tampered outside AgentKit');
+});
+it('S54.3 a skill folder replaced by a junction into a git repository names the target and the repository, even byte-equal', f => {
+  success(f); const path = dirname(cskill(f)), repo = join(f.base, 'other repo'), target = join(repo, 'skills', 'next');
+  mkdirSync(dirname(target), { recursive: true }); cpSync(path, target, { recursive: true }); git(repo, 'init', '-q');
+  removePath(path, { Recursive: true }); junction(target, path);
+  const { result } = verifyChanged(f); assert.equal(result.State, 'Unhealthy');
+  const [change] = result.Changed; assert.equal(result.Changed.length, 1);
+  assert.deepEqual({ ...change, Target: resolve(change.Target), Repository: resolve(change.Repository) }, { Host: 'codex', Name: entryAt(f, path).name, Path: path, Reason: 'ReplacedByLink', Target: target, Repository: repo, Files: [], Error: '' });
+  assert.ok(result.Issues.includes(`codex: ${path} changed outside AgentKit: replaced by a link to ${change.Target} (in the git repository ${change.Repository}).`), result.Issues.join('\n'));
+});
+it('S54.4 Missing, Retargeted, Replaced and OtherRoot, with no repository clause outside a git repository', f => {
+  success(f); const s = state(f), missing = dirname(cskill(f, 'fix')), replaced = join(f.home, '.copilot/skills/next'), other = s.registrations!.find(r => r.host === 'codex' && r.path === dirname(cskill(f, 'align')))!;
+  const loose = join(f.base, 'loose'), written = join(loose, 'written'), now = join(loose, 'now'), link = join(f.home, '.claude/skills/legacy');
+  for (const dir of [written, now]) mkdirSync(dir, { recursive: true }); junction(now, link);
+  other.root = join(f.base, 'another kit root'); s.registrations!.push({ host: 'claude', name: 'legacy', path: link, root: f.root, kind: 'link', target: written }); saveState(f, s);
+  removePath(missing, { Recursive: true }); removePath(replaced, { Recursive: true }); writeFileSync(replaced, 'a file where a folder was written');
+  const { result } = verifyChanged(f), by = (path: string) => result.Changed.find(c => c.Path === path)!;
+  assert.equal(by(missing).Reason, 'Missing'); assert.equal(by(replaced).Reason, 'Replaced'); assert.equal(by(other.path).Reason, 'OtherRoot');
+  assert.equal(by(link).Reason, 'Retargeted'); assert.equal(resolve(by(link).Target), now); assert.equal(by(link).Repository, '');
+  for (const [host, path, words] of [['codex', missing, 'it is missing'], ['copilot', replaced, 'replaced by something that is not what AgentKit wrote'], ['codex', other.path, 'it belongs to another kit root'], ['claude', link, `the link now points to ${by(link).Target}`]])
+    assert.ok(result.Issues.includes(`${host}: ${path} changed outside AgentKit: ${words}.`), `${path}\n${result.Issues.join('\n')}`);
+});
+it('S54.5 three changed registrations on one host give three issue lines and three entries in manifest order, and no count line', f => {
+  success(f); const paths = ['next', 'fix', 'align'].map(name => dirname(cskill(f, name)));
+  writeFileSync(join(paths[0], 'SKILL.md'), 'edited'); removePath(paths[1], { Recursive: true }); writeFileSync(join(paths[2], 'extra.md'), 'added');
+  const { result } = verifyChanged(f), order = state(f).registrations!.map(r => r.path).filter(p => paths.includes(p));
+  assert.deepEqual(result.Changed.map(c => c.Path), order); assert.deepEqual(result.Changed.map(c => c.Reason), order.map(p => p === paths[1] ? 'Missing' : 'Edited'));
+  assert.equal(result.Issues.filter(i => i.startsWith('codex: ')).length, 3); assert.ok(!result.Issues.some(i => /registration\(s\) changed/.test(i)), result.Issues.join('\n'));
+  assert.deepEqual(result.Changed.find(c => c.Path === paths[2])!.Files, ['extra.md']);
+});
 it('ships Claude commands as the agentkit skills-directory plugin', f => { success(f); assert.equal(json(join(f.plugin, '.claude-plugin/plugin.json')).name, 'agentkit'); assert.ok(!existsSync(join(f.plugin, 'SKILL.md'))); const text = read(join(f.plugin, 'skills/align/SKILL.md')); assert.match(text, /description: 'AgentKit \/agentkit:align \(native\)/); assert.match(text, /`\/agentkit:align`/); assert.doesNotMatch(read(cskill(f, 'align')), /agentkit:/); assert.deepEqual(readdirSync(dirname(f.plugin)), ['agentkit']); });
 it('migrates bare Claude skill registrations from an earlier install into the plugin', f => {
   success(f, { hosts: ['claude'] }); const s = state(f); s.registrations = s.registrations!.filter(r => r.files?.['SKILL.md']).map(r => { const path = join(f.home, '.claude/skills', r.name); cpSync(r.path, path, { recursive: true }); return { ...r, path }; });

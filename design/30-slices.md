@@ -613,7 +613,7 @@ Out of scope: changing the budget's size, the review ledger's statuses, or how `
 findings are fixed.
 
 ## S54 — Verify names each registration that changed and why
-Status: todo
+Status: done
 Delivers: A developer whose install check reports changes sees exactly which registrations
 changed, how, and which repository now owns a replaced one, so the cause is found from the
 report instead of by searching.
