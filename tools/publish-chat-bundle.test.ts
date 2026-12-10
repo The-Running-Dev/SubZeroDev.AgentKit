@@ -288,7 +288,7 @@ test('S46.2 a synced copy of the build within the wait confirms the run and reco
   assert.equal(result.Status, 'Confirmed');
   assert.equal(result.Next, 'Nothing — claude.ai now has AgentKit v2026.01.03.');
   assert.deepEqual(c.sleeps, [5000, 5000]);
-  assert.match(lines[0], /watches for claude\.ai's synced copy for up to 10 minutes/);
+  assert.match(lines[0], /watches for claude\.ai's synced copy for up to 8 minutes/);
   const record = readRecord(home);
   assert.deepEqual([record.Tag, record.Sha, record.UploadedAt, record.Pending], ['v2026.01.03', result.Sha, '2026-12-09T00:00:10.000Z', undefined]);
   assert.equal(chatBundleStatus(root, home).Current, true);
@@ -300,8 +300,9 @@ test('S46.2 no synced copy within the wait hands over and leaves the build pendi
   const result = await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux', waitSeconds: 12, now: c.now, sleep: c.sleep });
   assert.equal(result.Status, 'HandedOver');
   assert.deepEqual(c.sleeps, [5000, 5000, 2000]);
-  assert.match(result.Next, /No synced copy of v2026\.01\.03 appeared within 12 seconds\. Once claude\.ai shows the new version, record it: node ".*\/tools\/publish-chat-bundle\.ts" --uploaded$/);
+  assert.match(result.Next, /No synced copy of v2026\.01\.03 appeared within 12 seconds\. Later, node ".*\/tools\/publish-chat-bundle\.ts" --check records the upload once claude\.ai's synced copy arrives\. Once claude\.ai shows the new version, record it: node ".*\/tools\/publish-chat-bundle\.ts" --uploaded$/);
   assert.equal(readRecord(home).Pending?.Tag, 'v2026.01.03');
+  assert.match(result.Next, /--check records the upload once claude\.ai's synced copy arrives\. Once/);
 
   const none = await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux', waitSeconds: 0,
     sleep: async () => assert.fail('a wait of 0 does not poll') });
@@ -411,4 +412,51 @@ test('S46.5 the browser driver is gone, nothing in tools, skills or the README n
   put(home, `.agent-kit-state/${driver}/prefs.js`, 'kept\n');
   await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux' });
   assert.equal(readFileSync(join(home, '.agent-kit-state', driver, 'prefs.js'), 'utf8'), 'kept\n');
+});
+
+test('S51.1 with no --wait-seconds the watch lasts 480 seconds, then hands over, and not before', async () => {
+  assert.equal(DEFAULT_WAIT_SECONDS, 480);
+  const { root, home } = await movedOn();
+  const c = clock();
+  const result = await publishChatBundle({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux', now: c.now, sleep: c.sleep });
+  assert.equal(result.Status, 'HandedOver');
+  assert.equal(c.sleeps.reduce((a, b) => a + b, 0), 480_000);
+  assert.match(result.Next, /appeared within 8 minutes\./);
+});
+
+test('S51.2 --wait-seconds 900 waits the full 900 seconds; the default is not a cap', async () => {
+  const { root, home } = await movedOn();
+  const c = clock();
+  const out: object[] = [];
+  await runCli(['--kit-root', root, '--wait-seconds', '900', '--no-open'], { home, runner: recorder().runner, platform: 'linux', now: c.now, sleep: c.sleep, log: () => {} }, value => out.push(value));
+  assert.equal((out[0] as { Status: string }).Status, 'HandedOver');
+  assert.equal(c.sleeps.reduce((a, b) => a + b, 0), 900_000);
+});
+
+test('S51.3 a hand-over names --check before --uploaded', async () => {
+  const { root, home } = await movedOn();
+  for (const waitSeconds of [0, 12]) {
+    const c = clock();
+    const { Next } = await publishChatBundle({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux', waitSeconds, now: c.now, sleep: c.sleep });
+    const check = Next.indexOf('publish-chat-bundle.ts" --check'), uploaded = Next.indexOf('publish-chat-bundle.ts" --uploaded');
+    assert.ok(check > 0 && uploaded > check, Next);
+  }
+});
+
+test('S51.4 nothing in tools/, skills/ or README.md states 600 seconds or ten minutes as the upload wait', () => {
+  const kit = fileURLToPath(new URL('..', import.meta.url));
+  const files = [join(kit, 'README.md')];
+  const walk = (dir: string) => {
+    for (const name of readdirSync(dir)) {
+      const path = join(dir, name);
+      if (name === 'node_modules') continue;
+      if (statSync(path).isDirectory()) walk(path);
+      else if (/\.(ts|md)$/.test(name) && !name.endsWith('.test.ts')) files.push(path);
+    }
+  };
+  walk(join(kit, 'tools')); walk(join(kit, 'skills'));
+  const stale = /(wait|watch)[^.\n]*(\b600\b|\bten minutes\b|\b10 minutes\b)|(\b600\b|\bten minutes\b|\b10 minutes\b)[^.\n]*(wait|watch)/i;
+  const hits = files.filter(path => stale.test(readFileSync(path, 'utf8')));
+  assert.deepEqual(hits, []);
+  assert.match(readFileSync(join(kit, 'README.md'), 'utf8'), /`--wait-seconds` \(480 by default\)/);
 });

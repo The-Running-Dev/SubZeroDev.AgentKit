@@ -29,7 +29,8 @@ export const options = {
   uploaded: { type: 'boolean' },
 } as const;
 export const DEFAULT_URL = `https://claude.ai/plugins/id/${encodeURIComponent(`${CHAT_NAME}@My Uploads`)}`;
-export const DEFAULT_WAIT_SECONDS = 600;
+// Under the ten minutes an agent's command may run, so the result is printed before it is cut off.
+export const DEFAULT_WAIT_SECONDS = 480;
 // How often the synced folder is read while the watch runs.
 const POLL_MS = 5_000;
 // The default before the plugin page was known: the plugin list, which has no Upload new version.
@@ -110,8 +111,9 @@ export async function publishChatBundle(input: PublishInput): Promise<PublishRes
     await sleep(Math.min(POLL_MS, left));
   }
   const script = JSON.stringify(join(input.kitRoot, 'tools', 'publish-chat-bundle.ts').replaceAll('\\', '/'));
+  const check = `Later, node ${script} --check records the upload once claude.ai's synced copy arrives.`;
   const record = `Once claude.ai shows the new version, record it: node ${script} --uploaded`;
-  return { ...result, Status: 'HandedOver', Next: `${steps} ${wait > 0 ? `No synced copy of ${bundle.Tag} appeared within ${minutes(wait)}. ` : ''}${record}` };
+  return { ...result, Status: 'HandedOver', Next: `${steps} ${wait > 0 ? `No synced copy of ${bundle.Tag} appeared within ${minutes(wait)}. ` : ''}${check} ${record}` };
 }
 
 // Records the build last handed over as uploaded, once you have uploaded it yourself.

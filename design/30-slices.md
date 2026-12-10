@@ -523,7 +523,7 @@ Out of scope: changing how `/next` reads gates; other repositories' gate lists; 
 for a project without a lockfile.
 
 ## S51 — The chat-bundle upload finishes inside an agent's command limit
-Status: todo
+Status: done
 Delivers: An agent publishing the chat bundle sees the command finish and print its result,
 instead of being cut off at ten minutes, and is pointed straight at the command that confirms the
 upload later.
