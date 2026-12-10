@@ -482,3 +482,205 @@ carries, so it never records a build that claude.ai did not get.
 - Windows CI time once files run in parallel on a four-core runner. It is measured in the runner
   slice's pull request.
 - How long claude.ai takes to sync a new version back. This is carried over from the last round.
+
+## Round 2026-12-10 — a tested-tree record, one held-file retry, a shorter upload wait and self-installing gates
+
+The scope and the five agreed premises are in `00-brief.md` § *Round 2026-12-10 — main re-runs
+only untested files*. The approach chosen is **four small fixes**, one per problem
+(`90-decisions.md`, 2026-12-10).
+
+### Data model
+
+**Tested tree.** A `pull_request` run of `verify` checks out GitHub's merge of the pull request's
+head into its base, not the head itself. That merge commit's tree is what the run tested. The
+`checks` job records it as a workflow artifact named `tested-tree-<tree SHA>`, whose one file
+holds the same SHA. The name is the record: a reader lists the run's artifacts by name and never
+downloads one. Only `pull_request` runs record a tree. The artifact is kept 7 days, which outlasts
+the time between a run and its merge.
+
+**Main re-run proof.** The input is a commit pushed to main. The commit counts as "already
+verified" only when all of these hold:
+
+- exactly one merged pull request contains the commit;
+- the newest `verify` run from a `pull_request` event for that pull request's head, on its own
+  branch, concluded `success`;
+- that run has an artifact named `tested-tree-<the pushed commit's tree>`.
+
+This replaces the previous round's proof, which compared the pushed tree with the head's tree and
+then patched the gap with an ancestry check (#581, #588) and a shared-head check (#581). Those
+checks existed because the head's tree is not the tested tree. With the tested tree recorded,
+equality is the whole test, and all three are removed. An expired artifact still lists by name, so
+it still counts. Anything else counts as "not verified", including any failed gh call.
+
+**Held file.** On Windows a delete or rename fails for a moment while another process, an
+antivirus scanner, an indexer or a child process still exiting, holds a handle. The error codes
+are `EBUSY`, `EPERM`, `EACCES`, `ENOTEMPTY`, `EMFILE` and `ENFILE`. One list covers every
+operation. A held-file retry repeats the same operation with growing pauses until a deadline,
+10 seconds by default, then throws the last error unchanged. It never works around the hold
+another way, such as deleting a rename's destination first.
+
+**Bypass.** A bypass is a direct call to `rmSync`, `renameSync`, `unlinkSync` or `rmdirSync`, or
+to `rm`, `rename`, `unlink` or `rmdir` from `node:fs/promises`, in any TypeScript file under
+`tools/`, sources and tests alike. It is not a bypass when it is in the helper itself, when the
+same line hands it to the retry, or when the line carries a direct-call marker with a reason. A
+test that needs the raw error, for example to prove the retry's own behaviour, uses the marker.
+
+**Upload wait.** `publish-chat-bundle.ts` waits 480 seconds by default for claude.ai's synced copy.
+That is 8 minutes, inside the agent's 10-minute limit on a foreground command with room for the
+build. An explicit `--wait-seconds` is honoured as given, since a person at a terminal has no such
+limit. When the wait ends without a synced copy, the hand-over names `--check` first, which
+confirms the build from claude.ai's synced copy once it appears, and then `--uploaded`.
+
+**Package record.** After a successful `npm ci` in a project folder, the install step writes the
+SHA-256 of that folder's `package-lock.json` into a record file inside its `node_modules`. The
+packages are current when the record exists and matches the lockfile now. Otherwise the step runs
+`npm ci`, which empties `node_modules` first, so a stale record never survives a failed install.
+A folder with a `package.json` and no lockfile is reported and left alone: `npm install` would
+write the lockfile, a tracked file. A folder with no `package.json` has nothing to install.
+
+**Gate list.** `.github/gates.json` keeps one install gate, `node / install`. Its `local` command
+is the install step, for the repository root and `videos/`. The `checks` job still runs `npm ci`
+for itself in CI, but that step is no longer marked as a verification step, so it is no longer a
+second gate.
+
+### Module boundaries
+
+```
+verify.yml, pull_request ── checks job ──► artifact tested-tree-<tree>
+verify.yml, push to main ── reuse job ──► tools/reuse-pr-verification.ts ──► tools/lib/github.ts ──► gh
+
+tools/conversation.ts, tools/decisions.ts, tools/install-agentkit.ts, tools/test-runner.ts,
+tools/build-chat-bundle.ts, tools/memorykit-benchmark.ts, tools/lib/fixtures.ts, *.test.ts
+        ──► tools/lib/held-files.ts ──► node:fs
+tools/lib/held-files.test.ts ── scans every tools/**/*.ts for a bypass
+
+tools/publish-chat-bundle.ts (default wait only)
+
+.github/gates.json `node / install` local ──► tools/ensure-packages.ts ──► tools/lib/process.ts ──► npm ci
+```
+
+- **`verify.yml`'s `checks` job** owns the record. It already runs on every event, so the record
+  needs no new job, and nothing waits on it.
+- **`tools/reuse-pr-verification.ts`** owns the proof. It reads everything through the gh adapter,
+  as now, and adds one read: the run's artifacts filtered by name.
+- **`tools/lib/held-files.ts`** is the only module that calls a delete or rename directly. It
+  offers a retry around any action, for callers that inject a file system, and remove and rename
+  operations built on it. `conversation.ts`'s `retryFilesystem`, `decisions.ts`'s
+  `renameWithRetry` and `fixtures.ts`'s retry loop are replaced by it. `fixtures.ts` keeps
+  `removeTree` as a one-line call into it.
+- **`tools/lib/held-files.test.ts`** owns the bypass scan, as `tools/lib/github.test.ts` owns the
+  gh scan. The scan is textual.
+- **`tools/ensure-packages.ts`** owns the package record. It starts `npm` only through
+  `tools/lib/process.ts`, never reads the network itself, and writes only inside each project's
+  `node_modules`.
+- **`tools/test-gates-cache.ts`** is unchanged. The install step reaches the gate run through the
+  `local` field the previous round added.
+
+### Control flow
+
+**A pull request.** `verify` runs on the merge commit. The `checks` job reads `HEAD^{tree}` and
+uploads the record, then runs its checks as before. The node matrix and `videos` run as before.
+
+**A push to main.**
+
+1. The `reuse` job finds the one merged pull request containing the commit, and reads the pushed
+   commit's tree.
+2. It lists `pull_request` runs of `verify` for the head, keeps those on the head's own branch,
+   and takes the newest. A run not `completed`/`success` gives `VerifyNotSucceeded`.
+3. It lists that run's artifacts named `tested-tree-<pushed tree>`. One or more gives `Verified`,
+   and the `node` matrix is skipped. None gives `TreeNotTested`, and the matrix runs.
+
+**A delete or rename.** The caller calls the helper. The helper runs the operation. On a held-file
+code it sleeps, 50 ms times the attempt number up to 500 ms, and tries again until the deadline.
+Any other error, or the deadline, throws the error as raised.
+
+**A gate run.** `/next` reads the gates as now and runs them in order. The first is
+`node / install`, whose `local` command is the install step:
+
+1. For each project folder named, read `package.json` and `package-lock.json`.
+2. With no `package.json`, report `NoPackages`. With no lockfile, report `NoLockfile`.
+3. Compare the lockfile's SHA-256 with the record. A match reports `Current` and runs nothing.
+4. Otherwise run `npm ci` in that folder. On exit 0 write the record and report `Installed`; on
+   any other exit report `Failed` with npm's last lines, and the step exits 1.
+
+The typecheck and the other gates then find their packages.
+
+**An upload.** Unchanged except the default deadline and the hand-over text.
+
+### Distribution
+
+- `tools/lib/held-files.ts`, the upload wait and `tools/ensure-packages.ts` ship in the kit like
+  every other script. Kit tools use the helper wherever the kit runs.
+- The tested-tree record and the proof live in this repository's `verify.yml`. No kit command
+  writes another repository's workflows.
+- Another repository uses the install step only by naming it in its own gate list. Its gates and
+  CI are unchanged until it does.
+
+### Failure modes
+
+- **The record step fails or is skipped.** The run fails if the `checks` job fails, so the pull
+  request cannot merge. If the step's own upload fails, the job fails. Either way no main push is
+  skipped on a missing record.
+- **The base moved after the last pull request run.** The squash merge's tree is then not the
+  recorded tree, the proof says `TreeNotTested`, and the matrix runs. That is the intended cost.
+- **gh fails, is rate-limited or times out.** `GhFailed`, and the matrix runs, as now.
+- **A genuine permission error.** It is retried until the deadline, 10 seconds lost, then thrown
+  unchanged. The cost falls only on a failure that was going to fail anyway.
+- **A hold longer than 10 seconds.** The error is thrown as raised and names the path. A caller
+  may pass a longer deadline.
+- **`npm ci` fails** (offline, a held file in `node_modules`, a bad lockfile). The step exits 1
+  with npm's output, and the gate run stops on its first gate with that error. Nothing records the
+  packages as current.
+- **The lockfile changes on the branch.** The digest differs, so the next gate run installs again.
+- **The upload is not seen in 8 minutes.** `HandedOver` as now, with `--check` named first.
+
+### Concurrency and ordering
+
+- A pull request merges only after its `verify` run succeeds, so the record exists before the
+  push to main that reads it.
+- Two pushes to main in a row are proved independently. Each reads only its own commit and its
+  own pull request.
+- The helper holds no lock and no shared state. Two processes retrying the same path each see the
+  other's outcome as the operation's result.
+- Gates run one at a time, so one install step runs per worktree at once. Worktrees each have
+  their own `node_modules` and record, so two worktrees installing at once do not meet.
+
+### Alternatives considered
+
+- **One check runner** — a kit command that runs the whole gate list, installs first and owns the
+  output. Rejected by the user on 2026-12-10: it changes how `/next` runs checks in every kit
+  repository, for a problem the existing `local` field already reaches.
+- **Recompute the tested merge on main.** The `reuse` job could rebuild the merge of the head into
+  main as it was at the run with `git merge-tree`. Rejected: which base the run used is not in the
+  run's API record, so the recomputation would guess the base, and a wrong guess skips the matrix
+  on an untested tree.
+- **A commit status or check run carrying the tree.** Rejected: a status attaches to the head SHA,
+  so several runs of one head overwrite each other, and writing one needs a write permission the
+  `pull_request` token from a fork does not have. An artifact belongs to its run.
+- **Require branches to be up to date before merging.** The head's tree would then equal the
+  tested tree. Rejected: every pull request behind main would have to update and run the matrix
+  again, which costs more than the main re-run it saves.
+- **Fix each flaky delete where it appears, or use `rmSync`'s `maxRetries`.** Rejected: four such
+  fixes (#510, #559, #568, #590) have not stopped the class, `maxRetries` skips an
+  empty folder answering `EBUSY` on Node 22 (#590), and it does not cover renames at all.
+- **Retry only on Windows.** Rejected: the same code on every platform is what CI tests, and a
+  genuine failure costs 10 seconds, not a wrong result.
+- **Run the upload in the background.** Rejected: the agent would then have to poll for it. A
+  bounded wait and `--check` need nothing new.
+- **Refuse a `--wait-seconds` above 480.** Rejected: the limit is the agent's, and a person at a
+  terminal may want to wait longer.
+- **Always run `npm ci` first.** Rejected: it reinstalls every time, and on Windows it empties
+  `node_modules` while an editor may hold files in it.
+- **Compare npm's own `node_modules/.package-lock.json`.** Rejected: its format is npm's internal
+  record and is not byte-equal to `package-lock.json`, so a comparison would be fragile.
+- **Link the main checkout's `node_modules` into a worktree.** That is what #588's fix did by hand.
+  Rejected: branches with different lockfiles would share one set of packages.
+
+### Open questions
+
+- How another repository's committed gate list names the kit's install step without a
+  machine-specific path to the kit.
+- Whether 10 seconds outlasts every Windows hold the CI runners produce. #590's fix already uses
+  that deadline.
+- How long claude.ai takes to sync a new version back, and so how often 480 seconds ends in a
+  hand-over. Carried over from the last two rounds.
