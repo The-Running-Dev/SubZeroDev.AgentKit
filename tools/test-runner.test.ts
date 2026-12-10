@@ -16,7 +16,7 @@ function tree(t: TestContext, files: Record<string, string>) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, 'tools', 'lib'), { recursive: true });
   copyFileSync(new URL('../package.json', import.meta.url), join(root, 'package.json'));
-  for (const path of ['package.json', 'test-runner.ts', 'lib/runtime.ts', 'lib/test-run.ts', 'lib/test-reporter.ts', 'lib/test-selection.ts']) {
+  for (const path of ['package.json', 'test-runner.ts', 'lib/runtime.ts', 'lib/test-run.ts', 'lib/test-reporter.ts', 'lib/test-selection.ts', 'lib/held-files.ts']) {
     copyFileSync(new URL(`./${path}`, import.meta.url), join(root, 'tools', path));
   }
   for (const [path, text] of Object.entries(files)) {
