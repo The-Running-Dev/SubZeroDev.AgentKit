@@ -1,4 +1,5 @@
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { removePath } from './lib/held-files.ts';
 import { join, relative, resolve, sep } from 'node:path';
 import { crc32, deflateRawSync } from 'node:zlib';
 import { resolveKitRoot } from './lib/kit-root.ts';
@@ -174,7 +175,7 @@ export function buildChatBundle(input: BundleInput): BundleResult {
   }
   const { tag, sha } = version(kit, runner);
   // --force removes only what this tool writes, never anything else in the output directory.
-  for (const name of present) rmSync(join(out, name), { recursive: true, force: true });
+  for (const name of present) removePath(join(out, name), { Recursive: true, Force: true });
 
   const plugin = join(out, CHAT_NAME), skill = join(plugin, 'skills', CHAT_NAME);
   mkdirSync(join(skill, 'commands'), { recursive: true });

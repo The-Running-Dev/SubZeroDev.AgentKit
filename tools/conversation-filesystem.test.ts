@@ -46,6 +46,9 @@ syncBuiltinESMExports();
   return { root, request, preload, log, invoke, attempts };
 }
 
+// retryHeld waits out a held path until its 10 s deadline: 26 attempts on an exact clock, one fewer if sleeps overrun.
+const heldUntilDeadline = (attempts: number) => attempts >= 20 && attempts <= 26;
+
 test('host CLI retries lock cleanup through prepare, dispatch, record and replay without releasing a second call', () => {
   const f = fixture();
   const create = 'mcp__codex_app__create_thread';
@@ -65,7 +68,7 @@ test('host CLI retries lock cleanup through prepare, dispatch, record and replay
     }
     const exhausted = f.invoke('conversation-host.ts', prepare, 'rmSync', '.conversation-lock', 99);
     assert.notEqual(exhausted.code, 0); assert.match(exhausted.stderr, /Synthetic filesystem fault/);
-    assert.equal(f.attempts(), 11);
+    assert.ok(heldUntilDeadline(f.attempts()), String(f.attempts()));
     assert.equal(JSON.parse(readFileSync(join(f.root, 'Journal/raw/conversation-synthetic/open.host-operation.json'), 'utf8')).state, 'success');
     assert.ok(existsSync(join(f.root, '.conversation-lock')));
   } finally { rmSync(f.root, { recursive: true, force: true }); }
@@ -79,7 +82,7 @@ test('portable CLI retries rename, preserves target and pending plan on exhausti
     assert.ok(existsSync(join(f.root, target)));
     const before = readFileSync(join(f.root, target));
     const exhausted = f.invoke('conversation.ts', attach, 'renameSync', target.replaceAll('/', sep), 99);
-    assert.notEqual(exhausted.code, 0); assert.equal(f.attempts(), 11);
+    assert.notEqual(exhausted.code, 0); assert.ok(heldUntilDeadline(f.attempts()), String(f.attempts()));
     assert.deepEqual(readFileSync(join(f.root, target)), before);
     assert.ok(existsSync(join(f.root, '.conversation-pending.json')));
     assert.equal(existsSync(join(f.root, '.conversation-lock')), false);

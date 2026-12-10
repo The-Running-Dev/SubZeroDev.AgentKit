@@ -442,7 +442,7 @@ Out of scope: skipping anything on pull requests; changing `release.yml`; the `n
 condition, which already reads `verified`.
 
 ## S48 — Kit scripts survive a Windows file that is held for a moment
-Status: todo
+Status: done
 Delivers: Someone running kit commands on Windows no longer sees a delete or rename fail because
 an antivirus scan or a closing process held a file for a second; the command waits it out, and a
 real failure still reports the original error.

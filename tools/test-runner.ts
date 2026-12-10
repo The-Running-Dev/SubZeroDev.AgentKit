@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { removePath } from './lib/held-files.ts';
 import { availableParallelism, tmpdir } from 'node:os';
 import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -215,7 +216,7 @@ export async function execute(paths: string[], concurrency: number | undefined, 
   const interrupted = (signal: NodeJS.Signals) => {
     for (const pid of live) endTree(pid);
     for (const pid of exitedPids) endLeftovers(pid);
-    rmSync(eventsDir, { recursive: true, force: true });
+    removePath(eventsDir, { Recursive: true, Force: true });
     process.exit(signal === 'SIGINT' ? 130 : 143);
   };
   process.on('SIGINT', interrupted);
@@ -234,7 +235,7 @@ export async function execute(paths: string[], concurrency: number | undefined, 
   } finally {
     process.off('SIGINT', interrupted);
     process.off('SIGTERM', interrupted);
-    rmSync(eventsDir, { recursive: true, force: true });
+    removePath(eventsDir, { Recursive: true, Force: true });
   }
   return { Verdict: account([...names.keys()], events), Outputs: outputs, Plan: plan };
 }

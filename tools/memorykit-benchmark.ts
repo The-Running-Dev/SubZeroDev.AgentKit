@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { removePath } from './lib/held-files.ts';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { arch, platform } from 'node:process';
@@ -154,7 +155,7 @@ export function benchmark(cli: string, counts: number[], repeats: number) {
         scenarios.push({ primaryRecords: count, acceptedRecords: fixture.expectedIds.length, budget, limitBytes,
           pageLimit: 20, pageBytes: 8192, previewChars: 0, targetOrdinals: [0, Math.floor(count / 2), count - 1], samples });
       }
-    } finally { rmSync(root, { recursive: true, force: true }); }
+    } finally { removePath(root, { Recursive: true, Force: true }); }
   }
   return scenarios;
 }

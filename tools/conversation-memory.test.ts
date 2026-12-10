@@ -112,11 +112,13 @@ syncBuiltinESMExports();
     assert.equal(existsSync(lock), false);
   }
   const before = readFileSync(review);
-  for (const [code, expectedAttempts] of [['EPERM', '11'], ['EIO', '1']]) {
+  for (const [code, held] of [['EPERM', true], ['EIO', false]] as const) {
     const failed = invoke(code, 99);
     assert.equal(failed.code, 1); assert.equal(failed.stdout, '');
     assert.match(failed.stderr, new RegExp('synthetic cleanup ' + code));
-    assert.equal(readFileSync(attempts, 'utf8'), expectedAttempts);
+    // A held code is retried until retryHeld's 10 s deadline (about 26 attempts); any other code fails at once.
+    const tries = Number(readFileSync(attempts, 'utf8'));
+    assert.ok(held ? tries >= 20 && tries <= 26 : tries === 1, String(tries));
     assert.ok(existsSync(lock)); assert.deepEqual(readFileSync(review), before);
     // A later invocation must not remove a lock it did not acquire.
     const blocked = invoke(code, 0);

@@ -1,4 +1,5 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { removePath, retryHeld } from './lib/held-files.ts';
 import { resolve, join, dirname, parse, relative, isAbsolute } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -251,7 +252,9 @@ export function install(input: InstallOptions, config: { env?: NodeJS.ProcessEnv
     if (!emptyMarkedContainer()) return;
     plan(`Remove empty AgentKit plugin container '${pluginRoot}'.`);
     if (input.dryRun) return;
-    unlinkSync(containerMarker); if (existsSync(join(pluginRoot, 'skills'))) rmdirSync(join(pluginRoot, 'skills')); rmdirSync(pluginRoot);
+    retryHeld(() => unlinkSync(containerMarker));
+    if (existsSync(join(pluginRoot, 'skills'))) retryHeld(() => rmdirSync(join(pluginRoot, 'skills')));
+    retryHeld(() => rmdirSync(pluginRoot));
   };
   const oldRegistrations = [...(manifest.registrations || [])];
   if (!manifest.registrations && manifest.hosts) for (const [host, names] of Object.entries(manifest.hosts)) for (const name of names) {
@@ -267,13 +270,13 @@ export function install(input: InstallOptions, config: { env?: NodeJS.ProcessEnv
     plan(`Remove managed registration '${entry.path}'.`);
     if (input.dryRun) return;
     if (entry.kind === 'link') {
-      unlinkSync(entry.path);
+      retryHeld(() => unlinkSync(entry.path));
     } else {
-      for (const file of Object.keys(entry.files!)) unlinkSync(join(entry.path, file));
-      rmdirSync(entry.path);
+      for (const file of Object.keys(entry.files!)) retryHeld(() => unlinkSync(join(entry.path, file)));
+      retryHeld(() => rmdirSync(entry.path));
     }
     const stop = join(hostRoot(entry.host), 'skills'); let parent = dirname(entry.path);
-    while (parent !== stop && !relative(stop, parent).startsWith('..') && !isAbsolute(relative(stop, parent)) && stat(parent)?.isDirectory() && !readdirSync(parent).length) { rmdirSync(parent); parent = dirname(parent); }
+    while (parent !== stop && !relative(stop, parent).startsWith('..') && !isAbsolute(relative(stop, parent)) && stat(parent)?.isDirectory() && !readdirSync(parent).length) { retryHeld(() => rmdirSync(parent)); parent = dirname(parent); }
   };
   const pointerBlocks = { ...manifest.pointerBlocks };
   const pattern = /<!-- agentkit-pointer:start -->.*?<!-- agentkit-pointer:end -->/gs;
@@ -383,8 +386,8 @@ export function install(input: InstallOptions, config: { env?: NodeJS.ProcessEnv
     if (manifest.hooksManaged) updateHooks(true);
     if (manifest.memoryKitHooks?.includes('codex')) updateCodexHooks(true);
     new Set([...Object.keys(pointerBlocks), ...Object.values(manifest.pointers || {})]).forEach(path => updatePointer(path, true));
-    if (!input.dryRun && existsSync(manifestPath)) unlinkSync(manifestPath);
-    if (input.force && exists) { plan(`Delete validated canonical checkout '${root}' (--force).`); if (!input.dryRun) rmSync(root, { recursive: true, force: true }); }
+    if (!input.dryRun && existsSync(manifestPath)) retryHeld(() => unlinkSync(manifestPath));
+    if (input.force && exists) { plan(`Delete validated canonical checkout '${root}' (--force).`); if (!input.dryRun) removePath(root, { Recursive: true, Force: true }); }
     return result('Uninstalled');
   }
   if (!input.registerOnly) {
