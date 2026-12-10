@@ -8,6 +8,7 @@ import { conversation } from './conversation.ts';
 import { temp, put, git, removeTree } from './lib/fixtures.ts';
 import { run } from './lib/process.ts';
 import { commandProfiles } from './invoke-codex-command.ts';
+import { removePath } from './lib/held-files.ts';
 
 const kit = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const hash = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -43,7 +44,7 @@ function fixture() {
 }
 type Fixture = ReturnType<typeof fixture>;
 function it(name: string, action: (f: Fixture) => void) {
-  test(name, () => { const f = fixture(); try { action(f); } finally { rmSync(f.base, { recursive: true, force: true }); } });
+  test(name, () => { const f = fixture(); try { action(f); } finally { removePath(f.base, { Recursive: true, Force: true }); } });
 }
 function snapshot(root: string): Record<string, string> {
   return Object.fromEntries(readdirSync(root, { recursive: true, withFileTypes: true }).filter(e => e.isFile())
@@ -98,9 +99,9 @@ syncBuiltinESMExports();
         if (Date.now() > deadline) throw new Error('Holder did not exit');
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
       }
-      rmSync(pidFile);
+      removePath(pidFile);
     }
-    rmSync(ready, { force: true });
+    removePath(ready, { Force: true });
   };
   const invoke = (request: unknown, holdMs = 300) => {
     release();
@@ -152,7 +153,7 @@ it('FAR-4: append, exact replay after later revision, conflict and distinct late
   const first = conversation(f.archive, f.fork), second = conversation(f.archive, f.attach);
   assert.equal(second.Revision, 2); assert.equal(second.Sources.length, 2);
   const before = snapshot(f.archive);
-  rmSync(f.source); rmSync(f.source2);
+  removePath(f.source); removePath(f.source2);
   assert.deepEqual(conversation(f.archive, f.fork), first);
   assert.deepEqual(conversation(f.archive, f.attach), second);
   assert.deepEqual(snapshot(f.archive), before);

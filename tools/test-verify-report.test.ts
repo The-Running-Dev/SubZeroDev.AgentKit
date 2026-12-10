@@ -1,13 +1,14 @@
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { run } from './lib/process.ts';
 import { getVerifyReportDocument, invokeVerifyReportCheck as check, verifyReportExitCode as exitCode } from './test-verify-report.ts';
-function temp(t: TestContext) { const root = mkdtempSync(join(tmpdir(), 'verify-report-')); t.after(() => rmSync(root, { recursive: true, force: true })); return root; }
+import { removePath } from './lib/held-files.ts';
+function temp(t: TestContext) { const root = mkdtempSync(join(tmpdir(), 'verify-report-')); t.after(() => removePath(root, { Recursive: true, Force: true })); return root; }
 const report = (...gates: object[]) => ({ gates });
 test('a Passed gate needs no detail, Valid, exit 0', () => {
   const r = check(report({ name: 'Pester', status: 'Passed' })); assert.equal(r.State, 'Valid'); assert.equal(r.Findings.length, 0); assert.equal(r.GateCount, 1); assert.equal(exitCode(r.State), 0);

@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { conversation } from './conversation.ts';
 import { conversationHost } from './conversation-host.ts';
 import { temp, put } from './lib/fixtures.ts';
 import { run } from './lib/process.ts';
+import { removePath } from './lib/held-files.ts';
 
 const prefix = 'mcp__codex_app__';
 const create = prefix + 'create_thread', forkTool = prefix + 'fork_thread', nav = prefix + 'navigate_to_codex_page', lookup = prefix + 'read_thread';
@@ -25,7 +26,7 @@ function fixture() {
 }
 type Fixture = ReturnType<typeof fixture>;
 function it(name: string, fn: (f: Fixture) => void) {
-  test(name, () => { const f = fixture(); try { fn(f); } finally { rmSync(f.root, { recursive: true, force: true }); } });
+  test(name, () => { const f = fixture(); try { fn(f); } finally { removePath(f.root, { Recursive: true, Force: true }); } });
 }
 it('HOST-1/2: unsupported host preserves package and returns portable packet without a call', f => {
   const result = f.invoke({ ...f.prepare, capabilities: { ...capabilities, host: 'unknown' }, authorization: undefined });
@@ -125,7 +126,7 @@ it('HOST-2: archive locks and pending portable writes block native calls', f => 
   f.invoke(f.prepare);
   put(f.root, '.conversation-lock/owner.json', '{"pid":123}');
   assert.throws(() => f.invoke(f.control('dispatch')), /ArchiveLocked/);
-  rmSync(join(f.root, '.conversation-lock'), { recursive: true });
+  removePath(join(f.root, '.conversation-lock'), { Recursive: true });
   put(f.root, '.conversation-pending.json', '{}');
   assert.throws(() => f.invoke(f.control('dispatch')), /IncompleteWrite/);
 });

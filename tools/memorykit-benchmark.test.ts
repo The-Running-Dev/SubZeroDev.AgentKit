@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { measurePair, NAMESPACE, seed } from './memorykit-benchmark.ts';
 import type { Context } from './memorykit.ts';
 import { run } from './lib/process.ts';
 import type { Runner } from './lib/process.ts';
+import { removePath } from './lib/held-files.ts';
 
 // Synthetic runner: deterministic regression coverage only, never cost evidence for MemoryKit.
 function fixture() {
@@ -79,5 +80,5 @@ test('real CLI: benchmark discovers targets across item- and byte-limited pages'
       assert.equal(p.automatic.targetHits, 3);
       assert.equal(p.browseSelect.targetHits, 3);
     }
-  } finally { rmSync(root, { recursive: true, force: true }); }
+  } finally { removePath(root, { Recursive: true, Force: true }); }
 });

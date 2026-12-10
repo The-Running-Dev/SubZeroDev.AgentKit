@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -8,6 +8,7 @@ import { run } from './process.ts';
 import { integerOption, parseOptions, requiredOption } from './options.ts';
 import { isMain, requireNode, supportedNode } from './runtime.ts';
 import { resolveKitRoot } from './kit-root.ts';
+import { removePath } from './held-files.ts';
 
 test('runs an argument array without interpreting shell metacharacters', () => {
   const values = ['two words', '"quoted"', "single'quote", '$(echo unsafe)', '& echo unsafe', '%PATH%', '日本語'];
@@ -69,13 +70,13 @@ function roots() {
 }
 test('prefers its own checkout, including a linked worktree', t => {
   const fixture = roots();
-  t.after(() => rmSync(fixture.root, { recursive: true, force: true }));
+  t.after(() => removePath(fixture.root, { Recursive: true, Force: true }));
   writeFileSync(join(fixture.own, '.git'), 'gitdir: elsewhere');
   assert.equal(resolveKitRoot(fixture.url, { AGENTKIT_HOME: fixture.installed }, fixture.home), fixture.own);
 });
 test('falls back to AGENTKIT_HOME and then HOME/.agent-kit', t => {
   const fixture = roots();
-  t.after(() => rmSync(fixture.root, { recursive: true, force: true }));
+  t.after(() => removePath(fixture.root, { Recursive: true, Force: true }));
   assert.equal(resolveKitRoot(fixture.url, { AGENTKIT_HOME: fixture.installed }, fixture.home), fixture.installed);
   const fallback = join(fixture.home, '.agent-kit');
   mkdirSync(fallback);
@@ -83,7 +84,7 @@ test('falls back to AGENTKIT_HOME and then HOME/.agent-kit', t => {
 });
 test('root resolution reports every checked location on failure', t => {
   const fixture = roots();
-  t.after(() => rmSync(fixture.root, { recursive: true, force: true }));
+  t.after(() => removePath(fixture.root, { Recursive: true, Force: true }));
   assert.throws(() => resolveKitRoot(fixture.url, {}, fixture.home), error => {
     const message = String(error);
     return message.includes(fixture.own) && message.includes('$AGENTKIT_HOME') && message.includes(join(fixture.home, '.agent-kit'));

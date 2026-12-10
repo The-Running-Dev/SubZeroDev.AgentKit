@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, rmSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { clearOverride, listProfiles, readOverrides, readPolicy, resolveAndValidate, resolveProfile, setOverride, validateAnthropic, validateOpenAI, verifyActive } from './model-profile.ts';
 import type { Policy } from './model-profile.ts';
 import { put, temp } from './lib/fixtures.ts';
 import { run } from './lib/process.ts';
+import { removePath } from './lib/held-files.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const policy = readPolicy(root);
@@ -268,7 +269,7 @@ const activeCases: [string, string, boolean | null][] = [
   ['my-alias', 'claude-sonnet-4-5', null],
 ];
 for (const [model, observed, expected] of activeCases) test(`verify-active: ${model} against ${observed} is ${expected}`, t => {
-  const home = temp(); t.after(() => rmSync(home, { recursive: true, force: true }));
+  const home = temp(); t.after(() => removePath(home, { Recursive: true, Force: true }));
   transcript(home, 'matching', [observed]);
   const r = verifyActive({ profile: 'small-edit', model, policy, home, env: { CLAUDE_CODE_SESSION_ID: 'matching' } });
   assert.equal(r.ModelMatch, expected);
@@ -278,7 +279,7 @@ for (const [model, observed, expected] of activeCases) test(`verify-active: ${mo
   assert.deepEqual(r.Active, { model: observed, effort: 'not recorded' });
 });
 test('verify-active keeps dynamic requests unverified even when the transcript repeats them', t => {
-  const home = temp(); t.after(() => rmSync(home, { recursive: true, force: true }));
+  const home = temp(); t.after(() => removePath(home, { Recursive: true, Force: true }));
   for (const model of ['inherit', 'default', 'best', 'opusplan']) for (const observed of [model, 'claude-opus-4-1-20250805']) {
     transcript(home, 'dynamic', [observed]);
     const r = verifyActive({ profile: 'small-edit', model, policy, home, env: { CLAUDE_CODE_SESSION_ID: 'dynamic' } });
@@ -286,7 +287,7 @@ test('verify-active keeps dynamic requests unverified even when the transcript r
   }
 });
 test('verify-active never substitutes a resolved model for the adapter request', t => {
-  const home = temp(); t.after(() => rmSync(home, { recursive: true, force: true }));
+  const home = temp(); t.after(() => removePath(home, { Recursive: true, Force: true }));
   setOverride({ profile: 'small-edit', provider: 'anthropic', model: 'sonnet', policy, home });
   transcript(home, 'stale', ['claude-sonnet-4-5-20250929']);
   const r = verifyActive({ profile: 'small-edit', model: 'haiku', policy, home, env: { CLAUDE_CODE_SESSION_ID: 'stale' } });
@@ -294,7 +295,7 @@ test('verify-active never substitutes a resolved model for the adapter request',
   assert.equal(r.Source.model, 'config'); assert.equal(r.ModelMatch, false); assert.ok(r.RegenerationNeeded);
 });
 test('verify-active leaves missing and unusable transcripts unknown', t => {
-  const home = temp(); t.after(() => rmSync(home, { recursive: true, force: true }));
+  const home = temp(); t.after(() => removePath(home, { Recursive: true, Force: true }));
   const env = { CLAUDE_CODE_SESSION_ID: 'unavailable' };
   const check = () => {
     const r = verifyActive({ profile: 'small-edit', policy, home, env });
@@ -307,7 +308,7 @@ test('verify-active leaves missing and unusable transcripts unknown', t => {
   }
 });
 test('verify-active reports an unreadable transcript as unknown', t => {
-  const home = temp(); t.after(() => rmSync(home, { recursive: true, force: true }));
+  const home = temp(); t.after(() => removePath(home, { Recursive: true, Force: true }));
   const path = transcript(home, 'unreadable', ['claude-haiku-5-5']);
   const preload = put(home, 'unreadable.cjs', `const fs = require('node:fs'); const read = fs.readFileSync;
 fs.readFileSync = function(path, ...args) { if (String(path) === ${JSON.stringify(path)}) throw Object.assign(new Error('fixture denied'), { code: 'EACCES' }); return read.call(this, path, ...args); };
@@ -317,7 +318,7 @@ require('node:module').syncBuiltinESMExports();`);
   const value = JSON.parse(r.stdout); assert.equal(value.Active, null); assert.equal(value.ModelMatch, null);
 });
 test('verify-active does not infer a subagent model from a different transcript', t => {
-  const home = temp(); t.after(() => rmSync(home, { recursive: true, force: true }));
+  const home = temp(); t.after(() => removePath(home, { Recursive: true, Force: true }));
   put(home, '.claude/projects/D--proj/parent/subagents/agent-child.jsonl', JSON.stringify({ type: 'assistant', message: { model: 'claude-haiku-5-5' } }));
   const r = verifyActive({ profile: 'small-edit', policy, home, env: { CLAUDE_CODE_SESSION_ID: 'parent' } });
   assert.equal(r.ModelMatch, null); assert.equal(r.Active, null);
@@ -332,7 +333,7 @@ const session = (home: string, main: string[], children: Record<string, string[]
   return verifyActive({ profile: 'small-edit', model: 'haiku', policy, home, env: { CLAUDE_CODE_SESSION_ID: 's' } });
 };
 test('verify-active reads the subagent transcript whose verify call is in flight', t => {
-  const home = temp(); t.after(() => rmSync(home, { recursive: true, force: true }));
+  const home = temp(); t.after(() => removePath(home, { Recursive: true, Force: true }));
   const r = session(home, [say('claude-opus-5-5', call('spawn', 'irrelevant')), say('claude-opus-5-5', call('m1', verifyCommand)), answer('m1')], {
     done: [say('claude-sonnet-5-5', call('d1', verifyCommand)), answer('d1')],
     child: [say('claude-haiku-5-5', call('c0', 'ls')), answer('c0'), say('claude-haiku-5-5', call('c1', verifyCommand))],
@@ -341,7 +342,7 @@ test('verify-active reads the subagent transcript whose verify call is in flight
   assert.match(r.Transcript || '', /subagents[\\/]agent-child\.jsonl$/);
 });
 test('verify-active reads the main transcript when its own verify call is in flight beside subagents', t => {
-  const home = temp(); t.after(() => rmSync(home, { recursive: true, force: true }));
+  const home = temp(); t.after(() => removePath(home, { Recursive: true, Force: true }));
   const r = session(home, [say('claude-opus-5-5', call('m1', verifyCommand.replace('--profile small-edit', '--profile=small-edit')))], {
     child: [say('claude-haiku-5-5', call('c1', verifyCommand)), answer('c1')],
     other: [say('claude-haiku-5-5', call('o1', verifyCommand.replace('small-edit', 'small-edit-two')))],
@@ -349,15 +350,15 @@ test('verify-active reads the main transcript when its own verify call is in fli
   assert.equal(r.Active?.model, 'claude-opus-5-5'); assert.equal(r.ModelMatch, false); assert.match(r.Transcript || '', /D--proj[\\/]s\.jsonl$/);
 });
 test('verify-active fails closed when the executing transcript is ambiguous or missing', t => {
-  const home = temp(); t.after(() => rmSync(home, { recursive: true, force: true }));
+  const home = temp(); t.after(() => removePath(home, { Recursive: true, Force: true }));
   const two = session(home, [say('claude-opus-5-5')], { a: [say('claude-haiku-5-5', call('a1', verifyCommand))], b: [say('claude-haiku-5-5', call('b1', verifyCommand))] });
   assert.equal(two.Active, null); assert.equal(two.ModelMatch, null); assert.match(two.Detail, /in flight in 2 transcripts/);
-  rmSync(join(home, '.claude/projects/D--proj/s'), { recursive: true });
+  removePath(join(home, '.claude/projects/D--proj/s'), { Recursive: true });
   const none = session(home, [say('claude-haiku-5-5')], { child: [say('claude-haiku-5-5', call('c1', verifyCommand)), answer('c1')] });
   assert.equal(none.Active, null); assert.equal(none.ModelMatch, null); assert.match(none.Detail, /cannot be identified/);
 });
 test('the verify-active CLI normalizes observed models and preserves unknown results', t => {
-  const home = temp(); t.after(() => rmSync(home, { recursive: true, force: true }));
+  const home = temp(); t.after(() => removePath(home, { Recursive: true, Force: true }));
   transcript(home, 'cli', ['claude-sonnet-4-5-20250929']);
   for (const [model, expected] of [['sonnet[1m]', true], ['haiku', false], ['inherit', null]] as const) {
     const r = cli(['--verify-active', '--profile', 'small-edit', '--model', model], { HOME: home, USERPROFILE: home, CLAUDE_CODE_SESSION_ID: 'cli' });

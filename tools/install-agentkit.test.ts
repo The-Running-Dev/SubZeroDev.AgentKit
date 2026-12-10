@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, mkdirSync, readdirSync, existsSync, cpSync, rmSync, rmdirSync, symlinkSync, readlinkSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, readdirSync, existsSync, cpSync, symlinkSync, readlinkSync } from 'node:fs';
 import { join, dirname, resolve, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { temp, put, git } from './lib/fixtures.ts';
@@ -8,6 +8,7 @@ import { run } from './lib/process.ts';
 import { getSkill } from './get-agentkit-skill.ts';
 import { install, installArguments, pointer, pointerStart, pointerEnd, hook, hash, memoryHook, CODEX_TRUST_NOTE } from './install-agentkit.ts';
 import type { InstallOptions, InstallResult, Manifest } from './install-agentkit.ts';
+import { removePath } from './lib/held-files.ts';
 
 const kit = resolve(dirname(fileURLToPath(import.meta.url)), '..'), front = join(kit, 'setup.ts');
 const read = (path: string) => readFileSync(path, 'utf8');
@@ -38,7 +39,7 @@ function snapshot(f: Fixture) {
   if (existsSync(join(f.root, '.git'))) { files.HEAD = git(f.root, 'rev-parse', 'HEAD'); files.status = git(f.root, 'status', '--porcelain'); }
   return files;
 }
-function it(name: string, action: (f: Fixture) => void) { test(name, () => { const f = fixture(); try { action(f); } finally { rmSync(f.base, { recursive: true, force: true }); } }); }
+function it(name: string, action: (f: Fixture) => void) { test(name, () => { const f = fixture(); try { action(f); } finally { removePath(f.base, { Recursive: true, Force: true }); } }); }
 
 // One case for each of the original 38 Pester It blocks.
 it('fresh setup uses selected installer and registers all hosts without changing the project', f => {
@@ -103,7 +104,7 @@ it('a refused override leaves every adapter as it was, so the corrected rerun re
 it('an adapter rewritten on disk but missing from the manifest is adopted when it holds exactly what this run writes', f => {
   const config = join(f.home, '.agent-kit-state/config.json'), asset = join(f.plugin, 'skills/asset-craft/SKILL.md'), profile = JSON.stringify({ modelProfiles: { 'asset-craft': { anthropic: { model: 'haiku' } } } });
   put(f.home, '.agent-kit-state/config.json', profile); success(f); const haiku = read(asset);
-  rmSync(config); success(f); assert.doesNotMatch(read(asset), /^model: haiku$/m);
+  removePath(config); success(f); assert.doesNotMatch(read(asset), /^model: haiku$/m);
   // The v2026.10.28 failure: the new adapter reached disk, the manifest kept the old hashes.
   writeFileSync(asset, haiku); writeFileSync(config, profile);
   const r = success(f); assert.deepEqual(r.Collisions, []); assert.ok(r.Operations.some(o => o.startsWith(`Adopt '${join(f.plugin, 'skills/asset-craft')}'`)));
@@ -164,7 +165,7 @@ it('Verify reports nothing installed when no manifest exists', f => { failure(f,
 it('ships Claude commands as the agentkit skills-directory plugin', f => { success(f); assert.equal(json(join(f.plugin, '.claude-plugin/plugin.json')).name, 'agentkit'); assert.ok(!existsSync(join(f.plugin, 'SKILL.md'))); const text = read(join(f.plugin, 'skills/align/SKILL.md')); assert.match(text, /description: 'AgentKit \/agentkit:align \(native\)/); assert.match(text, /`\/agentkit:align`/); assert.doesNotMatch(read(cskill(f, 'align')), /agentkit:/); assert.deepEqual(readdirSync(dirname(f.plugin)), ['agentkit']); });
 it('migrates bare Claude skill registrations from an earlier install into the plugin', f => {
   success(f, { hosts: ['claude'] }); const s = state(f); s.registrations = s.registrations!.filter(r => r.files?.['SKILL.md']).map(r => { const path = join(f.home, '.claude/skills', r.name); cpSync(r.path, path, { recursive: true }); return { ...r, path }; });
-  rmSync(f.plugin, { recursive: true }); saveState(f, s); assert.deepEqual(success(f, { hosts: ['claude'] }).Collisions, []);
+  removePath(f.plugin, { Recursive: true }); saveState(f, s); assert.deepEqual(success(f, { hosts: ['claude'] }).Collisions, []);
   for (const name of ['next', 'fix', 'align']) { assert.ok(!existsSync(join(f.home, '.claude/skills', name))); assert.ok(existsSync(join(f.plugin, 'skills', name, 'SKILL.md'))); } success(f, { verify: true });
 });
 it('leaves a foreign agentkit folder and earlier Claude registrations untouched', f => {
@@ -175,7 +176,7 @@ it('leaves a foreign agentkit folder and earlier Claude registrations untouched'
 // folder without pruning parents, and rewrites the manifest with only the bare registrations.
 function rollBack(f: Fixture) {
   const s = state(f), claude = s.registrations!.filter(r => r.host === 'claude');
-  for (const r of claude) { for (const file of Object.keys(r.files!)) rmSync(join(r.path, file)); rmdirSync(r.path); }
+  for (const r of claude) { for (const file of Object.keys(r.files!)) removePath(join(r.path, file)); removePath(r.path); }
   const bare = claude.filter(r => r.files?.['SKILL.md']).map(r => {
     const path = join(f.home, '.claude/skills', r.name), files = { 'SKILL.md': `legacy ${r.name}\n`, '.agentkit-owner': `AgentKit registration\nRoot: ${f.root}\nHost: claude\nName: ${r.name}\n` };
     for (const [name, text] of Object.entries(files)) put(path, name, text);
@@ -196,7 +197,7 @@ for (const [name, foreign] of [['a foreign file in the container', 'notes.md'], 
   it(`a rolled-back plugin container holding ${name} still collides and is left unchanged`, f => {
     success(f); rollBack(f);
     if (foreign) put(f.plugin, foreign, 'my own bytes');
-    else { const target = join(f.base, 'elsewhere'); mkdirSync(target); rmSync(join(f.plugin, 'skills'), { recursive: true }); symlinkSync(target, join(f.plugin, 'skills'), process.platform === 'win32' ? 'junction' : 'dir'); }
+    else { const target = join(f.base, 'elsewhere'); mkdirSync(target); removePath(join(f.plugin, 'skills'), { Recursive: true }); symlinkSync(target, join(f.plugin, 'skills'), process.platform === 'win32' ? 'junction' : 'dir'); }
     const before = snapshot(f); assert.ok(success(f).Collisions.includes(f.plugin));
     assert.ok(!existsSync(join(f.plugin, '.claude-plugin'))); if (foreign) assert.equal(read(join(f.plugin, foreign)), 'my own bytes');
     for (const [path, value] of Object.entries(before)) if (path.startsWith(f.plugin)) assert.equal(snapshot(f)[path], value, path);
@@ -206,7 +207,7 @@ for (const [name, foreign] of [['a foreign file in the container', 'notes.md'], 
 it('an empty plugin container without this runtime\'s owner marker still collides and is left in place', f => {
   success(f); rollBack(f); writeFileSync(marker(f), 'AgentKit plugin container\nRoot: /some/other/runtime\n');
   assert.ok(success(f).Collisions.includes(f.plugin)); assert.equal(read(marker(f)), 'AgentKit plugin container\nRoot: /some/other/runtime\n');
-  rmSync(marker(f)); const r = success(f);
+  removePath(marker(f)); const r = success(f);
   assert.ok(r.Collisions.includes(f.plugin)); assert.ok(r.Operations.some(o => /only an empty skills folder and no AgentKit owner marker/.test(o)));
   assert.deepEqual(readdirSync(f.plugin), ['skills']); success(f, { uninstall: true }); assert.deepEqual(readdirSync(f.plugin), ['skills']);
 });
@@ -285,7 +286,7 @@ it('a malformed settings file stops the install before anything is written', f =
   for (const [path, text] of [[codexHooks(f), '{ not json'], [f.settings, '{"hooks": []}'], [memoryConfig(f), '[1]']] as const) {
     const old = existsSync(path) ? read(path) : undefined; put(dirname(path), basename(path), text);
     const before = snapshot(f); failure(f, /Fix or move it, then run setup again/, mk); assert.deepEqual(snapshot(f), before);
-    if (old === undefined) rmSync(path); else writeFileSync(path, old);
+    if (old === undefined) removePath(path); else writeFileSync(path, old);
   }
   put(f.codex, 'hooks.json', '{ not json'); saveState(f, { ...state(f), memoryKitHooks: ['codex'] });
   const r = failure(f, /Unhealthy/, { verify: true }); assert.match(r.stdout, /hooks.json' is not valid JSON/);
@@ -317,7 +318,7 @@ it('Codex without a home gets no MemoryKit hooks unless it is named', f => {
 });
 it('verify reports a MemoryKit store or CLI that no longer exists', f => {
   const mk = memoryKit(f); mkdirSync(mk.memorykitStore); success(f, mk); assert.equal(success(f, { verify: true }).State, 'OK');
-  rmSync(mk.memorykitStore, { recursive: true });
+  removePath(mk.memorykitStore, { Recursive: true });
   const r = failure(f, /Unhealthy/, { verify: true }); assert.match(r.stdout, /MemoryKit store '.+memory store' named in '.+memorykit.json' does not exist/);
   writeFileSync(mk.memorykitStore, 'a file'); failure(f, /store '.+memory store' does not exist or is not a directory/, mk);
 });

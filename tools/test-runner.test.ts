@@ -1,19 +1,20 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { run } from './lib/process.ts';
 import { SERIAL_MARKER, type RunVerdict } from './lib/test-run.ts';
 import { FILE_TIMEOUT_ENV } from './test-runner.ts';
+import { removePath } from './lib/held-files.ts';
 
 // Each fixture is a copy of the real runner in a temporary tree, so these tests exercise the
 // discovery, processes and accounting a real run uses, not a second implementation.
 function tree(t: TestContext, files: Record<string, string>) {
   // Spaces also exercise file URLs and command arguments on Windows.
   const root = mkdtempSync(join(tmpdir(), 'agentkit test runner '));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => removePath(root, { Recursive: true, Force: true }));
   mkdirSync(join(root, 'tools', 'lib'), { recursive: true });
   copyFileSync(new URL('../package.json', import.meta.url), join(root, 'package.json'));
   for (const path of ['package.json', 'test-runner.ts', 'lib/runtime.ts', 'lib/test-run.ts', 'lib/test-reporter.ts', 'lib/test-selection.ts', 'lib/held-files.ts']) {
@@ -37,7 +38,7 @@ function runner(root: string, args: string[] = [], timeoutMs?: number) {
 
 function logFile(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'agentkit-runner-log-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => removePath(dir, { Recursive: true, Force: true }));
   return join(dir, 'spans.jsonl');
 }
 

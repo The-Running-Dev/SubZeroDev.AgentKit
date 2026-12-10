@@ -106,17 +106,30 @@ test('S48.5 findBypasses reports a direct call by file, line and text, and accep
   assert.deepEqual(findBypasses([{ Path: 'tools/lib/held-files.ts', Text: call('rm') }]), []);
 });
 
+test('S49.1 a direct rmSync is reported by line; one handed to retryHeld or marked with a reason is not', () => {
+  const text = [`${call('rm')}`, `retryHeld(() => ${call('rm')});`, `${call('rm')} ${DIRECT_MARKER} the fixture owns the path`].join('\n');
+  assert.deepEqual(findBypasses([{ Path: 'tools/y.test.ts', Text: text }]), [{ File: 'tools/y.test.ts', Line: 1, Text: call('rm') }]);
+});
+
+test('S49.2 a marker with no reason after it counts as a bypass', () => {
+  for (const tail of ['', '   ', '\t']) {
+    const line = `${call('rm')} ${DIRECT_MARKER}${tail}`;
+    assert.deepEqual(findBypasses([{ Path: 'tools/z.test.ts', Text: line }]).map(b => b.Line), [1]);
+  }
+});
+
 const toolsRoot = fileURLToPath(new URL('..', import.meta.url));
 function sources(dir: string): string[] {
   return readdirSync(dir).flatMap(name => {
     const path = join(dir, name);
     if (statSync(path).isDirectory()) return name === 'node_modules' ? [] : sources(path);
-    return name.endsWith('.ts') && !name.endsWith('.test.ts') ? [path] : [];
+    return name.endsWith('.ts') ? [path] : [];
   });
 }
-test('S48.5 no non-test source under tools/ deletes or renames around the helper', () => {
+test('S48.5 S49.1 no source or test under tools/ deletes or renames around the helper', () => {
   const files = sources(toolsRoot).map(path => ({ Path: `tools/${relative(toolsRoot, path)}`, Text: readFileSync(path, 'utf8') }));
-  assert.ok(files.some(f => f.Path.replaceAll('\\', '/') === 'tools/conversation.ts'));
+  const scanned = new Set(files.map(f => f.Path.replaceAll('\\', '/')));
+  for (const path of ['tools/conversation.ts', 'tools/conversation-memory.test.ts', 'tools/lib/held-files.test.ts']) assert.ok(scanned.has(path), path);
   const found = findBypasses(files);
   assert.deepEqual(found, [], found.map(b => `${b.File}:${b.Line} ${b.Text}`).join('\n'));
 });

@@ -1,11 +1,12 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { run } from './lib/process.ts';
 import { getCommitRangeShas } from './test-no-attribution.ts';
+import { removePath } from './lib/held-files.ts';
 const skipHook = !run('sh', ['--version']).found;
 const hookPath = fileURLToPath(new URL('./git-hooks/commit-msg', import.meta.url));
 function hook(lines: string[]) {
@@ -14,7 +15,7 @@ function hook(lines: string[]) {
     const path = join(root, 'message.txt'); writeFileSync(path, lines.join('\n') + '\n');
     const result = run('sh', [hookPath, path]);
     return { code: result.code, text: readFileSync(path, 'utf8').replace(/\r\n/g, '\n') };
-  } finally { rmSync(root, { recursive: true, force: true }); }
+  } finally { removePath(root, { Recursive: true, Force: true }); }
 }
 test('hook strips Claude trailer and preceding blank line', { skip: skipHook }, () => { assert.equal(hook(['Fix the thing', '', 'Co-authored-by: Claude <noreply@anthropic.com>']).text, 'Fix the thing\n'); });
 test('hook strips Codex trailer', { skip: skipHook }, () => { assert.equal(hook(['Fix the thing', '', 'Co-authored-by: Codex <noreply@openai.com>']).text, 'Fix the thing\n'); });
@@ -33,7 +34,7 @@ before(() => {
   const messages = ['Clean commit, no attribution', 'Second clean commit, no attribution', 'Add a feature\n\nCo-authored-by: Claude <noreply@anthropic.com>', 'Add another feature\n\nGenerated with [Claude Code](https://claude.com/claude-code)'];
   for (const [i, message] of messages.entries()) { writeFileSync(join(root, 'file.txt'), String(i)); git('add', 'file.txt'); git('-c', 'core.hooksPath=', 'commit', '-q', '-m', message); shas.push(git('rev-parse', 'HEAD')); }
 });
-after(() => { if (root) rmSync(root, { recursive: true, force: true }); });
+after(() => { if (root) removePath(root, { Recursive: true, Force: true }); });
 const gate = (base: string, head: string) => run(process.execPath, [fileURLToPath(new URL('./test-no-attribution.ts', import.meta.url)), '--base-sha', base, '--head-sha', head], { cwd: root });
 test('gate passes a clean range', () => { assert.equal(gate(shas[0], shas[1]).code, 0); });
 test('gate rejects a co-authored trailer', () => { assert.equal(gate(shas[0], shas[2]).code, 1); });

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { put, temp } from './lib/fixtures.ts';
 import { run } from './lib/process.ts';
@@ -8,6 +8,7 @@ import { evaluateLedger as evaluate, ledgerExitCode } from './test-review-ledger
 import { auditArgs, ciArgs, npmCliPath, rebuildArgs } from './fixtures/rea-installer/helpers.ts';
 import { install as defective } from './fixtures/rea-installer/install-defective.ts';
 import { install as fixed } from './fixtures/rea-installer/install-fixed.ts';
+import { removePath } from './lib/held-files.ts';
 
 const script = fileURLToPath(new URL('./test-review-ledger.ts', import.meta.url));
 const passed = { Syntax: 'passed — tsc', Unit: 'passed — 12/12', Integration: 'not applicable — one component', 'Entry point': 'passed — ran main against a mock', 'End to end': 'passed — ran it for real' };
@@ -137,7 +138,7 @@ test('the command line: a missing record exits 2, an over-budget one exits 1', (
     const r = run(process.execPath, [script, '--path', path, '--quiet']);
     assert.equal(r.code, 1); assert.equal(JSON.parse(r.stdout).Problems[0].Check, 'OverBudget');
     assert.notEqual(run(process.execPath, [script, '--quiet']).code, 0);
-  } finally { rmSync(root, { recursive: true, force: true }); }
+  } finally { removePath(root, { Recursive: true, Force: true }); }
 });
 
 // The REA installer, replayed: helper tests pass on both copies; only the entry point tells them apart.
