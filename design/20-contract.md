@@ -112,6 +112,7 @@ surface is `git show v2026.09.24:design/20-contract.md`.
 `design/` (`00-brief.md`, `10-design.md`, `20-contract.md`, `30-slices.md`, `90-decisions.md`,
 `redteam/`), `AGENTS.md` and `CLAUDE.md` (the shared-contract pointer section only),
 `.github/ISSUE_TEMPLATE/` (`/install` only), `.git/hooks/commit-msg`, `.github/gates.json` (read only),
+`.github/agentkit-no-checks.json` (read only, from the default branch),
 `.claude/gates.json`, `reviews/` (`/redteam` on a deliverable),
 `.claude/verify-report.json`, `.claude/session-costs.tsv` (appended by the global `SessionEnd`
 hook). Nothing else; in particular, no repository `settings.json` and no version stamp. Project
@@ -697,3 +698,167 @@ No other file is added.
 - Whether 10 seconds outlasts every Windows hold the CI runners produce.
 - How long claude.ai takes to sync a new version back, and so how often 480 seconds ends in a
   hand-over.
+
+## Round 2026-12-10 — a checked review fold, a declared no-CI merge and a verify that names each change
+
+To be built. `design/10-design.md` § *Round 2026-12-10 — a checked review fold* is the design.
+Where this section conflicts with an earlier one on non-blocking review findings, a merge with no
+checks reported, or verify's changed-registration issue, this section wins.
+
+### Invariants
+
+- **Only `BLOCKING` findings and fold-ins are fixed in a deliverable's correction.** A fold-in is
+  `NON-BLOCKING`, has evidence, changes only slice files and needs no new decision; every other
+  finding goes to one follow-up issue or nowhere. Maintained by `AGENTS.shared.md` § *Review
+  budget*, applied by `/next` step 5 and `/fix`'s review step.
+- **A fold commit changes only paths the deliverable's diff changes at the reviewed revision.**
+  Maintained by `tools/check-fold-scope.ts`, run before the correction's push.
+- **The review budget is unchanged**: one review, one consolidated correction, one re-review,
+  which covers the fold commit. Maintained by `AGENTS.shared.md`.
+- **A merge with no checks happens only when every condition of *confirmed no checks* held when
+  it was read**: base is the default branch, a valid declaration at the default branch's tip, no
+  workflow file at the head or that tip, an empty status rollup on the head, and no required status
+  check or workflow by classic protection or rules. Maintained by `confirmNoChecks` in
+  `tools/merge-pull-request.ts`.
+- **Only two refusals are read as "nothing required"**: `NotProtected` and `PlanUnavailable`.
+  Every other failure of a confirmation read refuses. Maintained by `confirmNoChecks`.
+- **Only `tools/lib/github.ts` reads gh's wording.** Unchanged; its test still scans for bypasses.
+- **The kit never writes `.github/agentkit-no-checks.json`.** Maintained by its absence from every
+  writer.
+- **Verify writes nothing**, and its health is `Unhealthy` for exactly the registrations `owned`
+  rejects, as before. Maintained by `tools/install-agentkit.ts`.
+- **Every registration `owned` rejects appears once in `Changed` and once in `Issues`.**
+  Maintained by verify.
+
+### Public surface
+
+`AGENTS.shared.md` § *Review budget*: the sentence "Only `BLOCKING` forces a correction; the rest
+go into one follow-up issue or nowhere." becomes, in substance, "Only `BLOCKING` forces a
+correction. A `NON-BLOCKING` finding with evidence whose fix stays inside the files the deliverable
+already changes, and needs no new decision, is fixed in the same correction as one commit of its
+own, checked by `tools/check-fold-scope.ts`; the rest go into one follow-up issue or nowhere." The
+improvement rule beneath it names fold-ins as meeting it.
+
+`skills/next/SKILL.md` step 5 triage gains a fold-in bullet ahead of the non-blocking one, and the
+correction step runs the check. `skills/fix/SKILL.md`'s review step names the same rule.
+
+`tools/check-fold-scope.ts`:
+
+```ts
+export interface FoldScopeOptions {
+  RepoRoot: string;
+  Reviewed: string;      // the revision the review read
+  Fold: string;          // the fold commit
+  Base?: string;         // default: the remote default branch, origin/HEAD resolved
+}
+export interface FoldScopeResult {
+  State: 'Within' | 'Outside' | 'Invalid';
+  Reviewed: string; Fold: string; Base: string;   // full SHAs; '' when unresolved
+  SliceFiles: string[]; FoldFiles: string[];
+  Outside: string[];     // FoldFiles not in SliceFiles, sorted
+  Detail: string;
+}
+export function checkFoldScope(options: FoldScopeOptions, run?: Runner): FoldScopeResult;
+export function cli(argv: string[]): number;
+```
+
+- CLI: `--repo-root <path> --reviewed <rev> --fold <rev> [--base <ref>]`; prints the result as
+  JSON. Exit 0 `Within`, 1 `Outside`, 2 `Invalid` or a bad argument.
+- `Invalid` when a revision does not resolve, the fold commit has other than one parent, or the
+  reviewed revision is not its ancestor.
+- Paths are compared repository-relative with `/` separators; a rename counts as its old and new
+  path.
+
+`tools/lib/github.ts`:
+
+```ts
+export type GhFailure =
+  | 'GhMissing' | 'AuthRequired' | 'NotFound' | 'NoChecks' | 'RateLimited' | 'TimedOut'
+  | 'Unparseable' | 'Failed' | 'NotProtected' | 'PlanUnavailable';
+```
+
+`NotProtected` is gh's stderr containing "Branch not protected", and `PlanUnavailable` is it
+containing "Upgrade to GitHub Pro or make this repository public", both matched case-insensitively.
+Both rows sit ahead of `AuthRequired` and `NotFound` in the wording table.
+
+`tools/merge-pull-request.ts`:
+
+```ts
+export type NoChecksStep = 'Base' | 'Declaration' | 'Workflows' | 'Statuses' | 'Protection' | 'Rules';
+export interface NoChecksConfirmation {
+  Confirmed: boolean;
+  Step: NoChecksStep | '';   // the step that refused; '' when confirmed
+  Reason: string;            // the declaration's reason when confirmed
+  Detail: string;
+}
+export function confirmNoChecks(repository: string, pullRequest: number, headSha: string,
+  gh: Gh): NoChecksConfirmation;
+
+export interface MergeResult {
+  // existing fields unchanged
+  Unchecked: boolean;        // true when it merged, or would, under confirmed no checks
+  UncheckedReason: string;   // the declaration's reason; '' otherwise
+}
+```
+
+- `confirmNoChecks` runs only when the check wait returned `NoChecksConfigured`. Not confirmed:
+  the result is `NotEvaluated`, `Refusal: 'NoChecksConfigured'`, `Detail` naming the step and what
+  it read, exit 2, as today.
+- Confirmed: the rest of `invokeMerge` runs unchanged, and a `Merged` or `WouldMerge` result
+  carries `Unchecked: true`.
+
+`tools/install-agentkit.ts`:
+
+```ts
+export type ChangeReason =
+  'OtherRoot' | 'Missing' | 'ReplacedByLink' | 'Retargeted' | 'Replaced' | 'Edited' | 'Unreadable';
+export interface ChangedRegistration {
+  Host: string; Name: string; Path: string; Reason: ChangeReason;
+  Target: string;        // a link's resolved target as it reads; '' otherwise
+  Repository: string;    // nearest folder at or above Target holding .git; '' when none
+  Files: string[];       // Edited: names added, removed or differing, sorted; [] otherwise
+  Error: string;         // Unreadable: the error text; '' otherwise
+}
+export function describeChange(entry: Registration, root: string): ChangedRegistration;
+```
+
+- The verify result gains `Changed: ChangedRegistration[]`, in manifest order.
+- Each changed registration adds one `Issues` line, replacing the per-host count line:
+  `<host>: <path> changed outside AgentKit: <reason words>.` The reason words are "it belongs to
+  another kit root", "it is missing", "replaced by a link to <target>", "the link now points to
+  <target>", "replaced by something that is not what AgentKit wrote", "<n> file(s) differ: <first
+  five names>", or "it could not be read: <error>". A link adds " (in the git repository
+  <repository>)" when there is one.
+
+### Persisted schemas
+
+**`.github/agentkit-no-checks.json`** (read only, from the default branch's tip):
+
+```json
+{ "checks": "none", "reason": "<one line on why this repository has no CI>" }
+```
+
+Valid only when it parses as an object with exactly these two keys, `checks` equal to `"none"` and
+`reason` a non-empty string. Anything else is invalid, and invalid refuses.
+
+No other file is added. The kit's list of files it reads in a repository gains this one.
+
+### Error semantics
+
+| Module | Raises | When | Retryable | The caller |
+|---|---|---|---|---|
+| `check-fold-scope.ts` | `Outside`, exit 1, paths listed | A fold path is not a slice file | yes, after removing those fixes | `/next` moves those findings to the follow-up issue and re-runs the check |
+| `check-fold-scope.ts` | `Invalid`, exit 2 | A revision does not resolve, the fold commit is a merge or has no parent, or the reviewed revision is not its ancestor | no | Rebuild the fold commit on top of the reviewed revision |
+| `merge-pull-request.ts` | `NotEvaluated`, `NoChecksConfigured`, `Step` in `Detail` | Any confirmed-no-checks condition fails, or a read is not definite | yes, once the cause changes | Stop on it, as today: the user merges, or the repository gains CI or a declaration |
+| `merge-pull-request.ts` | `Refused` with its existing names | Unresolved threads or a moved head after confirmation | as today | As today |
+| `lib/github.ts` | `NotProtected`, `PlanUnavailable` | gh's stderr carries that wording | no | `confirmNoChecks` reads it as nothing required; every other caller as any failure |
+| `install-agentkit.ts` (verify) | `Unhealthy` with one issue line per change | `owned` rejects a registration | — | The user decides; verify changes nothing |
+
+### Unresolved
+
+- Whether GitHub keeps the wording of "Branch not protected" and the plan message. A change makes
+  the merge refuse, which is safe.
+- Whether a declared repository should be refused when a status check appears on the head after
+  the rollup was read. The design accepts that window.
+- How `/fix`, which has no slice, names its slice files: the design takes the fix branch's own
+  diff from the default branch.

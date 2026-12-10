@@ -202,3 +202,60 @@ finishes inside the agent's limit. A local gate run installs packages itself, on
 5. The retry helper, the upload wait and the install step ship in the kit for every repository.
    The main re-run skip stays in this repository's CI. Other repositories change nothing unless
    they opt in.
+
+## Round 2026-12-10 — small review fixes ride in the slice, repositories without CI merge, and verify names what changed
+
+The plan above is finished. This round takes three improvements the user chose on 2026-12-10 from
+the day's builds and fixes. No issue was open.
+
+**Problem.** Every non-blocking review finding becomes a follow-up issue. Eleven were opened and
+closed in nine days (#555, #557, #560, #574, #577, #579, #581, #583, #588, #596, #597). Each fix
+then cost its own branch, pull request and full CI run, about 8 minutes on Windows. Most of those
+fixes touched only files the slice had just changed. The merge script refuses every pull request
+in a repository with no CI, because `gh` answers "no checks reported", and it cannot tell "this
+repository has no CI" from "CI has not started yet". Both SubZeroDev.Settings pull requests that
+day (#1, #2) were merged by hand for that reason. `setup.ts --verify` reported
+"codex: 42 registration(s) changed outside AgentKit" and nothing else. Finding the cause, junctions
+that the Settings sync had pointed into the SubZeroDev.Settings repository, took a manual search.
+
+**Goal.** A small, evidenced review fix lands in the slice it was found in. A repository that has
+said it has no CI merges through the guarded script. Verify says which registration changed and
+why.
+
+**Done when**
+
+- `/next` folds an evidenced non-blocking finding into the slice's one correction when its fix
+  stays inside the files the slice already changed and needs no new decision, and a script refuses
+  a fold that touches any other file. Everything else still goes to one follow-up issue.
+- `tools/merge-pull-request.ts` merges a pull request in a repository whose default branch
+  declares no checks, when nothing is required and nothing ran or reported on the head. Every other
+  "no checks reported" still refuses.
+- `setup.ts --verify` prints one line per changed registration, with its path and reason, and the
+  link target and owning repository where there is one. Its JSON carries the same as a list.
+
+**Non-goals**
+
+- A second review round, or any change to the review budget's size.
+- Merging any repository whose checks failed, are pending, or are required.
+- The kit deciding on its own that a repository has no CI, or writing the declaration for it.
+- Verify repairing, converting or deleting anything it did not install.
+- Changing install, update or uninstall behaviour.
+
+**Premises agreed 2026-12-10**
+
+1. A non-blocking finding is folded into the slice only when it has evidence, its fix stays inside
+   files the slice already changes, and it needs no new design decision. Anything else still goes
+   to a follow-up issue. The budget stays one consolidated correction and one re-review, and the
+   re-review covers the folded fixes too.
+2. The fold rule goes into the shared contract for every kit repository, not only this one's
+   `/next`, because the review rule lives there.
+3. A repository says it has no CI. The merge script never infers it. The declaration lives on the
+   default branch, so a pull request cannot grant itself one. The script merges only when the
+   declaration is there, the head has no workflow files, and no check or status was ever reported
+   on the head. Anything else, or anything unclear, refuses as today. Settings gets the
+   declaration through one pull request the user merges by hand, one last time.
+4. Verify still reports only, and repairs nothing. It lists each changed registration with its
+   path and one reason: replaced by a link (its target, and which git repository holds the
+   target), edited, or missing.
+5. A registration counts as changed whenever it is not what AgentKit wrote, even when its files
+   match byte for byte, because whoever owns the replacement can change it later.
