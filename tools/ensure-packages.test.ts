@@ -121,6 +121,22 @@ test('S50.4 an unknown option or a project outside the root, missing or not a fo
   assert.equal(calls.length, 0);
 });
 
+test('a child folder whose name starts with two dots is inside the root (#601)', () => {
+  const root = temp(); project(root, '..x'); project(root, 'sub/..y');
+  const { runner, calls } = fakeRunner();
+  assert.equal(runCli(['--repo-root', root, '--project', '..x', '--project', 'sub/..y'], runner, () => {}, () => {}), 0);
+  assert.deepEqual(calls.map(call => call.cwd), [join(root, '..x'), join(root, 'sub', '..y')]);
+});
+
+test('a project that climbs out of the root through a child folder still exits 2 (#601)', () => {
+  const root = temp(); project(root, '.'); project(root, 'videos');
+  const { runner, calls } = fakeRunner();
+  for (const project of ['videos/../..', '../' + 'outside']) {
+    assert.equal(runCli(['--repo-root', root, '--project', project], runner, () => {}, () => {}), 2, project);
+  }
+  assert.equal(calls.length, 0);
+});
+
 test('S50.4 with no --project the root alone is handled', () => {
   const root = temp(); project(root, '.'); project(root, 'videos');
   const { runner, calls } = fakeRunner();
