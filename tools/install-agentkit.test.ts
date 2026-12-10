@@ -34,7 +34,7 @@ const saveState = (f: Fixture, value: Manifest) => put(f.home, '.agent-kit-state
 const cskill = (f: Fixture, name = 'next') => join(f.codex, 'skills', name, 'SKILL.md');
 function snapshot(f: Fixture) {
   const files: Record<string, string> = {};
-  const walk = (path: string) => { if (!existsSync(path)) return; for (const item of readdirSync(path, { withFileTypes: true })) { const p = join(path, item.name); if (item.isDirectory()) { files[p + '/'] = 'dir'; walk(p); } else if (item.isFile()) files[p] = hash(readFileSync(p)); } };
+  const walk = (path: string) => { if (!existsSync(path)) return; for (const item of readdirSync(path, { withFileTypes: true })) { const p = join(path, item.name); if (item.isDirectory()) { files[p + '/'] = 'dir'; walk(p); } else if (item.isFile()) files[p] = hash(readFileSync(p)); else if (item.isSymbolicLink()) files[p] = `link:${readlinkSync(p)}`; } };
   for (const path of [join(f.home, '.claude'), join(f.home, '.copilot'), join(f.home, '.agent-kit-state'), f.codex, f.project]) walk(path);
   if (existsSync(join(f.root, '.git'))) { files.HEAD = git(f.root, 'rev-parse', 'HEAD'); files.status = git(f.root, 'status', '--porcelain'); }
   return files;
