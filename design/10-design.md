@@ -385,7 +385,7 @@ today.
 6. prints the three hand-over steps.
 
 It then watches `~/.claude/skills/synced/` for a copy that carries the build's SHA, for up to
-`--wait-seconds`: 600 by default, and 0 skips the watch.
+`--wait-seconds`: 480 by default, and 0 skips the watch.
 
 - If the copy is seen, the command settles the pending build through `settlePending`, which records
   the upload as `--uploaded` does, and reports `Confirmed`.
@@ -556,7 +556,7 @@ tools/lib/held-files.test.ts ── scans every tools/**/*.ts for a bypass
 
 tools/publish-chat-bundle.ts (default wait only)
 
-.github/gates.json `node / install` local ──► tools/ensure-packages.ts ──► tools/lib/process.ts ──► npm ci
+.github/gates.json `node / install` local ──► tools/ensure-packages.ts ──► tools/lib/process.ts ──► node <npm-cli.js> ci
 ```
 
 - **`verify.yml`'s `checks` job** owns the record. It already runs on every event, so the record
@@ -571,8 +571,9 @@ tools/publish-chat-bundle.ts (default wait only)
 - **`tools/lib/held-files.test.ts`** owns the bypass scan, as `tools/lib/github.test.ts` owns the
   gh scan. The scan is textual.
 - **`tools/ensure-packages.ts`** owns the package record. It starts `npm` only through
-  `tools/lib/process.ts`, never reads the network itself, and writes only inside each project's
-  `node_modules`.
+  `tools/lib/process.ts`, as npm's own `npm-cli.js` under the running Node, since `npm` is a
+  `.cmd` shim on Windows that cannot be started without a shell. It never reads the network
+  itself, and writes only inside each project's `node_modules`.
 - **`tools/test-gates-cache.ts`** is unchanged. The install step reaches the gate run through the
   `local` field the previous round added.
 

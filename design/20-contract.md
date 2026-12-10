@@ -94,7 +94,7 @@ surface is `git show v2026.09.24:design/20-contract.md`.
 | `decisions.ts` | one of `--rotate`, `--show <words>`, `--since <YYYY-MM-DD>`; `[--repo-root --limit]` | `--rotate`: `State` Rotated / Unchanged / Refused with `Moved`, `Written` (paths) and `Refusal` (`Code`, `Path`, `Line`, `Message`); moves the oldest entries of `design/90-decisions.md` into `design/decisions/` and rewrites its `## Index`; exit 0, 1 when Refused. `--show`, `--since`: `State` Found / NotFound with `Entries`, read-only; exit 1 when NotFound |
 | `adopt-project.ts` | `--plan`, `[--repo-root --brief --design --contract]` | Writes the prepared plan and the missing design documents into a repository on a feature branch, then ensures its project files; `State` Publish with `Branch`, `Written`, `Project`, `Detail`. Throws on the default branch, a plan without unique `## S<n>` headings, or an occupied or divergent `design/`; never overwrites |
 | `build-chat-bundle.ts` | `--out-dir`, `[--kit-root --force]` | Builds the `agentkit-chat` skill folder and plugin and their `.skill` and `-plugin.zip` archives, with `Tag`, `Sha`, `Commands`, `Plugin`, `Skill`, `SkillArchive`, `PluginArchive`, `DescriptionLength` |
-| `publish-chat-bundle.ts` | `[--kit-root --url --wait-seconds --no-open --manual --check --uploaded]` | `--check`: the chat-bundle status, read-only. `--uploaded`: records the pending build as uploaded. Otherwise builds, copies the archive path, opens the plugin page unless `--no-open`, prints the steps to stderr and watches the synced copy for `--wait-seconds` (600); `Status` Confirmed / HandedOver with `Next`. `--manual` is accepted and ignored; exit 0, 1 when the build or `--url` fails |
+| `publish-chat-bundle.ts` | `[--kit-root --url --wait-seconds --no-open --manual --check --uploaded]` | `--check`: the chat-bundle status, read-only. `--uploaded`: records the pending build as uploaded. Otherwise builds, copies the archive path, opens the plugin page unless `--no-open`, prints the steps to stderr and watches the synced copy for `--wait-seconds` (480); `Status` Confirmed / HandedOver with `Next`. `--manual` is accepted and ignored; exit 0, 1 when the build or `--url` fails |
 | `publish-release.ts` | `[--repo-root --default-branch --repository --workflow --allowed-signers --out-dir --dry-run --skip-unready]` | `State` Released / DryRun / Refused / Skipped / Failed / TagPushed with `Refusal`, `Tag`, `PreviousTag`, `HeadSha`, `Signature`, `Archive`, `Checksum`, `Sha256`, `Pushed`, `ReleaseUrl`, `TagRemoved`; refuses unless `main` is clean, equals `origin/main` and `verify` passed on HEAD; signs the tag with SSH and keeps it only if it verifies against `.github/allowed_signers`; `--dry-run` stops before the push; `--skip-unready` (the release after each `verify` run on `main`) reports the not-ready refusals — head already tagged, head not `origin/main`, `verify` not run or pending — as `Skipped`; exit 0 / 1 / 2 (TagPushed) |
 | `memorykit.ts` | `--action`, `[--project --namespace --kind --content --reason --evidence --statement --accept --id --expected-revision --verification --text --limit --include-candidates --max-bytes --host --hook --filter-kind --cursor --preview-chars --select]` | Project memories through MemoryKit's CLI: `remember` / `recall` / `show` / `correct` / `accept` / `context`, plus an interactive browse flow: `capabilities` (installed version and whether `browse` is supported / unsupported / unknown, from `setup --help`), `browse` (one bounded page of summaries, each with a preview of at most 256 characters that is unfenced untrusted data, candidate previews only with `--include-candidates`) and `select` (`--select <id>@<revision>`, the only step that inserts text: each id is re-read and inserted only if still this project's, active, unsuperseded, accepted and at that revision, else listed in `Rejected`). Browse and select are never run by a hook; an authorization or provider failure is reported as it is with no fallback read, and only an unknown `browse` command is `BrowseUnsupported`. `State` Persisted / Replayed / Unchanged / Found / Context / Omitted / Empty / Capabilities / Browsed / Selected / Rejected / Failed / NotConfigured; exit 0 / 1 (Failed) / 2 (NotConfigured). With `--hook` it reads the host's event on stdin: `context` (SessionStart) prints only `hookSpecificOutput.additionalContext` JSON or nothing; `checkpoint` (PreCompact, hook only) records the transcript's last assistant message as a candidate `handoff` and prints nothing; a failure (including an unreadable transcript, `TranscriptUnavailable`) is stderr and exit 1, never exit 2; without a config it does nothing and writes nothing; otherwise every run appends one line to `memorykit.log` beside the config |
 | `model-profile.ts` | `[--profile --provider --model --effort --list --set-override --clear-override --verify-active]` | Resolves a task profile from `policy/model-profiles.json` and the user's overrides to a model and effort per provider, and checks it against what the host would use (Claude Code's user and managed model settings, the Codex model cache): `Validation` verified / unverified / refused; never substitutes a fallback. `--list`, `--set-override`, `--clear-override` and `--verify-active` (the executing transcript's active model against the request — the subagent's own when one is running it) are mutually exclusive; exit 1 when any provider is refused |
@@ -488,7 +488,7 @@ node tools/publish-chat-bundle.ts --check
 ```
 
 ```ts
-export const DEFAULT_WAIT_SECONDS = 600;
+export const DEFAULT_WAIT_SECONDS = 480; // 600 before S51
 export interface PublishInput {
   kitRoot: string; home: string; url?: string; open?: boolean; waitSeconds?: number;
   runner?: Runner; platform?: NodeJS.Platform; now?: () => Date; sleep?: (ms: number) => Promise<void>;
@@ -542,8 +542,8 @@ No other file is added. The test runner, the selection and the reuse proof persi
   above is unchanged.
 - ~~The final list of serial test files.~~ Settled by S42: none. The slow files run in parallel under
   the 900 s limit.
-- How long claude.ai takes to sync a new version back, and so whether 600 seconds catches most
-  uploads.
+- How long claude.ai takes to sync a new version back, and so whether 480 seconds (600 before
+  S51) catches most uploads.
 
 ## Round 2026-12-10 — tested-tree record, held-file retry, upload wait, self-installing gates
 
@@ -597,7 +597,9 @@ export function findBypasses(files: { Path: string; Text: string }[]): Bypass[];
 The pause before retry `n` (from 1) is `min(50 * n, 500)` ms, cut to what is left of the deadline.
 
 Removed: `tools/conversation.ts`'s `retryFilesystem` and `tools/decisions.ts`'s `renameWithRetry`
-and `RENAME_RETRIES`. `decisions.ts`'s `WriteFs.sleep` is passed to `retryHeld` as `Sleep`.
+and `RENAME_RETRIES`. `decisions.ts`'s `WriteFs.sleep` is passed to `retryHeld` as `Sleep`, and its
+`WriteFs.now?: () => number` as `Now`. The installer's `unlinkSync` and `rmdirSync` calls are
+handed to `retryHeld` as they are; only its `--force` checkout delete uses `removePath`.
 `tools/lib/fixtures.ts` keeps `removeTree(path: string): void`, which calls
 `removePath(path, { Recursive: true, Force: true })`; its `rm` and `timeoutMs` parameters are
 removed.
@@ -632,11 +634,17 @@ export interface EnsureResult { Ok: boolean; Projects: ProjectPackages[] } // Ok
 export function lockDigest(lock: Buffer): string; // lowercase hex SHA-256
 export function ensurePackages(input: EnsureInput, runner?: Runner): EnsureResult;
 export const USAGE = 'Usage: node tools/ensure-packages.ts --repo-root <dir> [--project <dir>]...';
-export function runCli(args: string[], runner?: Runner, out?: (value: object) => void): number;
+export function npmCommand(env?: NodeJS.ProcessEnv, node?: string): { Command: string; Args: string[] };
+export function checkProjects(root: string, projects: string[]): void; // throws unless each is a folder inside root
+export function runCli(args: string[], runner?: Runner, out?: (value: object) => void,
+  err?: (text: string) => void): number;
 ```
 
 - Projects are handled in the order given, and each `npm ci` runs with that project as its working
   directory, through `tools/lib/process.ts`.
+- `npmCommand` starts npm as `node <npm-cli.js>`: `npm_execpath` when it names `npm-cli.js`, else
+  the copy beside Node, else `../lib/node_modules/npm` from Node's folder; bare `npm` is the last
+  fallback.
 - Exit 0 when `Ok`, 1 when a project is `Failed`, 2 on an unknown option or a `--project` that is
   not a folder inside the root.
 
