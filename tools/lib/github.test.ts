@@ -4,6 +4,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AGENT_ENV, classifyFailure, createGh, ghEnvironment } from './github.ts';
+import type { GhFailure } from './github.ts';
 import type { ProcessOptions, ProcessResult, Runner } from './process.ts';
 
 const result = (values: Partial<ProcessResult> = {}): ProcessResult => ({ code: 0, stdout: '', stderr: '', found: true, ...values });
@@ -76,6 +77,16 @@ test('classifyFailure maps gh\'s wording through one table, and anything else to
     ['', 1, 'Failed'],
   ];
   for (const [stderr, code, expected] of cases) assert.equal(classifyFailure(true, code, false, stderr), expected, stderr);
+});
+
+test('S52.1: GitHub\'s "branch not protected" and plan answers have their own names, ahead of 404 and 403', () => {
+  const cases: [string, GhFailure][] = [
+    ['gh: Branch not protected (HTTP 404)', 'NotProtected'],
+    ['BRANCH NOT PROTECTED', 'NotProtected'],
+    ['gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)', 'PlanUnavailable'],
+    ['upgrade to github pro or make this repository public (HTTP 404)', 'PlanUnavailable'],
+  ];
+  for (const [stderr, expected] of cases) assert.equal(classifyFailure(true, 1, false, stderr), expected, stderr);
 });
 
 // A call passes 'gh' or 'gh.exe' as the command, through a type argument or `as const` too:

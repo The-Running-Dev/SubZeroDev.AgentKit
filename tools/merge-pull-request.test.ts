@@ -157,3 +157,105 @@ test('#533: a check wait that could not be evaluated passes its Detail through',
   const r = await invokeMerge(input, mock().runner, () => passed({ State: 'NotEvaluated', Failure: 'GhUnavailable', Detail: 'gh exited 1. gh said: boom' }));
   assert.equal(r.State, 'NotEvaluated'); assert.equal(r.Refusal, 'GhUnavailable'); assert.equal(r.Detail, 'gh exited 1. gh said: boom');
 });
+
+// S52: a repository that declares on its default branch that it has no CI. Each answer is
+// { code, stdout, stderr }; the defaults are a confirmed repository.
+type Answer = { code?: number; stdout?: unknown; stderr?: string };
+const fail = (stderr: string): Answer => ({ code: 1, stderr });
+const declared = (overrides: Record<string, Answer | ((ref: string) => Answer)> = {}) => {
+  const answers: Record<string, Answer | ((ref: string) => Answer)> = {
+    repo: { stdout: { nameWithOwner: 'o/r', defaultBranchRef: { name: 'main' } } },
+    base: { stdout: { baseRefName: 'main' } },
+    declaration: (ref: string) => ref === 'main' ? { stdout: { checks: 'none', reason: 'r' } } : fail('gh: Not Found (HTTP 404)'),
+    workflows: fail('gh: Not Found (HTTP 404)'),
+    rollup: { stdout: { statusCheckRollup: [] } },
+    protection: fail('gh: Branch not protected (HTTP 404)'),
+    rules: fail('gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)'),
+    ...overrides,
+  };
+  const calls: string[][] = [];
+  const answer = (key: string, ref = ''): ProcessResultLike => {
+    const found = answers[key]; const a = typeof found === 'function' ? found(ref) : found;
+    return { code: a.code ?? 0, found: true, stdout: a.stdout === undefined ? '' : typeof a.stdout === 'string' ? a.stdout : JSON.stringify(a.stdout), stderr: a.stderr ?? '' };
+  };
+  const runner: Runner = (_command, args) => {
+    calls.push(args);
+    const fields = args[args.indexOf('--json') + 1];
+    if (args[0] === 'pr' && args[1] === 'view') {
+      if (fields === 'baseRefName') return answer('base');
+      if (fields === 'statusCheckRollup') return answer('rollup');
+      return response({ state: 'OPEN', isDraft: false, headRefOid: 'abc123' });
+    }
+    if (args[0] === 'repo') return fields === 'owner,name' ? response({ owner: { login: 'o' }, name: 'r' }) : answer('repo');
+    if (args[0] === 'api') {
+      if (args[1] === 'graphql') return response(page());
+      const path = args[args.length - 1]; const ref = decodeURIComponent(path.split('?ref=')[1] ?? '');
+      if (path.includes('/contents/.github/agentkit-no-checks.json')) return answer('declaration', ref);
+      if (path.includes('/contents/.github/workflows')) return answer('workflows', ref);
+      if (path.endsWith('/protection')) return answer('protection');
+      if (path.includes('/rules/branches/')) return answer('rules');
+    }
+    return response('');
+  };
+  return { runner, calls };
+};
+type ProcessResultLike = { code: number; found: boolean; stdout: string; stderr: string };
+const noChecks = () => passed({ State: 'NotEvaluated', Failure: 'NoChecksConfigured', Detail: "gh exited 1. gh said: no checks reported on the 'x' branch" });
+test('S52.2: a declared repository with nothing required or reported merges, marked unchecked', async () => {
+  const m = declared(); const r = await invokeMerge(input, m.runner, noChecks);
+  assert.equal(r.State, 'Merged', r.Detail); assert.equal(r.Unchecked, true); assert.equal(r.UncheckedReason, 'r'); assert.equal(mergeExitCode(r.State), 0);
+  const merge = m.calls.find(a => a[1] === 'merge')!; assert.equal(merge[merge.indexOf('--match-head-commit') + 1], 'abc123');
+  const dry = declared(); const d = await invokeMerge({ ...input, dryRun: true }, dry.runner, noChecks);
+  assert.equal(d.State, 'WouldMerge'); assert.equal(d.Unchecked, true); assert.equal(dry.calls.some(a => a[1] === 'merge'), false);
+});
+test('S52.3: each unconfirmed condition alone refuses NoChecksConfigured at its step', async () => {
+  const valid = (ref: string): Answer => ref === 'main' ? { stdout: { checks: 'none', reason: 'r' } } : fail('gh: Not Found (HTTP 404)');
+  const cases: [string, Record<string, Answer | ((ref: string) => Answer)>][] = [
+    ['Base', { base: { stdout: { baseRefName: 'develop' } } }],
+    ['Base', { repo: fail('gh: Could not resolve to a Repository (HTTP 404)') }],
+    ['Declaration', { declaration: fail('gh: Not Found (HTTP 404)') }],
+    ['Declaration', { declaration: { stdout: '{"checks":' } }],
+    ['Declaration', { declaration: { stdout: { checks: 'none', reason: 'r', extra: 1 } } }],
+    ['Declaration', { declaration: { stdout: { checks: 'some', reason: 'r' } } }],
+    ['Declaration', { declaration: { stdout: { checks: 'none', reason: '' } } }],
+    ['Workflows', { workflows: (ref: string) => ref === 'abc123' ? { stdout: [{ name: 'ci.yml' }] } : fail('gh: Not Found (HTTP 404)') }],
+    ['Workflows', { workflows: (ref: string) => ref === 'main' ? { stdout: [{ name: 'ci.yml' }] } : fail('gh: Not Found (HTTP 404)') }],
+    ['Workflows', { workflows: fail('gh: HTTP 500: Server Error') }],
+    ['Workflows', { workflows: (ref: string) => ref === 'abc123' ? fail('gh: No commit found for the ref abc123 (HTTP 404)') : fail('gh: Not Found (HTTP 404)') }],
+    ['Statuses', { rollup: { stdout: { statusCheckRollup: [{ __typename: 'CheckRun', name: 'build', status: 'QUEUED' }] } } }],
+    ['Statuses', { rollup: { stdout: { statusCheckRollup: [{ __typename: 'StatusContext', context: 'ci', state: 'SUCCESS' }] } } }],
+    ['Protection', { protection: { stdout: { required_status_checks: { contexts: ['build'], checks: [{ context: 'build' }] } } } }],
+    ['Protection', { protection: fail('gh: Not Found (HTTP 404)') }],
+    ['Protection', { protection: fail('gh: HTTP 401: Bad credentials') }],
+    ['Rules', { rules: { stdout: [{ type: 'required_status_checks' }] } }],
+    ['Rules', { rules: { stdout: [{ type: 'workflows' }] } }],
+    ['Rules', { rules: fail('gh: Branch not protected (HTTP 404)') }],
+    ['Rules', { rules: fail('gh: Not Found (HTTP 404)') }],
+    ['Rules', { rules: { stdout: Array.from({ length: 100 }, () => ({ type: 'deletion' })) } }],
+  ];
+  for (const [step, overrides] of cases) {
+    const m = declared({ declaration: valid, ...overrides });
+    const r = await invokeMerge(input, m.runner, noChecks); const label = step + ' ' + JSON.stringify(overrides);
+    assert.equal(r.State, 'NotEvaluated', label); assert.equal(r.Refusal, 'NoChecksConfigured', label); assert.equal(mergeExitCode(r.State), 2);
+    assert.match(r.Detail, new RegExp('at ' + step + ':'), label); assert.equal(r.Unchecked, false);
+    assert.equal(m.calls.some(a => a[1] === 'merge'), false, label);
+  }
+});
+test('S52.3: protection with no required checks and rules of other types confirm', async () => {
+  const r = await invokeMerge(input, declared({ protection: { stdout: { required_pull_request_reviews: {} } }, rules: { stdout: [{ type: 'deletion' }] } }).runner, noChecks);
+  assert.equal(r.State, 'Merged', r.Detail); assert.equal(r.Unchecked, true);
+});
+test('S52.4: the declaration is read at the default branch, never at the head', async () => {
+  const m = declared({ declaration: (ref: string) => ref === 'abc123' ? { stdout: { checks: 'none', reason: 'r' } } : fail('gh: Not Found (HTTP 404)') });
+  const r = await invokeMerge(input, m.runner, noChecks);
+  assert.equal(r.State, 'NotEvaluated'); assert.match(r.Detail, /at Declaration:/);
+  assert.ok(m.calls.some(a => a.at(-1)!.includes('agentkit-no-checks.json?ref=main')));
+});
+test('S52.5: passing, failing and pending checks never ask for a no-checks confirmation', async () => {
+  for (const waited of [passed(), passed({ State: 'Failed', Failed: [check] }), passed({ State: 'NotEvaluated', Failure: 'TimedOut', NotRun: [{ ...check, Bucket: 'pending', IsTerminal: false }] })]) {
+    const m = declared(); const r = await invokeMerge(input, m.runner, () => waited);
+    assert.equal(r.Unchecked, false); assert.equal(r.UncheckedReason, '');
+    assert.equal(m.calls.some(a => a[0] === 'api' && a.at(-1)!.includes('agentkit-no-checks')), false);
+    assert.equal(r.State, { Passed: 'Merged', Failed: 'Refused', NotEvaluated: 'NotEvaluated' }[waited.State]);
+  }
+});

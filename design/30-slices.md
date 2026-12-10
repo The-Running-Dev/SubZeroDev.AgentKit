@@ -541,7 +541,7 @@ Acceptance:
 Out of scope: measuring claude.ai's sync time; running the upload in the background.
 
 ## S52 — A repository that says it has no CI merges through the guarded script
-Status: todo
+Status: done
 Delivers: A developer whose repository deliberately runs no CI can let the agent merge its pull
 requests safely, instead of merging each one by hand, while a repository whose CI simply has not
 started is still refused.
