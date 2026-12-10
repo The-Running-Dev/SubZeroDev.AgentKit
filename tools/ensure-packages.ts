@@ -70,7 +70,7 @@ export function checkProjects(root: string, projects: string[]): void {
   for (const project of projects) {
     const folder = resolve(root, project);
     const inside = relative(root, folder);
-    if (inside.startsWith('..') || isAbsolute(inside) || !existsSync(folder) || !statSync(folder).isDirectory()) {
+    if (inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside) || !existsSync(folder) || !statSync(folder).isDirectory()) {
       throw new Error(`--project ${project} is not a folder inside --repo-root.`);
     }
   }
