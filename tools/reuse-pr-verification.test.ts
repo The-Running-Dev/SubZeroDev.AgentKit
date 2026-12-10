@@ -86,7 +86,7 @@ test('S47.3 a run without the pushed tree\'s artifact is TreeNotTested, with its
   }
 });
 
-test('S47.3 an expired artifact still counts: its name is the record', () => {
+test('S47.3 an expired artifact GitHub still lists counts: its name is the record', () => {
   const result = reusePrVerification(input, fakeGh({ artifacts: { total_count: 1, artifacts: [{ ...testedTree(), expired: true }] } }).gh);
   assert.equal(result.Reason, 'Verified');
 });
@@ -110,6 +110,8 @@ test('S47.4 each other failed condition is not verified, with its own reason', (
     ['the run list fails', { fail: /^run list/ }, 'GhFailed'],
     ['the run list is not a list', { runs: { message: 'x' } }, 'GhFailed'],
     ['the newest run has no id', { runs: [{ ...run(), databaseId: undefined }] }, 'GhFailed'],
+    ['the newest run id is a string', { runs: [{ ...run(), databaseId: String(runId) }] }, 'GhFailed'],
+    ['the newest run id is fractional', { runs: [{ ...run(), databaseId: 1.5 }] }, 'GhFailed'],
     ['the artifact read fails', { fail: /\/artifacts\?name=/ }, 'GhFailed'],
     ['the artifacts are not a list', { artifacts: { message: 'x' } }, 'GhFailed'],
   ];
@@ -214,5 +216,7 @@ test('S47.1 verify.yml: on pull_request only, checks records its tree as tested-
   assert.match(record, /^ {10}name: tested-tree-\$\{\{ steps\.tree\.outputs\.tree \}\}$/m);
   assert.match(record, /^ {10}path: \$\{\{ runner\.temp \}\}\/tested-tree\/tree$/m);
   assert.match(record, /^ {10}retention-days: 7$/m);
+  // A re-run attempt keeps the run's id, so its upload replaces the first attempt's record (#596).
+  assert.match(record, /^ {10}overwrite: true$/m);
   assert.ok(own.indexOf(find) < own.indexOf(record), 'the tree is found before it is recorded');
 });
