@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DIRECT_MARKER, HELD_CODES, HELD_TIMEOUT_MS, findBypasses, removePath, renamePath, retryHeld } from './held-files.ts';
@@ -91,7 +92,7 @@ test('S48.3 removePath removes a file, an empty folder and a tree, and a missing
 const call = (name: string) => `${name}Sync(path);`;
 test('S48.5 findBypasses reports a direct call by file, line and text, and accepts retryHeld or a reasoned marker', () => {
   const text = [
-    'const a = 1;',
+    "import * as fs from 'node:fs/promises';",
     `  ${call('rm')}`,
     `  retryHeld(() => ${call('unlink')});`,
     `  ${call('rename')} ${DIRECT_MARKER} the target is never held`,
@@ -106,6 +107,31 @@ test('S48.5 findBypasses reports a direct call by file, line and text, and accep
   assert.deepEqual(findBypasses([{ Path: 'tools/lib/held-files.ts', Text: call('rm') }]), []);
 });
 
+test('#597 findBypasses follows imports across lines, and skips comments, strings and other objects', () => {
+  const text = [
+    "import { rmSync as wipe } from 'node:fs';",
+    "import * as fsp from 'node:fs/promises';",
+    'const { rm: del } = fsp;',
+    'wipe(path);',
+    'await del(path);',
+    "fsp['unlink'](path);",
+    'await fsp.rename',
+    '  (from, to);',
+    'retryHeld(() => fsp.rmdir(path)); fsp.rmdir(other);',
+    'retryHeld(() => wipe(path), {',
+    '  Sleep });',
+    'list.rename(a, b); repo.rm(file);',
+    '// wipe(path) and fsp.rm(path) in a comment',
+    "const s = 'wipe(path)'; const t = `fsp.rm(${s})`;",
+    'store.renameSync(from, to);',
+    "box['rmdirSync'](path);",
+  ].join('\n');
+  assert.deepEqual(findBypasses([{ Path: 'tools/w.ts', Text: text }]).map(b => b.Line), [4, 5, 6, 7, 9, 15, 16]);
+  // Without an import, rm and rename are someone else's methods; the Sync names are fs's anywhere.
+  assert.deepEqual(findBypasses([{ Path: 'tools/v.ts', Text: 'db.rm(id);\nrename(a, b);\nx.unlinkSync(p);' }]).map(b => b.Line), [3]);
+  assert.deepEqual(findBypasses([{ Path: 'tools/u.ts', Text: "const fs = require('node:fs');\nconst p = fs.promises;\nconst r = fs.rename;\np.rm(x);\nr(a, b);" }]).map(b => b.Line), [4, 5]);
+});
+
 test('S49.1 a direct rmSync is reported by line; one handed to retryHeld or marked with a reason is not', () => {
   const text = [`${call('rm')}`, `retryHeld(() => ${call('rm')});`, `${call('rm')} ${DIRECT_MARKER} the fixture owns the path`].join('\n');
   assert.deepEqual(findBypasses([{ Path: 'tools/y.test.ts', Text: text }]), [{ File: 'tools/y.test.ts', Line: 1, Text: call('rm') }]);
@@ -116,6 +142,30 @@ test('S49.2 a marker with no reason after it counts as a bypass', () => {
     const line = `${call('rm')} ${DIRECT_MARKER}${tail}`;
     assert.deepEqual(findBypasses([{ Path: 'tools/z.test.ts', Text: line }]).map(b => b.Line), [1]);
   }
+});
+
+test('#597 renamePath itself repeats a held rename, and on exhaustion keeps the destination', () => {
+  const root = temp(), real = fs.renameSync; let calls = 0, holds = 2;
+  const from = join(root, 'new.txt'), to = join(root, 'old.txt');
+  try {
+    writeFileSync(from, 'new'); writeFileSync(to, 'old');
+    fs.renameSync = (a: fs.PathLike, b: fs.PathLike) => { calls++; if (calls <= holds) throw held('EBUSY'); real(a, b); }; // held-files: direct — the fake stands in for the real rename it wraps
+    syncBuiltinESMExports();
+    const time = fakeTime();
+    renamePath(from, to, time);
+    assert.equal(calls, 3); assert.deepEqual(time.pauses, [50, 100]);
+    assert.equal(readFileSync(to, 'utf8'), 'new'); assert.equal(existsSync(from), false);
+    writeFileSync(from, 'newer'); calls = 0; holds = Infinity;
+    assert.throws(() => renamePath(from, to, fakeTime()), /EBUSY/);
+    assert.equal(readFileSync(to, 'utf8'), 'new'); assert.ok(calls > 1);
+  } finally { fs.renameSync = real; syncBuiltinESMExports(); removeTree(root); }
+});
+
+test('#597 a fake Sleep with no Now ends at the deadline without waiting for real', () => {
+  const pauses: number[] = [], start = Date.now();
+  assert.throws(() => retryHeld(() => { throw held('EBUSY'); }, { Sleep: ms => { pauses.push(ms); } }), /EBUSY/);
+  assert.equal(pauses.reduce((a, b) => a + b, 0), HELD_TIMEOUT_MS);
+  assert.ok(Date.now() - start < 2_000, `${Date.now() - start} ms`);
 });
 
 const toolsRoot = fileURLToPath(new URL('..', import.meta.url));
