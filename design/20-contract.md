@@ -544,3 +544,148 @@ No other file is added. The test runner, the selection and the reuse proof persi
   the 900 s limit.
 - How long claude.ai takes to sync a new version back, and so whether 600 seconds catches most
   uploads.
+
+## Round 2026-12-10 — tested-tree record, held-file retry, upload wait, self-installing gates
+
+To be built. `design/10-design.md` § *Round 2026-12-10 — a tested-tree record* is the design.
+Where this section conflicts with the previous round on the main re-run proof or the upload's
+default wait, this section wins.
+
+### Invariants
+
+- **The Node test matrix on main is skipped only on proof**: the newest `pull_request` verify run
+  for the one merged pull request's head, on that pull request's branch, concluded `success` and
+  carries an artifact named `tested-tree-<the pushed commit's tree>`. Any failed read means it
+  runs. This replaces the previous round's invariant of the same name. Maintained by
+  `tools/reuse-pr-verification.ts`.
+- **A recorded tree is the tree of the commit the run checked out**, and only a `pull_request`
+  run records one. Maintained by `verify.yml`'s `checks` job.
+- **Every delete and rename under `tools/` goes through `tools/lib/held-files.ts`**, except a line
+  that hands the call to `retryHeld` or carries `DIRECT_MARKER` with a reason. Checked by
+  `tools/lib/held-files.test.ts`, which names each bypass by file and line.
+- **The retry repeats only the same operation, only on a `HELD_CODES` error, and only until its
+  deadline; then it throws the last error unchanged.** It never deletes a rename's destination to
+  get past a hold. Maintained by `retryHeld`.
+- **`publish-chat-bundle.ts` returns within 480 seconds of starting its wait by default.**
+  Maintained by `DEFAULT_WAIT_SECONDS`.
+- **The install step runs `npm ci` only when a project's package record is missing or differs
+  from its lockfile, never runs `npm install`, and writes only inside that project's
+  `node_modules`.** Maintained by `tools/ensure-packages.ts`.
+- **A record is written only after `npm ci` exits 0.** Maintained by `ensurePackages`.
+- **This repository's gate list installs packages once.** Maintained by `.github/gates.json`.
+
+### Public surface
+
+`tools/lib/held-files.ts`:
+
+```ts
+export const HELD_CODES: readonly string[]; // ['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY', 'EMFILE', 'ENFILE']
+export const HELD_TIMEOUT_MS = 10_000;
+export const DIRECT_MARKER = '// held-files: direct'; // followed on the same line by a reason
+export interface HeldOptions {
+  TimeoutMs?: number;              // default HELD_TIMEOUT_MS
+  Sleep?: (ms: number) => void;    // default a synchronous wait
+  Now?: () => number;              // default Date.now
+}
+export function retryHeld<T>(action: () => T, options?: HeldOptions): T;
+export function removePath(path: string, options?: HeldOptions & { Recursive?: boolean; Force?: boolean }): void;
+export function renamePath(from: string, to: string, options?: HeldOptions): void;
+export interface Bypass { File: string; Line: number; Text: string }
+export function findBypasses(files: { Path: string; Text: string }[]): Bypass[]; // pure, textual
+```
+
+The pause before retry `n` (from 1) is `min(50 * n, 500)` ms, cut to what is left of the deadline.
+
+Removed: `tools/conversation.ts`'s `retryFilesystem` and `tools/decisions.ts`'s `renameWithRetry`
+and `RENAME_RETRIES`. `decisions.ts`'s `WriteFs.sleep` is passed to `retryHeld` as `Sleep`.
+`tools/lib/fixtures.ts` keeps `removeTree(path: string): void`, which calls
+`removePath(path, { Recursive: true, Force: true })`; its `rm` and `timeoutMs` parameters are
+removed.
+
+`tools/reuse-pr-verification.ts`:
+
+```ts
+export type ReuseReason =
+  | 'Verified' | 'NoPullRequest' | 'SeveralPullRequests' | 'TreeNotTested' | 'VerifyNotSucceeded' | 'GhFailed';
+export const TESTED_TREE_PREFIX = 'tested-tree-';
+export interface ReuseResult {
+  Verified: boolean; PullRequest: number | null; HeadSha: string;
+  RunId: number | null;  // the run whose artifacts were read
+  Tree: string;          // the pushed commit's tree, '' when unread
+  Reason: ReuseReason; Detail: string;
+}
+```
+
+`ReuseInput`, `options`, `USAGE` and `runCli` are unchanged. `TreeDiffers` and `BaseNotInHead`
+are removed, with the ancestry and shared-head reads behind them. The run list adds `databaseId`
+to its fields, and the artifacts are read as `repos/<repository>/actions/runs/<id>/artifacts`
+filtered by name.
+
+`tools/ensure-packages.ts`:
+
+```ts
+export const LOCK_RECORD = '.agentkit-lock-sha256'; // inside <project>/node_modules
+export type PackagesStatus = 'Current' | 'Installed' | 'NoLockfile' | 'NoPackages' | 'Failed';
+export interface ProjectPackages { Project: string; Status: PackagesStatus; Detail: string } // Project relative to the root, '.' for the root
+export interface EnsureInput { RepoRoot: string; Projects?: string[] } // default ['.']
+export interface EnsureResult { Ok: boolean; Projects: ProjectPackages[] } // Ok is false only on a Failed project
+export function lockDigest(lock: Buffer): string; // lowercase hex SHA-256
+export function ensurePackages(input: EnsureInput, runner?: Runner): EnsureResult;
+export const USAGE = 'Usage: node tools/ensure-packages.ts --repo-root <dir> [--project <dir>]...';
+export function runCli(args: string[], runner?: Runner, out?: (value: object) => void): number;
+```
+
+- Projects are handled in the order given, and each `npm ci` runs with that project as its working
+  directory, through `tools/lib/process.ts`.
+- Exit 0 when `Ok`, 1 when a project is `Failed`, 2 on an unknown option or a `--project` that is
+  not a folder inside the root.
+
+`tools/publish-chat-bundle.ts`:
+
+```ts
+export const DEFAULT_WAIT_SECONDS = 480;
+```
+
+A `HandedOver` result's `Next` names `node tools/publish-chat-bundle.ts --check` before
+`--uploaded`. Nothing else changes.
+
+### Persisted schemas
+
+**Tested-tree artifact** (workflow artifact, `pull_request` runs of `verify` only): name
+`tested-tree-<40-hex tree SHA>`; one file holding that SHA and a newline; retention 7 days. The
+upload step uses an action pinned by commit SHA, like the workflow's other actions.
+
+**Package record** (`<project>/node_modules/.agentkit-lock-sha256`): the lowercase hex SHA-256 of
+the project's `package-lock.json` bytes and a newline. Not tracked; `node_modules` is ignored.
+
+**`.github/gates.json`**: the `checks / Install Node development dependencies` entry is removed,
+and that step in `verify.yml` loses its `# verification: true` marker. The `node / install` entry
+becomes:
+
+```json
+{ "name": "node / install", "command": "npm ci",
+  "local": "node tools/ensure-packages.ts --repo-root . --project . --project videos" }
+```
+
+No other file is added.
+
+### Error semantics
+
+| Module | Raises | When | Retryable | The caller |
+|---|---|---|---|---|
+| `reuse-pr-verification.ts` | `Verified: false`, `TreeNotTested` | The run has no artifact named for the pushed tree | — | The workflow runs the full matrix |
+| `reuse-pr-verification.ts` | `Verified: false` with another `Reason` | As the previous round, less the two removed reasons | — | The workflow runs the full matrix |
+| `held-files.ts` | the operation's own error, unchanged | A non-held code, or a held code past the deadline | no | As before the change: each caller handles the error it already handled |
+| `held-files.test.ts` | a failed test listing `File:Line Text` | A bypass anywhere under `tools/` | no | Route the call through the helper, or mark it with a reason |
+| `ensure-packages.ts` | exit 1, `Failed` with npm's last lines | `npm ci` exits non-zero or cannot start | yes, when the cause is the network or a held file | The gate run stops on its first gate and reports the error in full |
+| `ensure-packages.ts` | `NoLockfile` | `package.json` without `package-lock.json` | — | Nothing installs; a later gate fails with its own error if it needs packages |
+| `ensure-packages.ts` | exit 2 | An unknown option, or a `--project` that is not a folder inside the root | no | Fix the gate's `local` command |
+| `publish-chat-bundle.ts` | `Status: 'HandedOver'` | No synced copy within `--wait-seconds`, now 480 by default | yes: `--check` settles it | The build stays pending, as before |
+
+### Unresolved
+
+- How another repository's committed gate list names `tools/ensure-packages.ts` without a
+  machine-specific path to the kit.
+- Whether 10 seconds outlasts every Windows hold the CI runners produce.
+- How long claude.ai takes to sync a new version back, and so how often 480 seconds ends in a
+  hand-over.
