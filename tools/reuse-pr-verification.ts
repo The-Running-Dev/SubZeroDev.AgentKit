@@ -85,7 +85,8 @@ export function reusePrVerification(input: ReuseInput, gh: Gh = createGh()): Reu
   RunId = newest.databaseId;
 
   // The run tested GitHub's merge of the head into main as main then was, and recorded that merge's
-  // tree in an artifact's name. The name is the whole record, so an expired artifact still counts.
+  // tree in an artifact's name. The name is the whole record, so an expired artifact counts while
+  // GitHub still lists it. Once GitHub deletes it the tree reads as not tested, and the matrix runs.
   const name = TESTED_TREE_PREFIX + tree;
   const artifacts = gh.json<Artifacts>(['api', `repos/${input.Repository}/actions/runs/${RunId}/artifacts?name=${name}`], { TimeoutMs: TIMEOUT_MS });
   if (!artifacts.Ok) return result('GhFailed', failed(artifacts, `Could not list the artifacts of run ${RunId}`));
