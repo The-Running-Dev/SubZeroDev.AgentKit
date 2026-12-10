@@ -10,34 +10,33 @@ import { reusePrVerification, runCli } from './reuse-pr-verification.ts';
 const repository = 'owner/AgentKit';
 const merge = 'a'.repeat(40);
 const head = 'b'.repeat(40);
-const parent = 'c'.repeat(40);
+const tree = 'd'.repeat(40);
+const runId = 4242;
 const branch = 'fix/thing';
+const testedTree = (sha = tree) => ({ name: `tested-tree-${sha}`, expired: false });
 type Pull = { number: number; merged_at: string | null; head: { sha: string; ref: string } };
-type Run = { status: string; conclusion: string; headSha: string; headBranch: string; event: string; createdAt: string };
+type Run = { databaseId: unknown; status: string; conclusion: string; headSha: string; headBranch: string; event: string; createdAt: string };
 const pr = (number = 7, sha = head): Pull => ({ number, merged_at: '2026-12-09T10:00:00Z', head: { sha, ref: branch } });
 const run = (conclusion = 'success', createdAt = '2026-12-09T09:00:00Z', status = 'completed'): Run =>
-  ({ status, conclusion, headSha: head, headBranch: branch, event: 'pull_request', createdAt });
+  ({ databaseId: runId, status, conclusion, headSha: head, headBranch: branch, event: 'pull_request', createdAt });
 
 const ok = <T>(Data: T): GhResult<T> => ({ Ok: true, Code: 0, Data, Stdout: JSON.stringify(Data), Failure: '', Detail: '' });
 const bad: GhResult<never> = { Ok: false, Code: 1, Data: null, Stdout: '', Failure: 'Failed', Detail: 'gh exited 1. gh said: HTTP 502' };
 
-// gh answers by the call's shape; every call is recorded.
-function fakeGh(state: { pulls?: unknown; headPulls?: unknown; trees?: Record<string, string>; parents?: unknown[]; behind?: unknown; behindBy?: Record<string, number>; runs?: unknown; fail?: RegExp } = {}) {
+// gh answers by the call's shape; every call is recorded. Only the reads the proof needs exist:
+// any other call, a head tree, an ancestry comparison or another pull request list, throws.
+function fakeGh(state: { pulls?: unknown; commit?: unknown; runs?: unknown; artifacts?: unknown; fail?: RegExp } = {}) {
   const calls: string[][] = [];
-  const trees = state.trees ?? { [merge]: 't1', [head]: 't1' };
   const gh: Gh = {
     json<T>(args: string[]): GhResult<T> {
       calls.push(args);
       if (state.fail?.test(args.join(' '))) return bad as GhResult<T>;
       const path = args[0] === 'api' ? args[1] : '';
       if (path === `repos/${repository}/commits/${merge}/pulls`) return ok((state.pulls ?? [pr()]) as T);
-      if (path === `repos/${repository}/commits/${head}/pulls`) return ok(('headPulls' in state ? state.headPulls : [pr()]) as T);
-      const commit = /commits\/([0-9a-f]{40})$/.exec(path);
-      if (commit) return ok({ commit: { tree: { sha: trees[commit[1]] } }, parents: state.parents ?? [{ sha: parent }] } as T);
-      // Only main before the push against the head: the other way round would always read 0 (#581).
-      if (path === `repos/${repository}/compare/${parent}...${head}`) return ok({ behind_by: 'behind' in state ? state.behind : 0 } as T);
-      const other = new RegExp(`^repos/${repository}/compare/([0-9a-f]{40})\.\.\.${head}$`).exec(path);
-      if (other && state.behindBy && other[1] in state.behindBy) return ok({ behind_by: state.behindBy[other[1]] } as T);
+      if (path === `repos/${repository}/commits/${merge}`) return ok(('commit' in state ? state.commit : { commit: { tree: { sha: tree } } }) as T);
+      if (path.startsWith(`repos/${repository}/actions/runs/${runId}/artifacts?name=`)) {
+        return ok(('artifacts' in state ? state.artifacts : { total_count: 1, artifacts: [testedTree()] }) as T);
+      }
       if (args[0] === 'run') return ok((state.runs ?? [run()]) as T);
       throw new Error('unexpected gh call: ' + args.join(' '));
     },
@@ -48,43 +47,71 @@ function fakeGh(state: { pulls?: unknown; headPulls?: unknown; trees?: Record<st
 
 const input = { Repository: repository, Sha: merge };
 
-test('S45.1 a merged pull request with the same tree and a green newest run is verified', () => {
+test('S47.2 a green newest run that recorded the pushed tree is verified, with its run and the tree', () => {
   const { gh, calls } = fakeGh();
-  assert.deepEqual(reusePrVerification(input, gh),
-    { Verified: true, PullRequest: 7, HeadSha: head, Reason: 'Verified', Detail: `#7's head ${head} has the same tree, and its newest 'verify' run succeeded.` });
-  assert.deepEqual(calls[0], ['api', `repos/${repository}/commits/${merge}/pulls`]);
-  assert.ok(calls.some(call => call.join(' ') === `api repos/${repository}/compare/${parent}...${head}`), 'compares main before the push with the head');
-  assert.ok(calls.some(call => call.join(' ') === `api repos/${repository}/commits/${head}/pulls`), 'lists the pull requests of the head');
-  assert.deepEqual(calls.at(-1)?.slice(0, 9), ['run', 'list', '-R', repository, '--workflow', 'verify', '--commit', head, '--event']);
+  assert.deepEqual(reusePrVerification(input, gh), {
+    Verified: true, PullRequest: 7, HeadSha: head, RunId: runId, Tree: tree, Reason: 'Verified',
+    Detail: `Run ${runId} of #7's head ${head} tested ${merge}'s tree ${tree} and succeeded.`,
+  });
+  assert.deepEqual(calls.map(c => c[0] === 'api' ? c[1] : c.slice(0, 2).join(' ')), [
+    `repos/${repository}/commits/${merge}/pulls`,
+    `repos/${repository}/commits/${merge}`,
+    'run list',
+    `repos/${repository}/actions/runs/${runId}/artifacts?name=tested-tree-${tree}`,
+  ]);
 });
 
-test('S45.2 each failed condition is not verified, with its own reason', () => {
+test('S47.2 the head\'s own tree and the commit\'s ancestry are never read, so neither can refuse', () => {
+  // The fake throws on any read of the head's commit, a comparison or the head's pull requests: a
+  // head whose tree differs from the pushed one, or a pushed commit that is not its descendant,
+  // reaches the same answer as above.
+  const { gh, calls } = fakeGh({ pulls: [pr(7, 'e'.repeat(40))], runs: [{ ...run(), headSha: 'e'.repeat(40) }] });
+  const result = reusePrVerification(input, gh);
+  assert.equal(result.Reason, 'Verified');
+  assert.equal(calls.length, 4, 'the pull requests, the pushed commit, the runs and the artifacts, nothing more');
+});
+
+test('S47.3 a run without the pushed tree\'s artifact is TreeNotTested, with its run id', () => {
+  const cases: [string, unknown][] = [
+    ['no artifact', { total_count: 0, artifacts: [] }],
+    ['an artifact for another tree', { total_count: 1, artifacts: [testedTree('f'.repeat(40))] }],
+  ];
+  for (const [name, artifacts] of cases) {
+    const result = reusePrVerification(input, fakeGh({ artifacts }).gh);
+    assert.equal(result.Reason, 'TreeNotTested', name);
+    assert.equal(result.Verified, false, name);
+    assert.equal(result.RunId, runId, name);
+    assert.equal(result.Tree, tree, name);
+    assert.equal(result.Detail, `Run ${runId} of #7's head ${head} did not test ${merge}'s tree ${tree}.`, name);
+  }
+});
+
+test('S47.3 an expired artifact still counts: its name is the record', () => {
+  const result = reusePrVerification(input, fakeGh({ artifacts: { total_count: 1, artifacts: [{ ...testedTree(), expired: true }] } }).gh);
+  assert.equal(result.Reason, 'Verified');
+});
+
+test('S47.4 each other failed condition is not verified, with its own reason', () => {
   const cases: [string, Parameters<typeof fakeGh>[0], string][] = [
     ['no pull request', { pulls: [] }, 'NoPullRequest'],
     ['an unmerged pull request only', { pulls: [{ ...pr(), merged_at: null }] }, 'NoPullRequest'],
     ['two pull requests', { pulls: [pr(7), pr(8)] }, 'SeveralPullRequests'],
-    ['a different tree', { trees: { [merge]: 't1', [head]: 't2' } }, 'TreeDiffers'],
-    ['main before the push is not in the head', { behind: 2 }, 'BaseNotInHead'],
-    ['the pushed commit has no parent', { parents: [] }, 'GhFailed'],
-    ['a parent is unreadable', { parents: [{ sha: parent }, {}] }, 'GhFailed'],
-    ['a merge pushed straight to main, the head first and main not in it', { parents: [{ sha: head }, { sha: parent }], behind: 2, behindBy: { [head]: 0 } }, 'BaseNotInHead'],
-    ['the comparison has no distance', { behind: undefined }, 'GhFailed'],
-    ['the comparison fails', { fail: /\/compare\// }, 'GhFailed'],
     ['a green run on another branch only', { runs: [{ ...run(), headBranch: 'other' }] }, 'VerifyNotSucceeded'],
-    ['the head is also in another pull request', { headPulls: [pr(7), pr(9)] }, 'SeveralPullRequests'],
-    ["the head's pull requests are unreadable", { headPulls: undefined }, 'GhFailed'],
-    ["listing the head's pull requests fails", { fail: new RegExp(`commits/${head}/pulls`) }, 'GhFailed'],
     ['the newest run failed', { runs: [run('failure')] }, 'VerifyNotSucceeded'],
     ['the newest run has not finished', { runs: [run('', '2026-12-09T09:00:00Z', 'in_progress')] }, 'VerifyNotSucceeded'],
     ['no pull_request run', { runs: [] }, 'VerifyNotSucceeded'],
     ['a push run only', { runs: [{ ...run(), event: 'push' }] }, 'VerifyNotSucceeded'],
     ['the pull request list fails', { fail: /\/pulls$/ }, 'GhFailed'],
-    ['a tree read fails', { fail: new RegExp(`commits/${head}$`) }, 'GhFailed'],
-    ['the run list fails', { fail: /^run list/ }, 'GhFailed'],
     ['the pull request list is not a list', { pulls: { message: 'x' } }, 'GhFailed'],
     ['the head SHA is unreadable', { pulls: [pr(7, 'not-a-sha')] }, 'GhFailed'],
     ['the head branch is unreadable', { pulls: [{ ...pr(), head: { sha: head } }] }, 'GhFailed'],
-    ['a tree is missing', { trees: { [merge]: 't1' } }, 'GhFailed'],
+    ['the commit read fails', { fail: new RegExp(`commits/${merge}$`) }, 'GhFailed'],
+    ['the commit has no tree', { commit: { commit: {} } }, 'GhFailed'],
+    ['the run list fails', { fail: /^run list/ }, 'GhFailed'],
+    ['the run list is not a list', { runs: { message: 'x' } }, 'GhFailed'],
+    ['the newest run has no id', { runs: [{ ...run(), databaseId: undefined }] }, 'GhFailed'],
+    ['the artifact read fails', { fail: /\/artifacts\?name=/ }, 'GhFailed'],
+    ['the artifacts are not a list', { artifacts: { message: 'x' } }, 'GhFailed'],
   ];
   for (const [name, state, reason] of cases) {
     const result = reusePrVerification(input, fakeGh(state).gh);
@@ -94,17 +121,30 @@ test('S45.2 each failed condition is not verified, with its own reason', () => {
   }
 });
 
-test('S45.2 an older successful run does not count when the newest failed', () => {
+test('S47.4 an older successful run does not count when the newest failed', () => {
   const runs = [run('success', '2026-12-09T08:00:00Z'), run('failure', '2026-12-09T09:30:00Z'), run('success', '2026-12-09T07:00:00Z')];
   const result = reusePrVerification(input, fakeGh({ runs }).gh);
   assert.equal(result.Reason, 'VerifyNotSucceeded');
   assert.match(result.Detail, /completed\/failure/);
 });
 
-test('S45.2 a failed gh call names what could not be read and why', () => {
-  const result = reusePrVerification(input, fakeGh({ fail: /^run list/ }).gh);
-  assert.equal(result.Detail, `Could not list 'verify' runs for ${head}: gh exited 1. gh said: HTTP 502`);
-  assert.equal(result.PullRequest, 7);
+test('S47.4 a failed gh call names what could not be read and why', () => {
+  assert.equal(reusePrVerification(input, fakeGh({ fail: /^run list/ }).gh).Detail,
+    `Could not list 'verify' runs for ${head}: gh exited 1. gh said: HTTP 502`);
+  const artifacts = reusePrVerification(input, fakeGh({ fail: /\/artifacts/ }).gh);
+  assert.equal(artifacts.Detail, `Could not list the artifacts of run ${runId}: gh exited 1. gh said: HTTP 502`);
+  assert.equal(artifacts.RunId, runId);
+  assert.equal(artifacts.PullRequest, 7);
+});
+
+test('S47.5 the run list asks for databaseId and the artifacts are filtered by name', () => {
+  const { gh, calls } = fakeGh();
+  reusePrVerification(input, gh);
+  const list = calls.find(c => c[0] === 'run');
+  assert.ok(list, 'lists runs');
+  assert.deepEqual(list.slice(0, 11), ['run', 'list', '-R', repository, '--workflow', 'verify', '--commit', head, '--event', 'pull_request', '--limit']);
+  assert.ok(list[list.indexOf('--json') + 1].split(',').includes('databaseId'));
+  assert.ok(calls.some(c => c.join(' ') === `api repos/${repository}/actions/runs/${runId}/artifacts?name=tested-tree-${tree}`));
 });
 
 test('S45.3 --github-output gets exactly one verified line, and every outcome exits 0', () => {
@@ -154,4 +194,25 @@ test('S45.4 verify.yml: reuse runs only on push, node skips only on proof, check
   assert.ok(jobKeys(all.node).includes("if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.reuse.outputs.verified != 'true') }}"),
     'node runs on every pull_request and whenever verified is not true');
   assert.ok(!jobKeys(all.checks).some(k => /^(if|needs):/.test(k)), 'checks has no condition and needs nothing');
+});
+
+// The steps of a job block: each runs from `      - ` to the next.
+const steps = (block: string) => block.split(/\n(?= {6}- )/).filter(s => /^ {6}- /.test(s.replace(/^\n+/, '')));
+
+test('S47.1 verify.yml: on pull_request only, checks records its tree as tested-tree-<tree>, kept 7 days, through a pinned action', () => {
+  const workflow = fileURLToPath(new URL('../.github/workflows/verify.yml', import.meta.url));
+  const all = jobs(readFileSync(workflow, 'utf8').replace(/\r\n/g, '\n'));
+  const own = steps(all.checks);
+  const find = own.find(s => /^ {6}- id: tree$/m.test(s));
+  const record = own.find(s => /uses: actions\/upload-artifact@/.test(s));
+  assert.ok(find && record, 'checks finds and records the tested tree');
+  for (const step of [find, record]) assert.match(step, /^ {8}if: github\.event_name == 'pull_request'$/m, 'runs on pull_request only');
+  assert.match(find, /tree=\$\(git rev-parse 'HEAD\^\{tree\}'\)/);
+  assert.match(find, /printf '%s\\n' "\$tree" > "\$RUNNER_TEMP\/tested-tree\/tree"/);
+  assert.match(find, /echo "tree=\$tree" >> "\$GITHUB_OUTPUT"/);
+  assert.match(record, /uses: actions\/upload-artifact@[0-9a-f]{40} # v\d/, 'pinned by commit SHA');
+  assert.match(record, /^ {10}name: tested-tree-\$\{\{ steps\.tree\.outputs\.tree \}\}$/m);
+  assert.match(record, /^ {10}path: \$\{\{ runner\.temp \}\}\/tested-tree\/tree$/m);
+  assert.match(record, /^ {10}retention-days: 7$/m);
+  assert.ok(own.indexOf(find) < own.indexOf(record), 'the tree is found before it is recorded');
 });

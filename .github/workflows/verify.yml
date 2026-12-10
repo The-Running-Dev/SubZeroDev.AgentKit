@@ -8,8 +8,9 @@ on:
 permissions: {}
 
 jobs:
-  # On a push to main only: is the pushed tree the one merged pull request's head tree, whose newest
-  # pull_request run of this workflow succeeded? Then `node` has already tested it and is skipped.
+  # On a push to main only: did the one merged pull request's newest pull_request run of this
+  # workflow succeed, and record the pushed tree as the tree it tested? Then `node` has already
+  # tested it and is skipped.
   # Any failed read, or a failure of this job's step, leaves `verified` unset and `node` runs.
   # A failure of the job itself (setup, time-out) does the same and does not fail the workflow,
   # so it never stops a release on its own.
@@ -62,6 +63,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      # A pull_request run checks out GitHub's merge of the head into its base, and records that
+      # merge's tree by name. On a push to main, `reuse` skips `node` only when the pushed tree is
+      # one the pull request's run recorded.
+      - id: tree
+        name: Find the tested tree
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          mkdir -p "$RUNNER_TEMP/tested-tree"
+          printf '%s\n' "$tree" > "$RUNNER_TEMP/tested-tree/tree"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+      - name: Record the tested tree
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tested-tree-${{ steps.tree.outputs.tree }}
+          path: ${{ runner.temp }}/tested-tree/tree
+          retention-days: 7
+          if-no-files-found: error
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22.18.0"
