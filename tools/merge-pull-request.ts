@@ -3,6 +3,7 @@ import type { Runner } from './lib/process.ts';
 import { parseOptions } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
 import { createGh } from './lib/github.ts';
+import type { Gh, GhResult } from './lib/github.ts';
 import { ghRefusal, hasFields, invokeWait, repositoryArgs, unreadable, waitOptions } from './wait-pull-request-check.ts';
 import type { CheckRun, WaitOptions, WaitResult } from './wait-pull-request-check.ts';
 
@@ -24,6 +25,71 @@ export interface MergeResult {
   State: string; HeadSha: string; Refusal: string;
   Passed: CheckRun[]; Failed: CheckRun[]; NotRun: CheckRun[];
   UnresolvedThreads: ReviewThread[]; Detail: string;
+  Unchecked: boolean;        // true when it merged, or would, under confirmed no checks
+  UncheckedReason: string;   // the declaration's reason; '' otherwise
+}
+export type NoChecksStep = 'Base' | 'Declaration' | 'Workflows' | 'Statuses' | 'Protection' | 'Rules';
+export interface NoChecksConfirmation {
+  Confirmed: boolean;
+  Step: NoChecksStep | '';   // the step that refused; '' when confirmed
+  Reason: string;            // the declaration's reason when confirmed
+  Detail: string;
+}
+export const NO_CHECKS_DECLARATION = '.github/agentkit-no-checks.json';
+// What a gh failure said, for a refusal's Detail.
+function said(result: GhResult<unknown>): string {
+  return result.Failure + (result.Detail ? ' (' + result.Detail + ')' : '');
+}
+function pathSegment(name: string): string {
+  return encodeURIComponent(name).replace(/%2F/gi, '/');
+}
+// A repository with no CI may merge only when it says so on its default branch and nothing on
+// GitHub requires or reports a check. Every read must be definite; anything else refuses.
+export function confirmNoChecks(repository: string, pullRequest: number, headSha: string, gh: Gh): NoChecksConfirmation {
+  const refuse = (Step: NoChecksStep, detail: string): NoChecksConfirmation =>
+    ({ Confirmed: false, Step, Reason: '', Detail: 'No checks not confirmed at ' + Step + ': ' + detail });
+  const repo = gh.json(['repo', 'view', ...(repository ? [repository] : []), '--json', 'nameWithOwner,defaultBranchRef']);
+  if (!repo.Ok) return refuse('Base', 'the repository could not be read: ' + said(repo));
+  const name = hasFields(repo.Data, 'nameWithOwner') && typeof repo.Data.nameWithOwner === 'string' ? repo.Data.nameWithOwner : '';
+  const branch = hasFields(repo.Data, 'defaultBranchRef') && hasFields(repo.Data.defaultBranchRef, 'name') ? String(repo.Data.defaultBranchRef.name) : '';
+  if (!name || !branch) return refuse('Base', unreadable('Missing nameWithOwner or defaultBranchRef'));
+  const pr = gh.json(['pr', 'view', String(pullRequest), '--json', 'baseRefName', ...repositoryArgs(repository)]);
+  if (!pr.Ok) return refuse('Base', 'the pull request could not be read: ' + said(pr));
+  if (!hasFields(pr.Data, 'baseRefName')) return refuse('Base', unreadable('Missing baseRefName'));
+  if (pr.Data.baseRefName !== branch) return refuse('Base', 'the pull request targets ' + pr.Data.baseRefName + ', not the default branch ' + branch + '.');
+  const api = (path: string) => gh.json(['api', 'repos/' + name + '/' + path]);
+  const declaration = gh.json(['api', '-H', 'Accept: application/vnd.github.raw+json',
+    'repos/' + name + '/contents/' + NO_CHECKS_DECLARATION + '?ref=' + encodeURIComponent(branch)]);
+  if (!declaration.Ok) return refuse('Declaration', NO_CHECKS_DECLARATION + ' could not be read at ' + branch + ': ' + said(declaration));
+  const value = declaration.Data;
+  const valid = hasFields(value, 'checks', 'reason') && !Array.isArray(value) && Object.keys(value).length === 2
+    && value.checks === 'none' && typeof value.reason === 'string' && value.reason.trim() !== '';
+  if (!valid) return refuse('Declaration', NO_CHECKS_DECLARATION + ' at ' + branch + ' is not {"checks":"none","reason":"<one line>"}.');
+  const reason = (value as { reason: string }).reason;
+  for (const [label, ref] of [['the head', headSha], [branch, branch]] as const) {
+    const workflows = api('contents/.github/workflows?ref=' + encodeURIComponent(ref));
+    if (workflows.Ok) {
+      if (!Array.isArray(workflows.Data) || workflows.Data.length) return refuse('Workflows', '.github/workflows holds files at ' + label + '.');
+    } else if (workflows.Failure !== 'NotFound') return refuse('Workflows', '.github/workflows could not be read at ' + label + ': ' + said(workflows));
+  }
+  const rollup = gh.json(['pr', 'view', String(pullRequest), '--json', 'statusCheckRollup', ...repositoryArgs(repository)]);
+  if (!rollup.Ok) return refuse('Statuses', 'the status rollup could not be read: ' + said(rollup));
+  if (!hasFields(rollup.Data, 'statusCheckRollup') || !Array.isArray(rollup.Data.statusCheckRollup)) return refuse('Statuses', unreadable('Missing statusCheckRollup'));
+  if (rollup.Data.statusCheckRollup.length) return refuse('Statuses', rollup.Data.statusCheckRollup.length + ' check run(s) or status(es) are reported on the head.');
+  const protection = api('branches/' + pathSegment(branch) + '/protection');
+  if (protection.Ok) {
+    const required = hasFields(protection.Data, 'required_status_checks') ? protection.Data.required_status_checks : null;
+    const contexts = [...(Array.isArray(required?.contexts) ? required.contexts : []), ...(Array.isArray(required?.checks) ? required.checks : [])];
+    if (required !== null && (typeof required !== 'object' || contexts.length)) return refuse('Protection', 'branch protection on ' + branch + ' requires status checks.');
+  } else if (protection.Failure !== 'NotProtected' && protection.Failure !== 'PlanUnavailable')
+    return refuse('Protection', 'branch protection on ' + branch + ' could not be read: ' + said(protection));
+  const rules = api('rules/branches/' + pathSegment(branch) + '?per_page=100');
+  if (rules.Ok) {
+    if (!Array.isArray(rules.Data)) return refuse('Rules', unreadable('Branch rules are not a list'));
+    const blocking = rules.Data.filter(rule => !hasFields(rule, 'type') || ['required_status_checks', 'workflows'].includes(rule.type));
+    if (blocking.length) return refuse('Rules', 'a branch rule on ' + branch + ' requires status checks or workflows.');
+  } else if (rules.Failure !== 'PlanUnavailable') return refuse('Rules', 'branch rules on ' + branch + ' could not be read: ' + said(rules));
+  return { Confirmed: true, Step: '', Reason: reason, Detail: '' };
 }
 export function mergeExitCode(state: string): number {
   switch (state.toLowerCase()) {
@@ -85,7 +151,7 @@ export function getUnresolvedReviewThreads(input: MergeOptions, runner: Runner =
 }
 type Waiter = (input: WaitOptions, runner: Runner) => Promise<WaitResult> | WaitResult;
 export async function invokeMerge(input: MergeOptions, runner: Runner = run, waitForChecks: Waiter = invokeWait): Promise<MergeResult> {
-  const result = (State: string, values: Partial<MergeResult> = {}): MergeResult => ({ State, HeadSha: input.headSha, Refusal: '', Passed: [], Failed: [], NotRun: [], UnresolvedThreads: [], Detail: '', ...values });
+  const result = (State: string, values: Partial<MergeResult> = {}): MergeResult => ({ State, HeadSha: input.headSha, Refusal: '', Passed: [], Failed: [], NotRun: [], UnresolvedThreads: [], Detail: '', Unchecked: false, UncheckedReason: '', ...values });
   const method = input.method ?? 'squash';
   if (!['squash', 'merge', 'rebase'].includes(method.toLowerCase())) throw new Error('Invalid merge method: ' + method);
   const pr = getPullRequestState(input, runner);
@@ -96,7 +162,14 @@ export async function invokeMerge(input: MergeOptions, runner: Runner = run, wai
   const wait = await waitForChecks(input, runner);
   const lists = { Passed: wait.Passed, Failed: wait.Failed, NotRun: wait.NotRun };
   if (wait.State.toLowerCase() === 'failed') return result('Refused', { Refusal: 'ChecksFailed', ...lists });
-  if (wait.State.toLowerCase() !== 'passed') return result('NotEvaluated', { Refusal: wait.Failure, Detail: wait.Detail ?? '', ...lists });
+  // A repository with no CI reports no checks; it merges only once that is confirmed (S52).
+  let unchecked: Partial<MergeResult> = {};
+  if (wait.State.toLowerCase() !== 'passed') {
+    if (wait.Failure !== 'NoChecksConfigured') return result('NotEvaluated', { Refusal: wait.Failure, Detail: wait.Detail ?? '', ...lists });
+    const confirmation = confirmNoChecks(input.repository ?? '', input.pullRequest, input.headSha, createGh(runner));
+    if (!confirmation.Confirmed) return result('NotEvaluated', { Refusal: wait.Failure, Detail: confirmation.Detail, ...lists });
+    unchecked = { Unchecked: true, UncheckedReason: confirmation.Reason };
+  }
   const Passed = wait.Passed;
   const threads = getUnresolvedReviewThreads(input, runner);
   if (threads.Failure) return result('NotEvaluated', { Refusal: threads.Failure, Passed, Detail: threads.Detail ?? '' });
@@ -104,7 +177,7 @@ export async function invokeMerge(input: MergeOptions, runner: Runner = run, wai
   const after = getPullRequestState(input, runner);
   if (after.Failure) return result('NotEvaluated', { Refusal: after.Failure, Passed, Detail: after.Detail });
   if (after.HeadSha?.toLowerCase() !== input.headSha.toLowerCase()) return result('Refused', { Refusal: 'HeadMoved', Passed, Detail: 'Pull request head is ' + after.HeadSha + '.' });
-  if (input.dryRun) return result('WouldMerge', { Passed });
+  if (input.dryRun) return result('WouldMerge', { Passed, ...unchecked });
   const args = ['pr', 'merge', String(input.pullRequest), '--' + method, '--match-head-commit', input.headSha, ...repositoryArgs(input.repository)];
   if (input.deleteBranch) args.push('--delete-branch');
   const merge = createGh(runner).run(args);
@@ -114,10 +187,10 @@ export async function invokeMerge(input: MergeOptions, runner: Runner = run, wai
     // when only that local step fails, the pull request is merged and gh still exits non-zero (#576).
     const landed = getPullRequestState(input, runner);
     if (!landed.Failure && landed.State?.toUpperCase() === 'MERGED' && landed.HeadSha?.toLowerCase() === input.headSha.toLowerCase())
-      return result('Merged', { Passed, Detail: 'Merged on GitHub; gh then failed locally: ' + merge.Detail });
+      return result('Merged', { Passed, ...unchecked, Detail: 'Merged on GitHub; gh then failed locally: ' + merge.Detail });
     return result('Refused', { Refusal: 'MergeRejected', Passed, Detail: merge.Detail });
   }
-  return result('Merged', { Passed });
+  return result('Merged', { Passed, ...unchecked });
 }
 if (isMain(import.meta.url)) await main(async () => {
   const values = parseOptions(options);

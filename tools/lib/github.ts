@@ -9,7 +9,8 @@ import type { ProcessResult, Runner } from './process.ts';
 export const AGENT_ENV: readonly string[] = ['AI_AGENT', 'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT'];
 
 export type GhFailure =
-  | 'GhMissing' | 'AuthRequired' | 'NotFound' | 'NoChecks' | 'RateLimited' | 'TimedOut' | 'Unparseable' | 'Failed';
+  | 'GhMissing' | 'AuthRequired' | 'NotFound' | 'NoChecks' | 'RateLimited' | 'TimedOut' | 'Unparseable' | 'Failed'
+  | 'NotProtected' | 'PlanUnavailable';
 
 export interface GhResult<T> {
   Ok: boolean; Code: number | null; Data: T | null; Stdout: string;
@@ -30,8 +31,12 @@ export function ghEnvironment(env: NodeJS.ProcessEnv, platform: NodeJS.Platform 
   return { ...result, GH_PROMPT_DISABLED: '1', NO_COLOR: '1', GH_NO_UPDATE_NOTIFIER: '1' };
 }
 
-// gh's own wording, matched against stderr after a non-zero exit. The first matching row wins.
+// gh's own wording, matched against stderr after a non-zero exit. The first matching row wins, so
+// GitHub's two "nothing to read here" answers, which arrive as HTTP 404 and 403, come before the
+// rows those codes would otherwise reach.
 const WORDING: readonly [GhFailure, RegExp][] = [
+  ['NotProtected', /branch not protected/i],
+  ['PlanUnavailable', /upgrade to github pro or make this repository public/i],
   ['RateLimited', /rate limit|HTTP 429/i],
   ['AuthRequired', /gh auth login|authentication required|not logged in|bad credentials|HTTP 401/i],
   ['NoChecks', /no checks reported/i],
