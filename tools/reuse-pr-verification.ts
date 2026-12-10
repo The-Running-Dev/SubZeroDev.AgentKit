@@ -1,7 +1,8 @@
-// Decides whether a push to main may skip the Node test matrix: only when the pushed commit's tree
-// equals the tree of the one merged pull request's head, main before the push is an ancestor of that
-// head, and the head's newest pull_request verify run on the pull request's own branch succeeded.
-// Any failed read, or any doubt, means "not verified" and the matrix runs.
+// Decides whether a push to main may skip the Node test matrix: only when exactly one merged pull
+// request contains the pushed commit, that pull request's newest pull_request verify run on its own
+// branch succeeded, and that run recorded the pushed commit's tree as the tree it tested, as an
+// artifact named tested-tree-<tree>. Any failed read, or any doubt, means "not verified" and the
+// matrix runs.
 import { appendFileSync } from 'node:fs';
 import { createGh } from './lib/github.ts';
 import type { Gh, GhResult } from './lib/github.ts';
@@ -9,9 +10,15 @@ import { parseOptions, requiredOption } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
 
 export type ReuseReason =
-  | 'Verified' | 'NoPullRequest' | 'SeveralPullRequests' | 'TreeDiffers' | 'BaseNotInHead' | 'VerifyNotSucceeded' | 'GhFailed';
+  | 'Verified' | 'NoPullRequest' | 'SeveralPullRequests' | 'TreeNotTested' | 'VerifyNotSucceeded' | 'GhFailed';
+export const TESTED_TREE_PREFIX = 'tested-tree-';
 export interface ReuseInput { Repository: string; Sha: string }
-export interface ReuseResult { Verified: boolean; PullRequest: number | null; HeadSha: string; Reason: ReuseReason; Detail: string }
+export interface ReuseResult {
+  Verified: boolean; PullRequest: number | null; HeadSha: string;
+  RunId: number | null;  // the run whose artifacts were read
+  Tree: string;          // the pushed commit's tree, '' when unread
+  Reason: ReuseReason; Detail: string;
+}
 
 export const options = {
   repository: { type: 'string' },
@@ -23,25 +30,17 @@ const WORKFLOW = 'verify';
 const TIMEOUT_MS = 60_000;
 
 type PullRequest = { number?: unknown; merged_at?: unknown; head?: { sha?: unknown; ref?: unknown } };
-type Run = { status?: unknown; conclusion?: unknown; headSha?: unknown; headBranch?: unknown; event?: unknown; createdAt?: unknown };
+type Run = { databaseId?: unknown; status?: unknown; conclusion?: unknown; headSha?: unknown; headBranch?: unknown; event?: unknown; createdAt?: unknown };
+type Artifacts = { artifacts?: { name?: unknown }[] };
 
 function failed(r: GhResult<unknown>, what: string): string {
   return `${what}: ${r.Detail || 'gh failed'}`;
 }
 
-function treeOf(gh: Gh, repository: string, sha: string): { Tree: string; Parents: string[] | null; Detail: string } {
-  const r = gh.json<{ commit?: { tree?: { sha?: unknown } }; parents?: { sha?: unknown }[] }>(['api', `repos/${repository}/commits/${sha}`], { TimeoutMs: TIMEOUT_MS });
-  if (!r.Ok) return { Tree: '', Parents: null, Detail: failed(r, `Could not read commit ${sha}`) };
-  const tree = r.Data?.commit?.tree?.sha;
-  if (typeof tree !== 'string' || !tree) return { Tree: '', Parents: null, Detail: `Commit ${sha} has no readable tree.` };
-  const parents = Array.isArray(r.Data?.parents) ? r.Data.parents.map(p => p?.sha) : [];
-  const readable = parents.length > 0 && parents.every(p => typeof p === 'string' && /^[0-9a-f]{40}$/i.test(p));
-  return { Tree: tree, Parents: readable ? parents as string[] : null, Detail: '' };
-}
-
 export function reusePrVerification(input: ReuseInput, gh: Gh = createGh()): ReuseResult {
-  const result = (Reason: ReuseReason, Detail: string, PullRequest: number | null = null, HeadSha = ''): ReuseResult =>
-    ({ Verified: Reason === 'Verified', PullRequest, HeadSha, Reason, Detail });
+  let PullRequest: number | null = null; let HeadSha = ''; let RunId: number | null = null; let Tree = '';
+  const result = (Reason: ReuseReason, Detail: string): ReuseResult =>
+    ({ Verified: Reason === 'Verified', PullRequest, HeadSha, RunId, Tree, Reason, Detail });
 
   const pulls = gh.json<PullRequest[]>(['api', `repos/${input.Repository}/commits/${input.Sha}/pulls`], { TimeoutMs: TIMEOUT_MS });
   if (!pulls.Ok) return result('GhFailed', failed(pulls, `Could not list pull requests for ${input.Sha}`));
@@ -58,57 +57,43 @@ export function reusePrVerification(input: ReuseInput, gh: Gh = createGh()): Reu
   if (number === null || !/^[0-9a-f]{40}$/i.test(head) || !branch) {
     return result('GhFailed', 'The merged pull request has no readable number, head SHA or head branch.');
   }
+  PullRequest = number; HeadSha = head;
 
-  const pushed = treeOf(gh, input.Repository, input.Sha);
-  if (!pushed.Tree) return result('GhFailed', pushed.Detail, number, head);
-  const headTree = treeOf(gh, input.Repository, head);
-  if (!headTree.Tree) return result('GhFailed', headTree.Detail, number, head);
-  if (pushed.Tree !== headTree.Tree) {
-    return result('TreeDiffers', `${input.Sha} has tree ${pushed.Tree}; #${number}'s head ${head} has tree ${headTree.Tree}.`, number, head);
-  }
-
-  // The run tested the head merged into main as main was then. Main only moves forward, so when main
-  // before this push is an ancestor of the head, every earlier main is too, and the tested merge is
-  // the head itself. Without it, main could have changed and changed back, a commit and its revert,
-  // between the head's base and the merge, and the tested tree would not be this one (#581).
-  // Every parent is checked, not only the first: a merge commit pushed straight to main can carry
-  // the head as its first parent and main before the push as another (#588).
-  if (!pushed.Parents) return result('GhFailed', `Commit ${input.Sha} has no readable parents.`, number, head);
-  for (const parent of pushed.Parents) {
-    const compare = gh.json<{ behind_by?: unknown }>(['api', `repos/${input.Repository}/compare/${parent}...${head}`], { TimeoutMs: TIMEOUT_MS });
-    if (!compare.Ok) return result('GhFailed', failed(compare, `Could not compare ${parent} with ${head}`), number, head);
-    if (typeof compare.Data?.behind_by !== 'number') return result('GhFailed', `The comparison of ${parent} with ${head} has no readable distance.`, number, head);
-    if (compare.Data.behind_by !== 0) {
-      return result('BaseNotInHead', `${input.Sha}'s parent ${parent} is not an ancestor of #${number}'s head ${head}.`, number, head);
-    }
-  }
-
-  // A run is matched by head SHA and branch, which another pull request of the same head, say against
-  // another base, shares: its run tested another merge. So the head must belong to this pull request
-  // alone (#581).
-  const sharing = gh.json<PullRequest[]>(['api', `repos/${input.Repository}/commits/${head}/pulls`], { TimeoutMs: TIMEOUT_MS });
-  if (!sharing.Ok) return result('GhFailed', failed(sharing, `Could not list the pull requests of ${head}`), number, head);
-  if (!Array.isArray(sharing.Data)) return result('GhFailed', `The pull requests of ${head} are not a list.`, number, head);
-  const others = sharing.Data.map(p => p?.number).filter(n => n !== number);
-  if (others.length) {
-    return result('SeveralPullRequests', `#${number}'s head ${head} is also in ${others.map(n => typeof n === 'number' ? `#${n}` : 'an unreadable pull request').join(', ')}.`, number, head);
-  }
+  const commit = gh.json<{ commit?: { tree?: { sha?: unknown } } }>(['api', `repos/${input.Repository}/commits/${input.Sha}`], { TimeoutMs: TIMEOUT_MS });
+  if (!commit.Ok) return result('GhFailed', failed(commit, `Could not read commit ${input.Sha}`));
+  const tree = commit.Data?.commit?.tree?.sha;
+  if (typeof tree !== 'string' || !/^[0-9a-f]{40}$/i.test(tree)) return result('GhFailed', `Commit ${input.Sha} has no readable tree.`);
+  Tree = tree;
 
   const runs = gh.json<Run[]>(['run', 'list', '-R', input.Repository, '--workflow', WORKFLOW, '--commit', head,
-    '--event', 'pull_request', '--limit', '20', '--json', 'status,conclusion,headSha,headBranch,event,createdAt'], { TimeoutMs: TIMEOUT_MS });
-  if (!runs.Ok) return result('GhFailed', failed(runs, `Could not list '${WORKFLOW}' runs for ${head}`), number, head);
-  if (!Array.isArray(runs.Data)) return result('GhFailed', 'gh returned no list of runs.', number, head);
+    '--event', 'pull_request', '--limit', '20', '--json', 'databaseId,status,conclusion,headSha,headBranch,event,createdAt'], { TimeoutMs: TIMEOUT_MS });
+  if (!runs.Ok) return result('GhFailed', failed(runs, `Could not list '${WORKFLOW}' runs for ${head}`));
+  if (!Array.isArray(runs.Data)) return result('GhFailed', 'gh returned no list of runs.');
   // GitHub empties a run's pull request list once the pull request merges, so the run is matched
   // by the pull request's own branch, not by its number (#581).
   const own = runs.Data
     .filter(r => r && r.headSha === head && r.headBranch === branch && r.event === 'pull_request' && typeof r.createdAt === 'string')
     .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
-  if (!own.length) return result('VerifyNotSucceeded', `No '${WORKFLOW}' pull_request run for ${head} on ${branch}.`, number, head);
+  if (!own.length) return result('VerifyNotSucceeded', `No '${WORKFLOW}' pull_request run for ${head} on ${branch}.`);
   const newest = own[0];
   if (newest.status !== 'completed' || newest.conclusion !== 'success') {
-    return result('VerifyNotSucceeded', `The newest '${WORKFLOW}' pull_request run for ${head} is ${String(newest.status)}/${String(newest.conclusion || 'none')}.`, number, head);
+    return result('VerifyNotSucceeded', `The newest '${WORKFLOW}' pull_request run for ${head} is ${String(newest.status)}/${String(newest.conclusion || 'none')}.`);
   }
-  return result('Verified', `#${number}'s head ${head} has the same tree, and its newest '${WORKFLOW}' run succeeded.`, number, head);
+  if (typeof newest.databaseId !== 'number' || !Number.isSafeInteger(newest.databaseId)) {
+    return result('GhFailed', `The newest '${WORKFLOW}' pull_request run for ${head} has no readable id.`);
+  }
+  RunId = newest.databaseId;
+
+  // The run tested GitHub's merge of the head into main as main then was, and recorded that merge's
+  // tree in an artifact's name. The name is the whole record, so an expired artifact still counts.
+  const name = TESTED_TREE_PREFIX + tree;
+  const artifacts = gh.json<Artifacts>(['api', `repos/${input.Repository}/actions/runs/${RunId}/artifacts?name=${name}`], { TimeoutMs: TIMEOUT_MS });
+  if (!artifacts.Ok) return result('GhFailed', failed(artifacts, `Could not list the artifacts of run ${RunId}`));
+  if (!Array.isArray(artifacts.Data?.artifacts)) return result('GhFailed', `The artifacts of run ${RunId} are not a list.`);
+  if (!artifacts.Data.artifacts.some(a => a?.name === name)) {
+    return result('TreeNotTested', `Run ${RunId} of #${number}'s head ${head} did not test ${input.Sha}'s tree ${tree}.`);
+  }
+  return result('Verified', `Run ${RunId} of #${number}'s head ${head} tested ${input.Sha}'s tree ${tree} and succeeded.`);
 }
 
 export const USAGE = 'Usage: node tools/reuse-pr-verification.ts --repository <owner/name> --sha <sha> [--github-output <path>]';

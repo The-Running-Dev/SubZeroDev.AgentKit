@@ -405,7 +405,7 @@ Out of scope: deleting the user's old browser profile; measuring claude.ai's syn
 upload API.
 
 ## S47 — Main skips the tests whenever its pull request already tested the same files
-Status: todo
+Status: done
 Delivers: After a pull request merges, the release goes out in minutes even when main moved
 while the pull request was open, as long as the files that land are the ones the pull request
 tested.
