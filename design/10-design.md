@@ -900,3 +900,209 @@ result's list. Health is `Unhealthy` exactly when it was before.
   no-CI repository. The design does not wait for one.
 - Whether folded findings change how often a re-review finds a new defect. The review budget makes
   any such defect visible, not prevented.
+
+## Round 2026-12-11 — a docs-only CI leg, a clock-comparison scan and one kit update command
+
+The scope and the four agreed premises are in `00-brief.md` § *Round 2026-12-11 — design pull
+requests run a short CI*. The approaches chosen are **the minimal one for each**: a scope job that
+narrows the existing `node` call for a `design/`-only pull request, a static scan beside the
+held-file scan, and a new script that chains `setup.ts` and the chat-bundle check
+(`90-decisions.md`, 2026-12-11).
+
+### Data model
+
+**Docs-only change.** A pull request whose merge commit, compared with its first parent, changes at
+least one path and only paths under `design/`. Renames count as a deletion and an addition, so a
+file moved into or out of `design/` makes the change not docs-only. Anything that cannot be read
+(no first parent, a failed diff) is not docs-only. A push is never docs-only.
+
+**CI scope.** One of two values the `scope` job sets for the run: `docs` for a docs-only change,
+`full` for everything else. It is an output of that job, never stored.
+
+| Scope | `node` legs | `node` scripts |
+|---|---|---|
+| `full` | 3 systems × 3 Node versions, as today | `typecheck check:no-runtime-dependencies test` |
+| `docs` | `ubuntu-latest` × Node 22.18.0 | `typecheck check:no-runtime-dependencies test:pr-changed` |
+
+**`test:pr-changed`.** A package script running the test runner's change selection against the
+checked-out merge commit's first parent: `node tools/test-runner.ts --changed HEAD^1`. With a
+docs-only change the selection is the tests that name a changed design path, import something that
+does, or sit in the folder-test list for `design/`.
+
+**Design-folder tests.** `test-selection.ts`'s `FOLDER_TESTS` gains `design/`, listing every test
+that reads this repository's own `design/` files by a path built from parts. Today that is
+`tools/test-shared-contract.test.ts`, which reads `design/${name}.md` for four names.
+
+**Clock reading.** A call to `Date.now()`, `performance.now()`, `process.hrtime(…)`,
+`process.hrtime.bigint()` or `process.uptime()`. `new Date()` and `Date.parse` are not readings:
+they are values, and comparing them with a fixed date is not a race.
+
+**Clock-derived name.** In one file, a name assigned (by `const`, `let`, `var` or a plain `=`) from
+an expression that contains a clock reading: `started`, `elapsed`, `deadline`, `took` and the like.
+The scan is per file and does not follow a name across files or into function parameters, except
+that a destructured parameter with the same name as a clock-derived name in the file counts as one.
+
+**Clock comparison.** A line of a test file under `tools/` that holds a relational operator (`<`,
+`<=`, `>`, `>=`) and either a clock reading or a clock-derived name, after comments and the text of
+string and template literals are removed. Arrows (`=>`) and type arguments (`Promise<void>`) are not
+relational operators. A line carrying `// clock-ok:` followed by a non-empty reason is not reported.
+
+**Bundle step outcome.** What the update command's bundle step ends in:
+
+| Outcome | When |
+|---|---|
+| `Current` | claude.ai's recorded or synced bundle has the installed kit's bundle inputs unchanged |
+| `Settled` | A pending build was found synced back and recorded; nothing else was needed |
+| `HandedOver` | The inputs changed: a new build is recorded as pending, its path copied and the plugin page opened |
+| `Recorded` | `--uploaded` recorded the pending build as uploaded |
+
+### Module boundaries
+
+```
+.github/workflows/verify.yml
+  scope (pull_request) ──► tools/classify-change.ts ──► git diff HEAD^1 HEAD
+  node ──► node-ci.yml@v2 (os, node-versions, scripts, fetch-depth chosen from scope)
+              └─ docs: npm run test:pr-changed ──► tools/test-runner.ts --changed HEAD^1
+                                                     └─ tools/lib/test-selection.ts (FOLDER_TESTS design/)
+
+tools/lib/clock-scan.test.ts ──► tools/lib/clock-scan.ts (findClockComparisons) ──► every tools/**/*.test.ts
+
+tools/update-kit.ts ──► setup.ts --version <default branch>          (installs ~/.agent-kit)
+                    └─► tools/lib/chat-bundle-state.ts (status, settle)
+                    └─► tools/publish-chat-bundle.ts publishChatBundle({ waitSeconds: 0 })
+                    └─► tools/publish-chat-bundle.ts confirmChatBundle   (--uploaded)
+```
+
+- **`tools/classify-change.ts`** owns the docs-only test. It reads git only and writes one output
+  line for `$GITHUB_OUTPUT`. It knows nothing of CI legs or scripts; `verify.yml` maps its answer to
+  them.
+- **`verify.yml`** owns the mapping from scope to legs and scripts. The `node` job keeps its id, so
+  the required check is still `node / Result`. `reuse`, `checks` and `videos` are unchanged.
+- **`tools/lib/test-selection.ts`** owns which tests a design change selects, through the existing
+  `FOLDER_TESTS`. The runner gains nothing; `--changed <base>` already exists.
+- **`tools/lib/clock-scan.ts`** owns the clock-comparison rule and the marker. It reuses the
+  held-file scan's lexer for comments and literals if that lexer can be shared without changing the
+  held-file scan's results; otherwise it has its own. **`tools/lib/clock-scan.test.ts`** unit-tests
+  the rule and runs it over the tree, as `held-files.test.ts` does for bypasses.
+- **The selection** selects `tools/lib/clock-scan.test.ts` whenever any `.test.ts` file changed, so a
+  local `test:changed` run sees a new clock comparison before CI does.
+- **`tools/test-runner.ts`** gains a seam for the drain-window test only: the drain length and the
+  per-file limit's timer can be injected, with the real timers as the default. No behaviour changes.
+- **`tools/update-kit.ts`** owns the update sequence and nothing else. Installing stays in `setup.ts`
+  and `install-agentkit.ts`; building, handing over and recording stay in `publish-chat-bundle.ts`
+  and `chat-bundle-state.ts`. It never runs git commands that write.
+
+### Control flow
+
+**A pull request run.**
+
+1. `scope` checks out the merge commit with two commits of history and runs the classifier. It
+   prints `scope=docs` or `scope=full`. On a push it prints `scope=full` without reading git.
+2. `node` waits on `reuse` and `scope`. It passes the legs, scripts and fetch depth for the scope:
+   depth 2 for `docs`, so `HEAD^1` exists; the shared workflow's default for `full`.
+3. With `docs`, the one leg installs, typechecks, runs the dependency check, then `test:pr-changed`,
+   which runs the selected test files and fails the run on any failure, as `test` does.
+4. `Result` reports for whatever legs ran. `checks` and `videos` run as today, so the tested-tree
+   record is written as today.
+5. After merge, the push run's `reuse` compares the main tree with the recorded one, as today.
+
+A failed or cancelled `scope` makes `node` run `full`: the expressions fall back to the full values
+whenever `scope`'s output is not exactly `docs`.
+
+**The clock scan.** For each test file under `tools/`, strip comments and literal text, collect the
+clock-derived names, then report each line with a relational operator and a reading or a name,
+unless marked. The test fails listing `file:line` and the line, the same shape as the bypass scan.
+
+**The first scan.** The plan fixes or marks every line the scan reports on today's tree. A marker's
+reason says why the comparison cannot race: a polling deadline whose expiry only fails a wait that
+has already failed, a lower bound the code under test guarantees, or a bound at least ten times the
+slowest time seen in CI. An upper bound on real elapsed time that has no such margin is fixed, by an
+injected clock or by asserting the attempts instead of the time, as #609 did.
+
+**The drain-window test.** It injects a drain long enough and a limit placed so that the limit falls
+after the file's exit and before its pipes close on every system, or orders the exit, the limit and
+the close through the injected timers, so the outcome never depends on how long the machine takes
+to start a file. The plan picks the shape; the test proves the same property as today: a file that
+exits inside the drain window is `passed`, not `timed-out`, and what it left running is ended.
+
+**An update run.**
+
+1. Resolve the default branch: the checkout's `origin/HEAD`, else `main`.
+2. Run `node <kit checkout>/setup.ts --version <branch>` and keep its JSON. A failure stops the run
+   with exit 1 and its error, and the bundle step does not run.
+3. Read the chat-bundle status of the installed kit (`AGENTKIT_HOME`, else `~/.agent-kit`). A pending
+   build that claude.ai synced back is settled first.
+4. `Current` or `Settled`: report it, exit 0.
+5. Otherwise build and hand over through `publishChatBundle` with no wait, and report `HandedOver`
+   with the steps and the `--uploaded` command, exit 0.
+6. `node tools/update-kit.ts --uploaded` records the pending build through `confirmChatBundle`
+   without installing anything, and reports `Recorded`.
+
+### Distribution
+
+- The CI change is this repository's own `verify.yml`. No other kit repository changes.
+- The test-selection change and the clock scan ship in the kit like every tool, but the scan runs
+  only as this repository's test: other repositories gain nothing until they choose to.
+- `tools/update-kit.ts` ships in the kit. It is meant for the kit checkout, where the user updates
+  from; the README's update section names it, beside the existing two-step form.
+- `package.json` gains the `test:pr-changed` script. `.github/gates.json` gains nothing: the gates
+  name the `full` scripts, which still run on every non-docs pull request.
+
+### Failure modes
+
+- **A design change breaks a test the selection does not pick.** A test reading a design file by a
+  path the scan cannot see, not listed under `FOLDER_TESTS`, is skipped on a docs-only pull request.
+  The next pull request that touches code runs every test and catches it. `FOLDER_TESTS` is where the
+  fix goes.
+- **The classifier is wrong.** It reports `full` whenever it is unsure, so the cost of an error is a
+  full run. It cannot report `docs` for a change outside `design/`, because every path is read.
+- **The shared workflow's gates check reads the `scripts` input as text.** An expression in
+  `scripts` may not match `.github/gates.json`. The plan checks this first; if it fails, the docs
+  script is listed in the gates file or the check is pointed at the full value.
+- **Main skips a run after a docs-only merge.** The tested-tree record is written for the docs run's
+  tree. A tree equal to it differs from the last fully tested tree only under `design/`, so the skip
+  is as safe as the docs run itself.
+- **The scan reports a safe line.** It is marked with its reason, which a reviewer reads.
+- **The scan misses a race.** A real limit racing real work, a reading in a helper in another file,
+  or one inside a generated fixture's text is not seen. The drain-window flake was that kind. The
+  scan narrows the commonest pattern; it is not a proof.
+- **`setup.ts` fails mid-install.** Its own recovery applies; the update command reports the error
+  and runs no bundle step, so a half-installed kit is never bundled.
+- **The installed kit has no git metadata.** The bundle status cannot compare commits and reports the
+  bundle not current, so the command builds and hands over, as `publish-chat-bundle.ts` does today.
+- **The user never uploads.** The build stays pending. The next update run, or `--check`, settles it
+  when claude.ai's copy syncs back; `--uploaded` records it by hand.
+
+### Concurrency and ordering
+
+- `scope` and `reuse` run in parallel; `node` waits on both. On a push only `reuse` decides.
+- The clock scan reads files only. It runs in parallel with other test files like any test.
+- Two update runs at once can each run `setup.ts` and each write the chat-bundle record. Nothing
+  guards this; it is one person updating one machine. The later write wins, and a later run settles
+  whatever is pending.
+
+### Alternatives considered
+
+- **Choose CI tests by the change for every pull request.** Rejected: it reverses the 2026-12-09
+  decision that CI runs every test, which is what catches what the local selection cannot see.
+- **Merge `/design` and `/plan` into one pull request.** Rejected: it saves one run of three, about
+  a third, and the user reviews the design before the plan is written.
+- **Skip every test on a docs-only pull request.** Rejected by premise 1: `test-shared-contract`
+  reads the real design documents, so a design edit can fail it.
+- **A second `node`-like job for docs.** Rejected: the required check is `node / Result`, which only
+  the `node` job can report.
+- **Inject a clock everywhere and ban real time in tests.** Rejected: a large refactor of many tests
+  for the few that race; the marker keeps the safe ones.
+- **Retry a flaky test file automatically in CI.** Rejected: it turns real failures into passes.
+- **A bundle phase inside `setup.ts`.** Rejected: it adds a claude.ai step to the installer every
+  repository runs.
+- **Lower `publish-chat-bundle.ts`'s own default wait to zero.** Rejected for this round: the update
+  command passes zero; a direct run keeps the 2026-12-10 default.
+
+### Open questions
+
+- Whether the shared workflow accepts an expression in `scripts` and `os` without its gates check
+  objecting. Checked first in the plan; the fallback is named above.
+- Whether more tests than `test-shared-contract` read design files by built-up paths. The plan
+  searches before listing `FOLDER_TESTS`' `design/` entry.
+- How many lines the first scan reports. About fifteen on 2026-12-11, by a rough search.
