@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { conversation } from './conversation.ts';
 import { temp, put } from './lib/fixtures.ts';
 import { run } from './lib/process.ts';
-import { removePath } from './lib/held-files.ts';
+import { HELD_TIMEOUT_MS, removePath } from './lib/held-files.ts';
 
 // Faults occur at the filesystem boundary in separate CLI processes. Everything
 // else, including pending plans, receipts and retry delays, uses production code.
@@ -29,7 +29,7 @@ fs[method] = function(...args) {
   const target = String(method === 'renameSync' ? args[1] : args[0]);
   if (method === 'rmSync' && target.endsWith('.conversation-lock') && fs.existsSync(target + '/owner.json')) hostLock = JSON.parse(fs.readFileSync(target + '/owner.json', 'utf8')).operationId === 'open';
   if (target.endsWith(process.env.FAULT_TARGET) && (method !== 'rmSync' || hostLock)) {
-    count++; fs.appendFileSync(process.env.FAULT_LOG, 'attempt\\n');
+    count++; fs.appendFileSync(process.env.FAULT_LOG, Date.now() + '\\n');
     if (count <= Number(process.env.FAULT_COUNT)) throw Object.assign(new Error('Synthetic filesystem fault'), {code: process.env.FAULT_CODE});
   }
   return original.apply(this, args);
@@ -43,12 +43,16 @@ syncBuiltinESMExports();
       timeout: 20000, env: { ...process.env, FAULT_METHOD: method, FAULT_TARGET: target, FAULT_COUNT: String(count), FAULT_CODE: code, FAULT_LOG: log },
     });
   };
-  const attempts = () => readFileSync(log, 'utf8').trim().split('\n').length;
-  return { root, request, preload, log, invoke, attempts };
+  const times = () => readFileSync(log, 'utf8').trim().split('\n').map(Number);
+  const attempts = () => times().length;
+  return { root, request, preload, log, invoke, attempts, times };
 }
 
-// retryHeld waits out a held path until its 10 s deadline: 26 attempts on an exact clock, one fewer if sleeps overrun.
-const heldUntilDeadline = (attempts: number) => attempts >= 20 && attempts <= 26;
+// retryHeld waits out a held path until its 10 s deadline, so its last attempt comes no earlier than
+// the deadline after its first. How many attempts fit depends on the machine's speed, at most 26 on an
+// exact clock, so the count is only bounded above: a slow runner makes fewer (#609). The slack covers a
+// clock read a millisecond early and the work between the deadline being set and the first attempt.
+const heldUntilDeadline = (times: number[]) => times.length > 1 && times.length <= 26 && times.at(-1)! - times[0]! >= HELD_TIMEOUT_MS - 100;
 
 test('host CLI retries lock cleanup through prepare, dispatch, record and replay without releasing a second call', () => {
   const f = fixture();
@@ -69,7 +73,7 @@ test('host CLI retries lock cleanup through prepare, dispatch, record and replay
     }
     const exhausted = f.invoke('conversation-host.ts', prepare, 'rmSync', '.conversation-lock', 99);
     assert.notEqual(exhausted.code, 0); assert.match(exhausted.stderr, /Synthetic filesystem fault/);
-    assert.ok(heldUntilDeadline(f.attempts()), String(f.attempts()));
+    assert.ok(heldUntilDeadline(f.times()), String(f.times()));
     assert.equal(JSON.parse(readFileSync(join(f.root, 'Journal/raw/conversation-synthetic/open.host-operation.json'), 'utf8')).state, 'success');
     assert.ok(existsSync(join(f.root, '.conversation-lock')));
   } finally { removePath(f.root, { Recursive: true, Force: true }); }
@@ -83,7 +87,7 @@ test('portable CLI retries rename, preserves target and pending plan on exhausti
     assert.ok(existsSync(join(f.root, target)));
     const before = readFileSync(join(f.root, target));
     const exhausted = f.invoke('conversation.ts', attach, 'renameSync', target.replaceAll('/', sep), 99);
-    assert.notEqual(exhausted.code, 0); assert.ok(heldUntilDeadline(f.attempts()), String(f.attempts()));
+    assert.notEqual(exhausted.code, 0); assert.ok(heldUntilDeadline(f.times()), String(f.times()));
     assert.deepEqual(readFileSync(join(f.root, target)), before);
     assert.ok(existsSync(join(f.root, '.conversation-pending.json')));
     assert.equal(existsSync(join(f.root, '.conversation-lock')), false);
