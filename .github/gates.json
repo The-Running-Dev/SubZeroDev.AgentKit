@@ -19,6 +19,24 @@
       "local": "npm run test:changed"
     },
     {
+      "name": "node-docs / install",
+      "command": "npm ci",
+      "local": "node tools/ensure-packages.ts --repo-root . --project . --project videos"
+    },
+    {
+      "name": "node-docs / typecheck",
+      "command": "npm run typecheck"
+    },
+    {
+      "name": "node-docs / check:no-runtime-dependencies",
+      "command": "npm run check:no-runtime-dependencies"
+    },
+    {
+      "name": "node-docs / test:pr-changed",
+      "command": "npm run test:pr-changed",
+      "local": "npm run test:changed"
+    },
+    {
       "name": "checks / Fresh install without PowerShell",
       "command": "node --test tools/install-without-powershell.test.ts"
     },

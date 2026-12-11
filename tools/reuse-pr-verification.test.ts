@@ -193,9 +193,29 @@ test('S45.4 verify.yml: reuse runs only on push, node skips only on proof, check
   assert.match(all.reuse, /verified: \$\{\{ steps\.[\w-]+\.outputs\.verified \}\}/);
   assert.match(all.reuse, /node tools\/reuse-pr-verification\.ts --repository "\$\{\{ github\.repository \}\}" --sha "\$\{\{ github\.sha \}\}" --github-output "\$GITHUB_OUTPUT"/);
   assert.ok(jobKeys(all.node).includes('needs: [reuse, scope]'), 'node needs reuse and scope');
-  assert.ok(jobKeys(all.node).includes("if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.reuse.outputs.verified != 'true') }}"),
-    'node runs on every pull_request and whenever verified is not true');
+  assert.ok(jobKeys(all.node).includes("if: ${{ !cancelled() && needs.scope.outputs.scope != 'docs' && (github.event_name == 'pull_request' || needs.reuse.outputs.verified != 'true') }}"),
+    'node runs on every pull_request scope did not find docs-only, and whenever verified is not true');
   assert.ok(!jobKeys(all.checks).some(k => /^(if|needs):/.test(k)), 'checks has no condition and needs nothing');
+});
+
+test('S56.7 verify.yml: scope writes full on push without git; node keeps its id and the full literal inputs; node-docs is the one-leg docs run under the same check name', () => {
+  const workflow = fileURLToPath(new URL('../.github/workflows/verify.yml', import.meta.url));
+  const all = jobs(readFileSync(workflow, 'utf8').replace(/\r\n/g, '\n'));
+  assert.match(all.scope, /scope: \$\{\{ steps\.classify\.outputs\.scope \}\}/);
+  assert.match(all.scope, /if \[ "\$\{\{ github\.event_name \}\}" = "pull_request" \]; then\n\s+node tools\/classify-change\.ts --github-output "\$GITHUB_OUTPUT"\n\s+else\n\s+echo "scope=full" >> "\$GITHUB_OUTPUT"/);
+  for (const step of all.scope.split(/\n(?= {6}- )/).filter(s => /(checkout|setup-node)@/.test(s))) {
+    assert.match(step, /if: github\.event_name == 'pull_request'/, 'a push reads no git and installs nothing');
+  }
+  assert.match(all.scope, /fetch-depth: 2/);
+  // The `with:` block alone: its indented lines, up to the first blank line.
+  const withBlock = (block: string) => block.slice(block.indexOf('    with:\n')).split('\n\n')[0] + '\n';
+  assert.equal(withBlock(all.node), `    with:\n      os: '["windows-latest", "ubuntu-latest", "macos-latest"]'\n      node-versions: '["22.18.0", "24", "26"]'\n      scripts: typecheck check:no-runtime-dependencies test\n`);
+  const docs = all['node-docs'];
+  assert.ok(docs, 'verify.yml has a node-docs job');
+  assert.deepEqual(jobKeys(docs).slice(0, 3), ['name: node', 'needs: scope', "if: ${{ !cancelled() && needs.scope.outputs.scope == 'docs' }}"]);
+  assert.equal(withBlock(docs), `    with:\n      os: '["ubuntu-latest"]'\n      node-versions: '["22.18.0"]'\n      scripts: typecheck check:no-runtime-dependencies test:pr-changed\n      fetch-depth: 2\n`);
+  assert.equal(/uses: (\S+)/.exec(docs)?.[1], /uses: (\S+)/.exec(all.node)?.[1], 'both call the same library workflow');
+  for (const id of ['node', 'node-docs']) assert.doesNotMatch(withBlock(all[id]), /\$\{\{/, `${id} sets no library input with an expression`);
 });
 
 // The steps of a job block: each runs from `      - ` to the next.
