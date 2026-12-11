@@ -104,6 +104,8 @@ surface is `git show v2026.09.24:design/20-contract.md`.
 | `conversation-memory.ts` | `--archive-root`, `--request-file`, `[--project --namespace]` | `propose` writes a review of a branch's attributed statements beside the archive (`State` Proposed); `store` submits the selected ones through MemoryKit as candidates (`State` Stored / Failed / NotConfigured); exit 0 / 1 (Failed) / 2 (NotConfigured) |
 | `test-runner.ts` | see § *Round 2026-12-09 — parallel accounted tests* | Runs each test file as its own process, in parallel, and passes only when every listed file reported a test and none failed, crashed or timed out; a line per file not passed, then the totals; `--changed` runs only the files a change can affect; exit 0 / 1 / 2 (bad argument) |
 | `reuse-pr-verification.ts` | `--repository`, `--sha`, `[--github-output]` | `Verified`, `PullRequest`, `HeadSha`, `Reason`, `Detail`: whether a push to main may skip the Node matrix because its one merged pull request's head has the same tree and a successful `pull_request` verify run; appends `verified=` to `--github-output`; exit 0, 2 on a bad argument |
+| `classify-change.ts` | `[--repo-root --head --github-output --json]` | `Scope` docs / full with `Paths` and `Reason`: `docs` only when `--head` (default `HEAD`) changes at least one path against its first parent and every path is under `design/`; any read failure is `full`; appends `scope=` to `--github-output`; read-only; exit 0, 2 on a bad argument |
+| `update-kit.ts` | `[--branch --uploaded --no-open --kit-root]` | Runs `setup.ts --version <branch>` (default `origin/HEAD`, else `main`), then the chat-bundle step: `Install`, `Bundle` (`Outcome` Current / Settled / HandedOver / Recorded, `Tag`, `Sha`, `SkillArchive`) and `Next`. `--uploaded` records the pending build and installs nothing. Never writes to a repository; exit 1 when setup, the build or `--uploaded` fails |
 | `measure-session.ts` | `[--project --transcript-path --session-id --idle-threshold-minutes --detail --human --hook]` | Per-session cost report; `--hook` appends a row on `SessionEnd` |
 
 `RepoAliases.ps1` is gone; there is no by-hand wrapper.
@@ -879,13 +881,13 @@ comparisons in tests, or how the kit is updated, this section wins.
 ### Invariants
 
 - **Every push, and every pull request that changes anything outside `design/`, runs the full
-  `node` matrix and scripts.** Maintained by `verify.yml`'s expressions, which fall back to the full
-  values unless `scope` printed exactly `docs`.
+  `node` matrix and scripts.** Maintained by `verify.yml`'s `node` condition, which runs it unless
+  `scope` printed exactly `docs`.
 - **A pull request is `docs` only when its merge commit changes at least one path and every path,
   renames split, is under `design/`.** Any read failure is `full`. Maintained by
   `tools/classify-change.ts`.
 - **The required check is still `node / Result`, on every pull request.** Maintained by the `node`
-  job's id, which does not change.
+  job's id, which does not change, and by `node-docs`' name, `node`; exactly one of the two runs.
 - **A docs-only run still runs every test that reads this repository's `design/` files.** Maintained
   by `FOLDER_TESTS['design/']` and the selection's path naming.
 - **No test line under `tools/` compares a clock reading or a clock-derived name without
@@ -913,13 +915,25 @@ scope:
   # push: echo "scope=full" >> "$GITHUB_OUTPUT"
 node:
   needs: [reuse, scope]
-  # if: unchanged
+  if: ${{ !cancelled() && needs.scope.outputs.scope != 'docs' && (github.event_name == 'pull_request' || needs.reuse.outputs.verified != 'true') }}
+  with:   # unchanged, literal
+    os:            '["windows-latest", "ubuntu-latest", "macos-latest"]'
+    node-versions: '["22.18.0", "24", "26"]'
+    scripts:       typecheck check:no-runtime-dependencies test
+node-docs:
+  name: node   # the same required check, node / Result
+  needs: scope
+  if: ${{ !cancelled() && needs.scope.outputs.scope == 'docs' }}
   with:
-    os:            ${{ needs.scope.outputs.scope == 'docs' && '["ubuntu-latest"]' || '["windows-latest", "ubuntu-latest", "macos-latest"]' }}
-    node-versions: ${{ needs.scope.outputs.scope == 'docs' && '["22.18.0"]' || '["22.18.0", "24", "26"]' }}
-    scripts:       ${{ needs.scope.outputs.scope == 'docs' && 'typecheck check:no-runtime-dependencies test:pr-changed' || 'typecheck check:no-runtime-dependencies test' }}
-    fetch-depth:   ${{ needs.scope.outputs.scope == 'docs' && 2 || 1 }}
+    os:            '["ubuntu-latest"]'
+    node-versions: '["22.18.0"]'
+    scripts:       typecheck check:no-runtime-dependencies test:pr-changed
+    fetch-depth:   2
 ```
+
+Two calls of the same library workflow with literal inputs, exactly one of which runs: the shared
+gates check refuses a library input set by an expression (90-decisions, 2026-12-11, S56).
+`.github/gates.json` lists `node-docs`' gates beside `node`'s.
 
 `package.json`: `"test:pr-changed": "node tools/test-runner.ts --changed HEAD^1"`.
 
@@ -998,8 +1012,9 @@ None added. The update command writes the chat-bundle record only through
 
 ### Unresolved
 
-- Whether the shared workflow's gates check accepts an expression in `scripts`. The plan checks it
-  before anything else; the fallback is a gates entry for `test:pr-changed`.
-- The exact shape of the runner's timer seam, which the plan settles with the drain-window test.
-- Whether `findClockComparisons` shares the held-file scan's lexer. Sharing must leave
-  `findBypasses`' results unchanged.
+- ~~Whether the shared workflow's gates check accepts an expression in `scripts`.~~ Settled by S56:
+  it refuses an expression in any library input, so the docs leg is a second literal call.
+- ~~The exact shape of the runner's timer seam.~~ Settled by S57: `runFile` is exported and takes an
+  optional `RunTimers` (`Limit`, `Drain`), each defaulting to the real timer.
+- ~~Whether `findClockComparisons` shares the held-file scan's lexer.~~ Settled by S58: it does,
+  through `lex` exported from `tools/lib/held-files.ts`; the held-file tests are unchanged.
