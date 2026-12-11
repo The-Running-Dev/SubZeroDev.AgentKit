@@ -52,6 +52,8 @@ export function checkFoldScope(options: FoldScopeOptions, runner: Runner = run):
   if (!result.Reviewed) return invalid(`The reviewed revision ${options.Reviewed} does not resolve to a commit.`);
   result.Fold = resolve(options.Fold);
   if (!result.Fold) return invalid(`The fold commit ${options.Fold} does not resolve to a commit.`);
+  // `merge-base --is-ancestor X X` holds, so without this the slice's own commit would pass as its fold (#612).
+  if (result.Fold === result.Reviewed) return invalid(`The fold commit ${result.Fold} is the reviewed revision itself; a fold is a commit made after the review.`);
 
   const parents = git('rev-list', '--parents', '-n', '1', result.Fold);
   const parentCount = parents.code === 0 ? parents.stdout.trim().split(/\s+/).length - 1 : -1;
