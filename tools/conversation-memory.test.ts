@@ -120,7 +120,7 @@ syncBuiltinESMExports();
     // A held code is retried until retryHeld's 10 s deadline, so the CLI runs at least that long; how many
     // attempts fit depends on the machine, at most 26 on an exact clock (#609). Any other code fails at once.
     const tries = Number(readFileSync(attempts, 'utf8'));
-    assert.ok(held ? tries > 1 && tries <= 26 && elapsed >= HELD_TIMEOUT_MS : tries === 1, `${tries} attempts in ${elapsed} ms`);
+    assert.ok(held ? tries > 1 && tries <= 26 && elapsed >= HELD_TIMEOUT_MS : tries === 1, `${tries} attempts in ${elapsed} ms`); // clock-ok: lower bound the code guarantees, retryHeld gives up only once its deadline has passed
     assert.ok(existsSync(lock)); assert.deepEqual(readFileSync(review), before);
     // A later invocation must not remove a lock it did not acquire.
     const blocked = invoke(code, 0);
@@ -178,7 +178,7 @@ syncBuiltinESMExports();
       const deadline = Date.now() + 5000;
       for (;;) {
         try { process.kill(pid, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') break; throw error; }
-        if (Date.now() > deadline) throw new Error('Holder did not exit');
+        if (Date.now() > deadline) throw new Error('Holder did not exit'); // clock-ok: polling deadline, its expiry only fails a wait that has already failed
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
       }
     }

@@ -63,7 +63,7 @@ const KEYWORDS = new Set(['return', 'typeof', 'case', 'do', 'else', 'in', 'of', 
 
 // Two copies of the text with every offset kept: Code has comments blanked; Bare also has the
 // contents of strings, template text and regular expressions blanked, so only code remains.
-function lex(text: string): { Code: string; Bare: string } {
+export function lex(text: string): { Code: string; Bare: string } {
   const code = text.split(''), bare = text.split('');
   const blank = (i: number, both: boolean) => { if (i < text.length && text[i] !== '\n') { bare[i] = ' '; if (both) code[i] = ' '; } };
   const regexMayStart = (i: number) => {
