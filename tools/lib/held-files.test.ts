@@ -162,10 +162,11 @@ test('#597 renamePath itself repeats a held rename, and on exhaustion keeps the 
 });
 
 test('#597 a fake Sleep with no Now ends at the deadline without waiting for real', () => {
-  const pauses: number[] = [], start = Date.now();
+  const pauses: number[] = [];
   assert.throws(() => retryHeld(() => { throw held('EBUSY'); }, { Sleep: ms => { pauses.push(ms); } }), /EBUSY/);
+  // The pauses add up to exactly the deadline only if they are the clock: on the real clock a fake
+  // Sleep returns at once, so the pauses would run on far past it before ten real seconds went by.
   assert.equal(pauses.reduce((a, b) => a + b, 0), HELD_TIMEOUT_MS);
-  assert.ok(Date.now() - start < 2_000, `${Date.now() - start} ms`);
 });
 
 const toolsRoot = fileURLToPath(new URL('..', import.meta.url));

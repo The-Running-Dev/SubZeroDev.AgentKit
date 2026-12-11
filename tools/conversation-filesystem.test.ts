@@ -53,7 +53,7 @@ syncBuiltinESMExports();
 // retryHeld waits out a held path until its 10 s deadline, so the CLI runs at least that long. How many
 // attempts fit depends on the machine's speed, at most 26 on an exact clock, so the count is only
 // bounded above: a slow runner makes fewer (#609).
-const heldUntilDeadline = ({ attempts, elapsed }: { attempts: number; elapsed: number }) => attempts > 1 && attempts <= 26 && elapsed >= HELD_TIMEOUT_MS;
+const heldUntilDeadline = ({ attempts, elapsed }: { attempts: number; elapsed: number }) => attempts > 1 && attempts <= 26 && elapsed >= HELD_TIMEOUT_MS; // clock-ok: lower bound the code guarantees, retryHeld gives up only once its deadline has passed
 
 test('host CLI retries lock cleanup through prepare, dispatch, record and replay without releasing a second call', () => {
   const f = fixture();
@@ -135,7 +135,7 @@ atomic(${JSON.stringify(destination)}, Buffer.from('Replacement'));
   try {
     const deadline = Date.now() + 60000;
     while (!existsSync(ready)) {
-      if (Date.now() > deadline) throw new Error('Synthetic Windows holder did not start');
+      if (Date.now() > deadline) throw new Error('Synthetic Windows holder did not start'); // clock-ok: polling deadline, its expiry only fails a wait that has already failed
       await new Promise(resolve => setTimeout(resolve, 10));
     }
     assert.equal(readFileSync(destination, 'utf8'), 'Original synthetic bytes');

@@ -19,6 +19,10 @@ export const FOLDER_TESTS: Readonly<Record<string, readonly string[]>> = {
   'design/': ['tools/test-shared-contract.test.ts'],
 };
 
+// Tests that scan every test file, which a change to any test file can fail: a changed `.test.ts`
+// path selects them.
+export const TEST_FILE_TESTS: readonly string[] = ['tools/lib/clock-scan.test.ts'];
+
 export interface SelectionInput {
   TestFiles: string[];                  // repo-relative, forward slashes
   Sources: ReadonlyMap<string, string>; // every .ts file under tools/: path → text
@@ -71,6 +75,7 @@ export function selectTests(input: SelectionInput): Selection {
   const walked = new Set(Object.entries(FOLDER_TESTS)
     .filter(([folder]) => [...changed].some(path => path.startsWith(folder)))
     .flatMap(([, tests]) => tests));
+  if ([...changed].some(path => path.endsWith('.test.ts'))) for (const test of TEST_FILE_TESTS) walked.add(test);
   const files = input.TestFiles.filter(test => reaches(test) || names(test) || walked.has(test));
   return { All: false, Files: [...new Set(files)].sort() };
 }

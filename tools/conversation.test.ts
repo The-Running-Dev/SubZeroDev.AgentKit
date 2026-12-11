@@ -96,7 +96,7 @@ syncBuiltinESMExports();
           if ((error as NodeJS.ErrnoException).code === 'ESRCH') break;
           throw error;
         }
-        if (Date.now() > deadline) throw new Error('Holder did not exit');
+        if (Date.now() > deadline) throw new Error('Holder did not exit'); // clock-ok: polling deadline, its expiry only fails a wait that has already failed
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
       }
       removePath(pidFile);

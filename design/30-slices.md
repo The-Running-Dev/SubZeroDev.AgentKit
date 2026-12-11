@@ -723,7 +723,7 @@ Acceptance:
 Out of scope: changing the drain length, the per-file limit, or how a timed-out file is ended.
 
 ## S58 — A test that races the clock is caught before it flakes in CI
-Status: todo
+Status: done
 Delivers: A developer who writes a test that compares measured time is told so by the test run,
 and either makes it independent of machine speed or writes down why it is safe, instead of
 finding out from a red CI leg weeks later.

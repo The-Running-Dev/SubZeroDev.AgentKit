@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { FOLDER_TESTS, importsOf, SELECT_ALL_PATHS, selectTests, type SelectionInput } from './test-selection.ts';
+import { FOLDER_TESTS, importsOf, SELECT_ALL_PATHS, selectTests, TEST_FILE_TESTS, type SelectionInput } from './test-selection.ts';
 
 function input(changed: string[] | null, files: Record<string, string> = {}): SelectionInput {
   const sources: Record<string, string> = {
@@ -131,4 +131,11 @@ test('every folder test named exists, so a rename cannot silently drop it from s
   for (const tests of Object.values(FOLDER_TESTS)) {
     for (const path of tests) assert.ok(existsSync(new URL(`../../${path}`, import.meta.url)), path);
   }
+});
+
+test('S58.7 a changed test file selects the tests that scan every test file, and a changed source alone does not', () => {
+  const scanner = { 'tools/lib/clock-scan.test.ts': "import { findClockComparisons } from './clock-scan.ts';\n" };
+  assert.deepEqual(selected(['tools/uses-other.test.ts'], scanner), ['tools/lib/clock-scan.test.ts', 'tools/uses-other.test.ts']);
+  assert.deepEqual(selected(['tools/lib/other.ts'], scanner), ['tools/uses-other.test.ts']);
+  for (const test of TEST_FILE_TESTS) assert.ok(existsSync(new URL(`../../${test}`, import.meta.url)), test);
 });

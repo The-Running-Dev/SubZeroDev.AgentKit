@@ -76,7 +76,7 @@ syncBuiltinESMExports();
     assert.equal(result.code, 0, result.stderr); assert.equal(result.stderr, '');
     const saved = JSON.parse(readFileSync(statePath(home, command.file), 'utf8'));
     if (command.policy) assert.deepEqual(saved, { updatePolicy: command.policy });
-    else { assert.deepEqual(Object.keys(saved), ['snoozedUntil']); assert.ok(Date.parse(saved.snoozedUntil) > Date.now()); }
+    else { assert.deepEqual(Object.keys(saved), ['snoozedUntil']); assert.ok(Date.parse(saved.snoozedUntil) > Date.now()); } // clock-ok: a bound far past ten times the slowest CI run, the snooze ends 24 h from now
   });
 
   test(`${command.name}: valid unrelated settings, including modelProfiles, survive`, t => {
@@ -89,7 +89,7 @@ syncBuiltinESMExports();
     assert.equal(result.code, 0, result.stderr);
     const saved = JSON.parse(readFileSync(statePath(home, command.file), 'utf8'));
     if (command.policy) assert.deepEqual(saved, { ...unrelated, updatePolicy: command.policy });
-    else { assert.ok(Date.parse(saved.snoozedUntil) > Date.now()); delete saved.snoozedUntil; assert.deepEqual(saved, unrelated); }
+    else { assert.ok(Date.parse(saved.snoozedUntil) > Date.now()); delete saved.snoozedUntil; assert.deepEqual(saved, unrelated); } // clock-ok: a bound far past ten times the slowest CI run, the snooze ends 24 h from now
     assert.deepEqual(readFileSync(otherPath), otherBefore);
   });
 }
