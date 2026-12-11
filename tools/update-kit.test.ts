@@ -111,6 +111,24 @@ test('S59.4 a pending build whose synced copy is present is Settled and recorded
   assert.deepEqual(bundleCalls(calls), []);
 });
 
+// 90-decisions, 2026-12-11, S59: a settled build older than the installed kit does not end the run.
+test('S59.4 a settled build older than the installed kit is recorded, and the newer bundle is still handed over', async () => {
+  const home = temp(), installed = kit(), older = head(installed);
+  recordBuild(home, { Tag: 'v2026.01.02', Sha: older, SkillArchive: 'old.skill', BuiltAt: '2026-12-01T00:00:00.000Z' }, 'https://claude.ai/plugins/x');
+  put(home, '.claude/skills/synced/account_1/agentkit-chat/SKILL.md', `Built from \`v2026.01.02\` (\`${older}\`), source <${SOURCE}>.\n`);
+  put(installed, 'skills/alpha/SKILL.md', '---\nname: alpha\ndescription: Alpha command\n---\n\nNew body.\n');
+  git(installed, 'commit', '-qam', 'change a bundled file');
+  const { runner } = fake();
+  const result = await updateKit(input(installed, home, runner));
+  assert.equal(result.Bundle.Outcome, 'HandedOver');
+  assert.equal(result.Bundle.Sha, head(installed));
+  const record = readRecord(home);
+  assert.equal(record.Sha, older, 'the settled build was not recorded uploaded');
+  assert.equal(record.UploadedAt, NOW().toISOString());
+  assert.equal(record.Pending?.Sha, head(installed));
+  assert.equal(record.Pending?.SkillArchive, result.Bundle.SkillArchive);
+});
+
 test('S59.5 changed inputs are built and handed over without waiting; Next names --uploaded and --no-open opens nothing', async () => {
   const home = temp(), installed = kit();
   put(home, '.agent-kit-state/chat-bundle.json', JSON.stringify({ Tag: 'v2025.01.01', Sha: git(installed, 'rev-list', '--max-parents=0', 'HEAD').trim(), UploadedAt: '2026-12-01T00:00:00.000Z' }));
@@ -168,7 +186,7 @@ test('S59.2 the CLI exits 1 with setup\'s error and the S59.8 README names the c
   assert.match(readme, /node tools\/update-kit\.ts/);
   assert.match(readme, /update-kit\.ts --uploaded/);
   assert.match(readme, /node "<kit-root>\/setup\.ts"/);
-  assert.match(readme, /publish-chat-bundle\.ts/);
+  assert.match(readme, /node ~\/\.agent-kit\/tools\/publish-chat-bundle\.ts/);
   const kitRoot = temp();
   put(kitRoot, 'setup.ts', "process.stderr.write('setup broke on purpose\\n'); process.exitCode = 3;\n");
   const home = temp();
