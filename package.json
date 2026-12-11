@@ -6,7 +6,8 @@
     "typecheck": "tsc --noEmit",
     "check:no-runtime-dependencies": "node tools/test-no-runtime-dependencies.ts",
     "test": "node tools/test-runner.ts",
-    "test:changed": "node tools/test-runner.ts --changed"
+    "test:changed": "node tools/test-runner.ts --changed",
+    "test:pr-changed": "node tools/test-runner.ts --changed HEAD^1"
   },
   "devDependencies": {
     "@types/node": "^22.18.0",

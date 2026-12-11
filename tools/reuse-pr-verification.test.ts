@@ -192,7 +192,7 @@ test('S45.4 verify.yml: reuse runs only on push, node skips only on proof, check
   assert.ok(jobKeys(all.reuse).includes('continue-on-error: true'), 'a failed reuse job does not fail the workflow');
   assert.match(all.reuse, /verified: \$\{\{ steps\.[\w-]+\.outputs\.verified \}\}/);
   assert.match(all.reuse, /node tools\/reuse-pr-verification\.ts --repository "\$\{\{ github\.repository \}\}" --sha "\$\{\{ github\.sha \}\}" --github-output "\$GITHUB_OUTPUT"/);
-  assert.ok(jobKeys(all.node).includes('needs: reuse'), 'node needs reuse');
+  assert.ok(jobKeys(all.node).includes('needs: [reuse, scope]'), 'node needs reuse and scope');
   assert.ok(jobKeys(all.node).includes("if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.reuse.outputs.verified != 'true') }}"),
     'node runs on every pull_request and whenever verified is not true');
   assert.ok(!jobKeys(all.checks).some(k => /^(if|needs):/.test(k)), 'checks has no condition and needs nothing');
