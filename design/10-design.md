@@ -153,7 +153,7 @@ tools/publish-chat-bundle.ts ──► tools/lib/claude-browser.ts   (removed by
 - **The skills and the shared contract** call `decisions.ts`: `/next` after it appends a slice's
   entries, `/design` and `/align` after they append theirs, and every command that reads the log
   reads the live file and opens archived entries through `--show`.
-- **`tools/lib/claude-browser.ts`** owns driving the page: a total time cap on the automated steps
+- **`tools/lib/claude-browser.ts`** (removed by S46) owned driving the page: a total time cap on the automated steps
   and, after a failure that leaves the page usable, a watch on that page for the hand-over.
 - **`tools/lib/chat-bundle-state.ts`** owns the record and the settled-pending rule.
 - **`tools/publish-chat-bundle.ts`** owns the order: build, upload, hand over, record.
