@@ -66,6 +66,12 @@ test('S53.4: unresolved revisions, a merge commit or a fold not on the reviewed 
   assert.equal(merge.State, 'Invalid'); assert.match(merge.Detail, /2 parent/);
 });
 
+test('a fold equal to the reviewed revision is Invalid, not a vacuous Within (#612)', () => {
+  const { root, reviewed } = slice();
+  const r = check(root, reviewed, reviewed);
+  assert.equal(r.State, 'Invalid'); assert.match(r.Detail, /is the reviewed revision/); assert.equal(exitCode(r.State), 2);
+});
+
 test('S53.4: a missing required option exits 2 with the usage text', () => {
   const written: string[] = []; const original = process.stderr.write.bind(process.stderr);
   process.stderr.write = ((chunk: string) => { written.push(String(chunk)); return true; }) as typeof process.stderr.write;

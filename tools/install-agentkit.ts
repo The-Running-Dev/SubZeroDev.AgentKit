@@ -96,7 +96,9 @@ export function describeChange(entry: Registration, root: string): ChangedRegist
     if (entry.kind === 'link') return item.isSymbolicLink() ? change('Retargeted', link()) : change('Replaced');
     if (item.isSymbolicLink()) return change('ReplacedByLink', link());
     if (!item.isDirectory()) return change('Replaced');
-    const written = entry.files ?? {}, present = readdirSync(entry.path, { withFileTypes: true }), names = new Set(present.map(file => file.name));
+    // With no record there is nothing to compare: the manifest is what cannot be read, not the folder (#615).
+    if (!entry.files) return change('Unreadable', { Error: 'the manifest has no record of the files AgentKit wrote here' });
+    const written = entry.files, present = readdirSync(entry.path, { withFileTypes: true }), names = new Set(present.map(file => file.name));
     const Files = [...present.filter(file => !file.isFile() || !Object.hasOwn(written, file.name) || hash(readFileSync(join(entry.path, file.name))) !== written[file.name]).map(file => file.name),
       ...Object.keys(written).filter(name => !names.has(name))].sort();
     return change('Edited', { Files });

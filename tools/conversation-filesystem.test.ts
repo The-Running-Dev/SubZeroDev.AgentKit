@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { conversation } from './conversation.ts';
 import { temp, put } from './lib/fixtures.ts';
 import { run } from './lib/process.ts';
-import { removePath } from './lib/held-files.ts';
+import { HELD_TIMEOUT_MS, removePath } from './lib/held-files.ts';
 
 // Faults occur at the filesystem boundary in separate CLI processes. Everything
 // else, including pending plans, receipts and retry delays, uses production code.
@@ -36,19 +36,24 @@ fs[method] = function(...args) {
 };
 syncBuiltinESMExports();
 `);
+  let elapsed = 0;
   const invoke = (tool: string, input: unknown, method: string, target: string, count = 2, code = 'EPERM') => {
     removePath(log, { Force: true });
-    const requestFile = put(root, 'request.json', JSON.stringify(input));
-    return run(process.execPath, ['--require', preload, resolve('tools', tool), '--archive-root', root, '--request-file', requestFile], {
+    const requestFile = put(root, 'request.json', JSON.stringify(input)), started = Date.now();
+    try { return run(process.execPath, ['--require', preload, resolve('tools', tool), '--archive-root', root, '--request-file', requestFile], {
       timeout: 20000, env: { ...process.env, FAULT_METHOD: method, FAULT_TARGET: target, FAULT_COUNT: String(count), FAULT_CODE: code, FAULT_LOG: log },
-    });
+    }); } finally { elapsed = Date.now() - started; }
   };
   const attempts = () => readFileSync(log, 'utf8').trim().split('\n').length;
-  return { root, request, preload, log, invoke, attempts };
+  // The last invocation's attempts and how long its CLI ran.
+  const held = () => ({ attempts: attempts(), elapsed });
+  return { root, request, preload, log, invoke, attempts, held };
 }
 
-// retryHeld waits out a held path until its 10 s deadline: 26 attempts on an exact clock, one fewer if sleeps overrun.
-const heldUntilDeadline = (attempts: number) => attempts >= 20 && attempts <= 26;
+// retryHeld waits out a held path until its 10 s deadline, so the CLI runs at least that long. How many
+// attempts fit depends on the machine's speed, at most 26 on an exact clock, so the count is only
+// bounded above: a slow runner makes fewer (#609).
+const heldUntilDeadline = ({ attempts, elapsed }: { attempts: number; elapsed: number }) => attempts > 1 && attempts <= 26 && elapsed >= HELD_TIMEOUT_MS;
 
 test('host CLI retries lock cleanup through prepare, dispatch, record and replay without releasing a second call', () => {
   const f = fixture();
@@ -69,7 +74,7 @@ test('host CLI retries lock cleanup through prepare, dispatch, record and replay
     }
     const exhausted = f.invoke('conversation-host.ts', prepare, 'rmSync', '.conversation-lock', 99);
     assert.notEqual(exhausted.code, 0); assert.match(exhausted.stderr, /Synthetic filesystem fault/);
-    assert.ok(heldUntilDeadline(f.attempts()), String(f.attempts()));
+    assert.ok(heldUntilDeadline(f.held()), JSON.stringify(f.held()));
     assert.equal(JSON.parse(readFileSync(join(f.root, 'Journal/raw/conversation-synthetic/open.host-operation.json'), 'utf8')).state, 'success');
     assert.ok(existsSync(join(f.root, '.conversation-lock')));
   } finally { removePath(f.root, { Recursive: true, Force: true }); }
@@ -83,7 +88,7 @@ test('portable CLI retries rename, preserves target and pending plan on exhausti
     assert.ok(existsSync(join(f.root, target)));
     const before = readFileSync(join(f.root, target));
     const exhausted = f.invoke('conversation.ts', attach, 'renameSync', target.replaceAll('/', sep), 99);
-    assert.notEqual(exhausted.code, 0); assert.ok(heldUntilDeadline(f.attempts()), String(f.attempts()));
+    assert.notEqual(exhausted.code, 0); assert.ok(heldUntilDeadline(f.held()), JSON.stringify(f.held()));
     assert.deepEqual(readFileSync(join(f.root, target)), before);
     assert.ok(existsSync(join(f.root, '.conversation-pending.json')));
     assert.equal(existsSync(join(f.root, '.conversation-lock')), false);

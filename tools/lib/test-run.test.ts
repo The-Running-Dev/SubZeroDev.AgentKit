@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { account, FILE_TIMEOUT_MS, formatVerdict, isSerial, planRun, SERIAL_MARKER, type TestEvent } from './test-run.ts';
 
-const end = (File: string, Code: number | null = 0, TimedOut = false): TestEvent => ({ Kind: 'end', File, Code, TimedOut, DurationMs: 10 });
+const end = (File: string, Code: number | null = 0, TimedOut = false, Started?: boolean): TestEvent => ({ Kind: 'end', File, Code, TimedOut, DurationMs: 10, ...(Started === undefined ? {} : { Started }) });
 const pass = (File: string, Suite = false): TestEvent => ({ Kind: 'pass', File, Suite });
 const fail = (File: string, Suite = false): TestEvent => ({ Kind: 'fail', File, Suite });
 const done = (File: string): TestEvent => ({ Kind: 'done', File });
@@ -11,6 +11,17 @@ test('a listed file with no test and a clean exit is empty', () => {
   const verdict = account(['a.test.ts'], [end('a.test.ts')]);
   assert.equal(verdict.Files[0]!.Outcome, 'empty');
   assert.equal(verdict.Passed, false);
+});
+
+test('a clean exit after node:test started, with no result and no last plan, is a crash, not empty (#613)', () => {
+  const verdict = account(['a.test.ts'], [end('a.test.ts', 0, false, true)]);
+  assert.equal(verdict.Files[0]!.Outcome, 'crashed');
+  assert.equal(verdict.Passed, false);
+});
+
+test('a file whose node:test started and finished with no test is still empty (#613)', () => {
+  const verdict = account(['a.test.ts'], [done('a.test.ts'), end('a.test.ts', 0, false, true)]);
+  assert.equal(verdict.Files[0]!.Outcome, 'empty');
 });
 
 test('a non-zero exit with no failed test is a crash', () => {
