@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { run } from './lib/process.ts';
-import { SERIAL_MARKER, type RunVerdict } from './lib/test-run.ts';
-import { FILE_TIMEOUT_ENV } from './test-runner.ts';
+import { account, FILE_TIMEOUT_MS, SERIAL_MARKER, type RunVerdict } from './lib/test-run.ts';
+import { FILE_TIMEOUT_ENV, runFile, type ArmTimer } from './test-runner.ts';
 import { removePath } from './lib/held-files.ts';
 
 // Each fixture is a copy of the real runner in a temporary tree, so these tests exercise the
@@ -199,32 +199,83 @@ test('never settles', () => new Promise(() => {
   assert.ok(await gone(await readPid(pids)), 'the child the hung file started is still running');
 });
 
-test('a file that exits inside the drain window is passed, not timed out, and what it left running is ended', async t => {
+// A timer the test fires by hand. `armed` settles when the runner arms it; `fire` runs the callback
+// only while it is still armed, as a real timer that was cleared never fires, and says whether it ran.
+function handTimer() {
+  let pending: (() => void) | undefined;
+  let onArmed!: () => void;
+  const armed = new Promise<void>(resolve => { onArmed = resolve; });
+  const arm: ArmTimer = fire => { pending = fire; onArmed(); return () => { pending = undefined; }; };
+  return { arm, armed, fire: () => { const fire = pending; pending = undefined; fire?.(); return fire !== undefined; } };
+}
+
+// Waits by counting attempts, not by reading the clock: 300 tries of 100 ms.
+async function eventually(check: () => boolean) {
+  for (let tries = 0; tries < 300 && !check(); tries++) await new Promise(resolve => setTimeout(resolve, 100));
+  return check();
+}
+
+// One fixture file run through the runner's own `runFile`, in this process, with hand timers.
+function handRun(t: TestContext, text: string) {
+  const dir = mkdtempSync(join(tmpdir(), 'agentkit-hand-run-'));
+  t.after(() => removePath(dir, { Recursive: true, Force: true }));
+  const path = join(dir, 'fixture.test.ts');
+  writeFileSync(path, text);
+  mkdirSync(join(dir, 'events'));
+  const limit = handTimer(), drain = handTimer();
+  // The per-file limit passed is never reached: only the hand timer ends the file.
+  const result = runFile(path, 'fixture.test.ts', join(dir, 'events'), 0, FILE_TIMEOUT_MS, { Limit: limit.arm, Drain: drain.arm });
+  const outcome = async () => account(['fixture.test.ts'], (await result).Events).Files.map(file => file.Outcome);
+  return { limit, drain, result, outcome };
+}
+
+test('S57.2 a file that exits inside the drain window is passed, not timed out, and what it left running is ended', async t => {
   const pids = pidFile(t);
-  const root = tree(t, {
-    // Its child holds the file's output open, so the runner waits out the 2 s drain after the exit.
-    // The file exits about 2 s after it started, so the 3 s limit falls inside that window (#574 F3).
-    // On Windows the inherited pipe does not hold the runner's read side open, so there the window is never
-    // entered and this proves only the plain pass; Linux CI is where it catches the race.
-    'tools/lingers.test.ts': `
+  // Its child inherits the file's output, so on Linux and macOS the pipes stay open after the exit
+  // and the run waits on the drain; the limit is fired after the exit, before the drain ends (#574 F3).
+  const run = handRun(t, `
 import { test } from 'node:test';
 import { spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-test('exits while a child holds its output', async () => {
+test('exits while a child holds its output', () => {
   const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { cwd: tmpdir(), stdio: ['ignore', 'inherit', 'inherit'] });
   writeFileSync(${JSON.stringify(pids)}, String(child.pid));
   child.unref();
-  await new Promise(resolve => setTimeout(resolve, Math.max(0, 2_000 - process.uptime() * 1000)));
 });
-`,
-  });
-  const result = runner(root, ['--json'], 3_000);
-  assert.equal(result.code, 0, result.stdout + result.stderr);
-  const verdict = JSON.parse(result.stdout) as RunVerdict;
-  assert.deepEqual(verdict.Files.map(file => [file.Path, file.Outcome]), [['tools/lingers.test.ts', 'passed']]);
+`);
+  // The drain is armed only when the file exits, so this orders the exit before the limit.
+  const first = await Promise.race([run.drain.armed.then(() => 'exited'), run.result.then(() => 'settled')]);
+  assert.equal(first, 'exited', 'the run settled without arming the drain through the injected timer');
+  assert.equal(run.limit.fire(), false, 'the limit fired after the file exited; the exit must disarm it');
+  run.drain.fire();
+  assert.deepEqual(await run.outcome(), ['passed'], (await run.result).Output);
   // On Linux and macOS the child stays in the file's process group and is ended with it (#574 F4).
-  if (process.platform !== 'win32') assert.ok(await gone(await readPid(pids)), 'the child the file left running is still running');
+  // On Windows an exited file's PID may be reused, so nothing it left is ended by PID.
+  const pid = Number(readFileSync(pids, 'utf8'));
+  if (process.platform !== 'win32') assert.ok(await eventually(() => !alive(pid)), 'the child the file left running is still running');
+});
+
+test('S57.3 a file the limit reaches before it exits is timed out, and what it started is ended', async t => {
+  const pids = pidFile(t);
+  const run = handRun(t, `
+import { test } from 'node:test';
+import { spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+test('never settles', () => new Promise(() => {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  writeFileSync(${JSON.stringify(pids)}, String(child.pid));
+  setInterval(() => {}, 1000);
+}));
+`);
+  assert.ok(await eventually(() => existsSync(pids)), 'the file never started its child');
+  const pid = Number(readFileSync(pids, 'utf8'));
+  assert.equal(run.limit.fire(), true, 'the limit was not armed while the file ran');
+  // Ended, the file exits and arms the drain; firing it settles the run if the pipes stay open.
+  await run.drain.armed;
+  run.drain.fire();
+  assert.deepEqual(await run.outcome(), ['timed-out'], (await run.result).Output);
+  assert.ok(await eventually(() => !alive(pid)), 'the child the timed-out file started is still running');
 });
 
 test('an interrupted run ends the files it started and exits 130', { skip: process.platform === 'win32' && 'a terminal Ctrl-C reaches the whole console on Windows' }, async t => {

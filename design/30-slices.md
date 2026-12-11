@@ -701,7 +701,7 @@ Out of scope: choosing tests by the change for pull requests outside `design/`; 
 shared workflow; changing `reuse` or the tested-tree record.
 
 ## S57 — The drain-window test passes however slowly the machine starts a file
-Status: todo
+Status: done
 Delivers: A developer stops seeing the test runner's own drain-window test time out on a slow
 Windows runner and pass on a retry.
 Touches: `tools/test-runner.ts` (`runFile`'s timers), `tools/test-runner.test.ts`.
