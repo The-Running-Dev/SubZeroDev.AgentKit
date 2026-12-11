@@ -809,10 +809,12 @@ paths that are not slice files.
 2. Read the pull request's base and the repository's default branch. A different base refuses.
 3. Read the declaration at the default branch's tip. Missing or invalid refuses.
 4. List `.github/workflows/` at the head and at the default branch's tip. Any workflow file
-   refuses.
+   refuses. Only GitHub's plain "Not Found" means the folder is absent; "No commit found for the
+   ref" is also a 404, and refuses.
 5. Read the head's status rollup. Any entry refuses.
 6. Read the default branch's classic protection, then its active rules. A required check, a
-   required workflow, or an answer that is not definite refuses.
+   required workflow, or an answer that is not definite refuses. The rules are read as one page of
+   100, so 100 or more rules refuses.
 7. Continue as today: unresolved threads, the head check again, then `gh pr merge` with
    `--match-head-commit`. The result says the merge had no checks and why.
 
