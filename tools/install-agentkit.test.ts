@@ -215,6 +215,25 @@ it('S54.5 three changed registrations on one host give three issue lines and thr
   assert.equal(result.Issues.filter(i => i.startsWith('codex: ')).length, 3); assert.ok(!result.Issues.some(i => /registration\(s\) changed/.test(i)), result.Issues.join('\n'));
   assert.deepEqual(result.Changed.find(c => c.Path === paths[2])!.Files, ['extra.md']);
 });
+it('a folder registration whose manifest entry lost its files record is Unreadable, not Edited with no files (#615)', f => {
+  success(f); const s = state(f), path = dirname(cskill(f, 'fix')), entry = s.registrations!.find(r => r.path === path)!;
+  delete entry.files; saveState(f, s); for (const name of readdirSync(path)) removePath(join(path, name), { Recursive: true });
+  const { result } = verifyChanged(f), change = result.Changed.find(c => c.Path === path)!;
+  assert.equal(change.Reason, 'Unreadable'); assert.deepEqual(change.Files, []); assert.match(change.Error, /no record of the files/);
+  assert.ok(result.Issues.includes(`codex: ${path} changed outside AgentKit: it could not be read: ${change.Error}.`), result.Issues.join('\n'));
+  assert.ok(!result.Issues.some(i => /0 file\(s\) differ/.test(i)), result.Issues.join('\n'));
+});
+it('a link registration whose path is now a plain folder or file is Replaced (#615)', f => {
+  success(f); const s = state(f), written = join(f.base, 'written'), folder = join(f.home, '.claude/skills/legacy-folder'), file = join(f.home, '.claude/skills/legacy-file');
+  mkdirSync(written, { recursive: true }); mkdirSync(folder, { recursive: true }); writeFileSync(file, 'a file where a link was written');
+  for (const [name, path] of [['legacy-folder', folder], ['legacy-file', file]]) s.registrations!.push({ host: 'claude', name, path, root: f.root, kind: 'link', target: written });
+  saveState(f, s);
+  const { result } = verifyChanged(f);
+  for (const path of [folder, file]) {
+    const change = result.Changed.find(c => c.Path === path)!; assert.equal(change.Reason, 'Replaced'); assert.equal(change.Target, '');
+    assert.ok(result.Issues.includes(`claude: ${path} changed outside AgentKit: replaced by something that is not what AgentKit wrote.`), result.Issues.join('\n'));
+  }
+});
 it('ships Claude commands as the agentkit skills-directory plugin', f => { success(f); assert.equal(json(join(f.plugin, '.claude-plugin/plugin.json')).name, 'agentkit'); assert.ok(!existsSync(join(f.plugin, 'SKILL.md'))); const text = read(join(f.plugin, 'skills/align/SKILL.md')); assert.match(text, /description: 'AgentKit \/agentkit:align \(native\)/); assert.match(text, /`\/agentkit:align`/); assert.doesNotMatch(read(cskill(f, 'align')), /agentkit:/); assert.deepEqual(readdirSync(dirname(f.plugin)), ['agentkit']); });
 it('migrates bare Claude skill registrations from an earlier install into the plugin', f => {
   success(f, { hosts: ['claude'] }); const s = state(f); s.registrations = s.registrations!.filter(r => r.files?.['SKILL.md']).map(r => { const path = join(f.home, '.claude/skills', r.name); cpSync(r.path, path, { recursive: true }); return { ...r, path }; });
