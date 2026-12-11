@@ -76,6 +76,26 @@ function packageSubpaths(root: string) {
 // A code span runs from a backtick run to the next run of the same length, never across a blank line. Only a span
 // that *opens* with `/command` names a command: a closing backtick followed by `/word` (`auto`/choice) does not (#468).
 const codeSpan = /(?<!`)(`+)(?!`)((?:(?!\n[ \t]*\r?\n)[^])*?)(?<!`)\1(?!`)/g;
+// A history note keeps naming a tool after it is removed (#616). A missing path is not reported when its block — a
+// paragraph, a list item, a table row or one line of a code fence — says "removed", when it is struck through, or
+// when it is in a finished slice, whose text is never edited.
+function historyNotes(file: string, text: string) {
+  const lines = text.split('\n'), blockOf: number[] = [], words: boolean[] = [];
+  let id = -1, fence = false, joinable = false;
+  for (const line of lines) {
+    const fenceLine = /^\s*(```|~~~)/.test(line), blank = !line.trim(), single = /^#|^\s*\|/.test(line);
+    if (fence || fenceLine || blank || !joinable || single || /^\s*([-*+]|\d+[.)])\s/.test(line)) id++;
+    blockOf.push(id); words[id] ||= /\bremoved\b/i.test(line);
+    if (fenceLine) fence = !fence;
+    joinable = !fence && !fenceLine && !blank && !single;
+  }
+  const struck = [...text.matchAll(/~~[^]*?~~/g)].map(m => [m.index!, m.index! + m[0].length]);
+  const finished = file !== 'design/30-slices.md' ? [] : [...text.matchAll(/^## S\d+\b/gm)].flatMap(h => {
+    const body = text.slice(h.index!).split(/\n(?=#{1,2} )/)[0];
+    return sliceStatus('done|shipped|dropped').test(body) ? [[h.index!, h.index! + body.length]] : [];
+  });
+  return (index: number) => words[blockOf[lineNumber(text, index) - 1]] || [...struck, ...finished].some(([s, e]) => index >= s && index < e);
+}
 export interface Finding { Check: string; File: string; Line: number; Message: string }
 export function designCheck(repoRoot = process.cwd(), kitRoot = resolveKitRoot(import.meta.url)) {
   const root = realpathSync(repoRoot), findings: Finding[] = [];
@@ -86,9 +106,10 @@ export function designCheck(repoRoot = process.cwd(), kitRoot = resolveKitRoot(i
   const known = new Set([...skills(root), ...skills(kitRoot), ...hostCommands]);
   const texts = new Map(files.map(f => [f, livePart(readFileSync(join(root, f), 'utf8'))])), routeNames = new Set([...routes([...texts.values()]), ...packageSubpaths(root)]);
   for (const [file, text] of texts) {
+    const historyNote = historyNotes(file, text);
     for (const m of text.matchAll(/(?<![\w./-])tools\/[A-Za-z0-9._/-]*[A-Za-z0-9_/-]/g)) {
       // A script or directory reference has an extension or a trailing slash; `tools/list` is an MCP method (#466).
-      if (!/(\.[A-Za-z0-9]+|\/)$/.test(m[0])) continue;
+      if (!/(\.[A-Za-z0-9]+|\/)$/.test(m[0]) || historyNote(m.index!)) continue;
       if (!existsSync(join(root, m[0])) && !existsSync(join(kitRoot, m[0]))) add('MissingTool', file, lineNumber(text, m.index!), `${m[0]} exists neither in the repository nor in the kit`);
     }
     for (const span of text.matchAll(codeSpan)) {

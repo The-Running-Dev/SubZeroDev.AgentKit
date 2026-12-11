@@ -24,6 +24,16 @@ test('passes when every stated fact is true', () => { const r = check(fixture())
 test('reports missing tool with file and line', () => { const f = check(fixture({ 'skills/next/SKILL.md': 'First `/next`.\nThen `tools/gone.ts`.\n' })).Findings.filter(f => f.Check === 'MissingTool'); assert.equal(f.length, 1); assert.equal(f[0].File, 'skills/next/SKILL.md'); assert.equal(f[0].Line, 2); assert.match(f[0].Message, /tools\/gone.ts/); });
 test('accepts a tool found only in the kit', () => { const kit = temp(); put(kit, 'tools/kit-only.ts', ''); assert.ok(!checks(fixture({ 'AGENTS.md': 'Run `tools/kit-only.ts`.' }), kit).includes('MissingTool')); });
 test('ignores stale tools below Landed', () => assert.ok(!checks(fixture({ 'design/30-slices.md': base['design/30-slices.md'] + '\n- **S1** — `tools/retired.ts`\n' })).includes('MissingTool')));
+test('ignores a tool that its own block marks removed, by the word or by strikethrough (#616)', () => {
+  const doc = '# Design\n\n- **`tools/lib/gone.ts`** and its test are removed.\n- ~~`tools/struck.ts` caps the time.~~\n- ~~The cap holds.~~ Removed with\n  `tools/wrapped.ts` (S9).\n\n```\ntools/a.ts ──► tools/diagram-gone.ts   (removed by S9)\ntools/a.ts ──► tools/diagram-live.ts\n```\n\n- `tools/still-missing.ts` owns the page.\n';
+  const f = check(fixture({ 'design/10-design.md': doc, 'tools/a.ts': '' })).Findings.filter(f => f.Check === 'MissingTool').map(f => f.Message.split(' ')[0]);
+  assert.deepEqual(f, ['tools/diagram-live.ts', 'tools/still-missing.ts']);
+});
+test('ignores a tool named by a finished slice, never by an open one (#616)', () => {
+  const slices = '# Slices\n\n## S3 — Three\nStatus: done\nTouches: `tools/lib/gone.ts` (deleted later).\n\n## S4 — Four\nStatus: todo\nDepends on: S3\nTouches: `tools/new.ts`.\n\n## S5 — Five\nStatus: dropped\nTouches: `tools/never.ts`.\n\n## Landed\n\n| Slice | Name |\n|---|---|\n| **S1** | One |\n| **S2** | Two |\n';
+  const f = check(fixture({ 'design/30-slices.md': slices })).Findings.filter(f => f.Check === 'MissingTool').map(f => f.Message.split(' ')[0]);
+  assert.deepEqual(f, ['tools/new.ts']);
+});
 test('ignores tools/ names without an extension, such as MCP methods (#466)', () => { const f = check(fixture({ 'AGENTS.md': 'Clients send `initialize → tools/list`, then a `tools/call`.\nRun `tools/gone.ts`.\n' })).Findings.filter(f => f.Check === 'MissingTool'); assert.equal(f.length, 1); assert.match(f[0].Message, /tools\/gone.ts/); });
 test('ignores HTTP routes the documents themselves show as routes (#466)', () => {
   const routes = '| Route | Method | Auth |\n|---|---|---|\n| `/healthz` | `GET` | none |\n\nThe harness polls `/healthz`. `GET /version` answers; so does `/version`.\nThe default is `/api/repo/status`; `/api` is a route.\nIt calls `/api/posts`, and `/posts` is its view; the `/declarations/{id}/tools` rows are `/tools`.\nThen `/track`.\n';
