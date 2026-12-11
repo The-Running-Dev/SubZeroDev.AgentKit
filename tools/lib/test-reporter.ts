@@ -4,6 +4,19 @@
 // plan that node:test reports once every test has run, tells a file that exited partway through its
 // tests from one that finished.
 
+import { writeFileSync } from 'node:fs';
+
+// The marker file the runner names for this file. node:test loads its reporters before it runs the
+// first test, and not at all for a file that loads no test, so the marker tells a file that started
+// testing from one that never did, even when process.exit drops every line reported so far (#613).
+export const STARTED_ENV = 'AGENTKIT_TEST_STARTED';
+const marker = process.env[STARTED_ENV];
+if (marker) {
+  writeFileSync(marker, '');
+  // A process the test starts is not this file.
+  delete process.env[STARTED_ENV];
+}
+
 interface ReporterEvent {
   type: string;
   data?: { nesting?: number; skip?: unknown; todo?: unknown; details?: { type?: string; error?: { failureType?: string } } };

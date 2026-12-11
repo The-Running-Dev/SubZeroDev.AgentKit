@@ -10,6 +10,7 @@ import {
   type RunPlan, type RunVerdict, type TestEvent,
 } from './lib/test-run.ts';
 import { selectTests, type Selection } from './lib/test-selection.ts';
+import { STARTED_ENV } from './lib/test-reporter.ts';
 
 // Runs every *.test.ts file under tools/ in its own Node process, several at a time, and accounts
 // for each one: a file that loads no test, crashes or hangs fails the run by name. Each file runs
@@ -130,8 +131,8 @@ function endLeftovers(pid: number): void {
 }
 
 function runFile(path: string, name: string, eventsDir: string, index: number, timeoutMs: number): Promise<FileRun> {
-  const eventsPath = join(eventsDir, `${index}.jsonl`);
-  const env = { ...process.env };
+  const eventsPath = join(eventsDir, `${index}.jsonl`), startedPath = `${eventsPath}.started`;
+  const env: NodeJS.ProcessEnv = { ...process.env, [STARTED_ENV]: startedPath };
   // A file must not think it is a child of a `node --test` run: it reports to its own reporters.
   delete env.NODE_TEST_CONTEXT;
   delete env[FILE_TIMEOUT_ENV];
@@ -179,7 +180,7 @@ function runFile(path: string, name: string, eventsDir: string, index: number, t
           } catch { /* a line cut short by a time-out */ }
         }
       }
-      events.push({ Kind: 'end', File: name, Code: code, TimedOut: timedOut, DurationMs: Date.now() - started });
+      events.push({ Kind: 'end', File: name, Code: code, TimedOut: timedOut, DurationMs: Date.now() - started, Started: existsSync(startedPath) });
       done({ Events: events, Output: output });
     };
     child.on('error', error => { output += `${error.message}\n`; finish(null); });

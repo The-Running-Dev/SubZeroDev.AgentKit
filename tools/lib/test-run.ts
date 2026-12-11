@@ -17,7 +17,8 @@ export interface RunVerdict { Passed: boolean; Files: FileRecord[]; Totals: RunT
 export type TestEvent =
   | { Kind: 'pass' | 'fail' | 'skip' | 'cancel'; File: string; Suite: boolean } // suites are not counted as tests
   | { Kind: 'done'; File: string } // every test in the file has run
-  | { Kind: 'end'; File: string; Code: number | null; TimedOut: boolean; DurationMs: number };
+  // Started: node:test loaded the runner's reporter, which it does before the first test and never for a file that loads no test.
+  | { Kind: 'end'; File: string; Code: number | null; TimedOut: boolean; DurationMs: number; Started?: boolean };
 
 const MARKER_LINES = 5;
 
@@ -46,11 +47,11 @@ export function planRun(files: TestFile[], parallelism: number, concurrency?: nu
 }
 
 export function account(listed: string[], events: TestEvent[]): RunVerdict {
-  const records = new Map<string, FileRecord & { Ended: boolean; Done: boolean; Code: number | null; TimedOut: boolean }>();
+  const records = new Map<string, FileRecord & { Ended: boolean; Done: boolean; Started: boolean; Code: number | null; TimedOut: boolean }>();
   for (const path of listed) {
     if (!records.has(path)) records.set(path, {
       Path: path, Outcome: 'crashed', Passed: 0, Failed: 0, Skipped: 0, Cancelled: 0, DurationMs: 0,
-      Ended: false, Done: false, Code: null, TimedOut: false,
+      Ended: false, Done: false, Started: false, Code: null, TimedOut: false,
     });
   }
   for (const event of events) {
@@ -60,6 +61,7 @@ export function account(listed: string[], events: TestEvent[]): RunVerdict {
       record.Ended = true;
       record.Code = event.Code;
       record.TimedOut = event.TimedOut;
+      record.Started = event.Started ?? false;
       record.DurationMs = event.DurationMs;
       continue;
     }
@@ -79,9 +81,10 @@ export function account(listed: string[], events: TestEvent[]): RunVerdict {
       : record.TimedOut ? 'timed-out'
       : record.Failed + record.Cancelled > 0 ? 'failed'
       : record.Code !== 0 ? 'crashed'
+      // A clean exit before node:test reported its last plan stopped partway: process.exit(0). That
+      // exit can drop every result line too, so a started file with no count is not empty (#613).
+      : !record.Done && (record.Started || tests > 0) ? 'crashed'
       : tests === 0 ? 'empty'
-      // A clean exit before node:test reported its last plan stopped partway: process.exit(0).
-      : !record.Done ? 'crashed'
       : 'passed';
     return {
       Path: record.Path, Outcome: outcome, Passed: record.Passed, Failed: record.Failed,

@@ -128,10 +128,24 @@ test('after', () => { throw new Error('never runs'); });
   const result = runner(root, ['--json']);
   assert.equal(result.code, 1, result.stdout + result.stderr);
   const verdict = JSON.parse(result.stdout) as RunVerdict;
-  // The tests that ran are counted, and the file still did not finish.
-  assert.equal(verdict.Files[0]!.Outcome, 'crashed');
-  assert.ok(verdict.Files[0]!.Passed > 0, JSON.stringify(verdict.Files[0]));
+  // The file did not finish. How many of its results reached the runner before the exit is not
+  // promised: process.exit drops the reporter's unwritten lines, all of them on a loaded machine (#613).
+  assert.equal(verdict.Files[0]!.Outcome, 'crashed', JSON.stringify(verdict.Files[0]));
   assert.equal(verdict.Passed, false);
+});
+
+test('a file that exits with code 0 in its first test, before any result is written, is crashed, not empty (#613)', t => {
+  const root = tree(t, {
+    'tools/quits.test.ts': `import { test } from 'node:test';
+test('quits', () => process.exit(0));
+test('after', () => { throw new Error('never runs'); });
+`,
+  });
+  const result = runner(root, ['--json']);
+  assert.equal(result.code, 1, result.stdout + result.stderr);
+  const verdict = JSON.parse(result.stdout) as RunVerdict;
+  assert.equal(verdict.Files[0]!.Outcome, 'crashed', JSON.stringify(verdict.Files[0]));
+  assert.equal(verdict.Files[0]!.Passed, 0);
 });
 
 function alive(pid: number) {
