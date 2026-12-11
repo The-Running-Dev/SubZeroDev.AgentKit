@@ -952,8 +952,8 @@ relational operators. A line carrying `// clock-ok:` followed by a non-empty rea
 | Outcome | When |
 |---|---|
 | `Current` | claude.ai's recorded or synced bundle has the installed kit's bundle inputs unchanged |
-| `Settled` | A pending build was found synced back and recorded; nothing else was needed |
-| `HandedOver` | The inputs changed: a new build is recorded as pending, its path copied and the plugin page opened |
+| `Settled` | A pending build was found synced back and recorded, and nothing bundled changed after it |
+| `HandedOver` | The inputs changed since the last recorded or synced bundle, a just-settled one included: a new build is recorded as pending, its path copied and the plugin page opened |
 | `Recorded` | `--uploaded` recorded the pending build as uploaded |
 
 ### Module boundaries
@@ -998,16 +998,18 @@ tools/update-kit.ts ──► setup.ts --version <default branch>          (inst
 
 1. `scope` checks out the merge commit with two commits of history and runs the classifier. It
    prints `scope=docs` or `scope=full`. On a push it prints `scope=full` without reading git.
-2. `node` waits on `reuse` and `scope`. It passes the legs, scripts and fetch depth for the scope:
-   depth 2 for `docs`, so `HEAD^1` exists; the shared workflow's default for `full`.
+2. With `full`, `node` waits on `reuse` and `scope` and runs the full matrix, as today. With `docs`,
+   `node-docs`, named `node`, runs instead, with fetch depth 2 so `HEAD^1` exists. Two literal
+   calls of the shared workflow, because its gates check refuses an input set by an expression
+   (90-decisions, 2026-12-11, S56).
 3. With `docs`, the one leg installs, typechecks, runs the dependency check, then `test:pr-changed`,
    which runs the selected test files and fails the run on any failure, as `test` does.
 4. `Result` reports for whatever legs ran. `checks` and `videos` run as today, so the tested-tree
    record is written as today.
 5. After merge, the push run's `reuse` compares the main tree with the recorded one, as today.
 
-A failed or cancelled `scope` makes `node` run `full`: the expressions fall back to the full values
-whenever `scope`'s output is not exactly `docs`.
+A failed or cancelled `scope` makes `node` run `full`: its condition runs it whenever `scope`'s
+output is not exactly `docs`.
 
 **The clock scan.** For each test file under `tools/`, strip comments and literal text, collect the
 clock-derived names, then report each line with a relational operator and a reading or a name,
@@ -1022,8 +1024,10 @@ injected clock or by asserting the attempts instead of the time, as #609 did.
 **The drain-window test.** It injects a drain long enough and a limit placed so that the limit falls
 after the file's exit and before its pipes close on every system, or orders the exit, the limit and
 the close through the injected timers, so the outcome never depends on how long the machine takes
-to start a file. The plan picks the shape; the test proves the same property as today: a file that
-exits inside the drain window is `passed`, not `timed-out`, and what it left running is ended.
+to start a file. The test calls `runFile` in its own process with hand-fired timers and proves the
+same property as today: a file that exits inside the drain window is `passed`, not `timed-out`,
+and, off Windows, what it left running is ended. On Windows the runner ends nothing an exited file
+left, since its PID may be reused (#574) (90-decisions, 2026-12-11, S57).
 
 **An update run.**
 
@@ -1031,9 +1035,11 @@ exits inside the drain window is `passed`, not `timed-out`, and what it left run
 2. Run `node <kit checkout>/setup.ts --version <branch>` and keep its JSON. A failure stops the run
    with exit 1 and its error, and the bundle step does not run.
 3. Read the chat-bundle status of the installed kit (`AGENTKIT_HOME`, else `~/.agent-kit`). A pending
-   build that claude.ai synced back is settled first.
-4. `Current` or `Settled`: report it, exit 0.
-5. Otherwise build and hand over through `publishChatBundle` with no wait, and report `HandedOver`
+   build that claude.ai synced back is settled first, and the status is read again after it.
+4. Current: report `Settled` when step 3 settled a build, else `Current`, exit 0. A machine that
+   never published reports `Current`, with a `Next` naming `publish-chat-bundle.ts` for the first
+   upload (90-decisions, 2026-12-11, S59).
+5. Otherwise, a settled build older than the installed kit included, build and hand over through `publishChatBundle` with no wait, and report `HandedOver`
    with the steps and the `--uploaded` command, exit 0.
 6. `node tools/update-kit.ts --uploaded` records the pending build through `confirmChatBundle`
    without installing anything, and reports `Recorded`.
@@ -1056,9 +1062,9 @@ exits inside the drain window is `passed`, not `timed-out`, and what it left run
   fix goes.
 - **The classifier is wrong.** It reports `full` whenever it is unsure, so the cost of an error is a
   full run. It cannot report `docs` for a change outside `design/`, because every path is read.
-- **The shared workflow's gates check reads the `scripts` input as text.** An expression in
-  `scripts` may not match `.github/gates.json`. The plan checks this first; if it fails, the docs
-  script is listed in the gates file or the check is pointed at the full value.
+- **The shared workflow's gates check reads the `scripts` input as text.** Settled by S56: it
+  refuses an expression in any library input, so the docs leg is a second literal call whose gates
+  `.github/gates.json` lists.
 - **Main skips a run after a docs-only merge.** The tested-tree record is written for the docs run's
   tree. A tree equal to it differs from the last fully tested tree only under `design/`, so the skip
   is as safe as the docs run itself.
@@ -1101,8 +1107,8 @@ exits inside the drain window is `passed`, not `timed-out`, and what it left run
 
 ### Open questions
 
-- Whether the shared workflow accepts an expression in `scripts` and `os` without its gates check
-  objecting. Checked first in the plan; the fallback is named above.
-- Whether more tests than `test-shared-contract` read design files by built-up paths. The plan
-  searches before listing `FOLDER_TESTS`' `design/` entry.
-- How many lines the first scan reports. About fifteen on 2026-12-11, by a rough search.
+- ~~Whether the shared workflow accepts an expression in `scripts` and `os` without its gates check
+  objecting.~~ Settled by S56: it does not; see the risk above.
+- ~~Whether more tests than `test-shared-contract` read design files by built-up paths.~~ As built by
+  S56, `FOLDER_TESTS`' `design/` entry lists `test-shared-contract` alone.
+- ~~How many lines the first scan reports.~~ Settled by S58: twelve, each fixed or marked.
