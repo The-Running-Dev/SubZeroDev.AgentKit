@@ -660,7 +660,7 @@ Acceptance:
 Out of scope: changing any Settings script; adding CI to Settings; any other repository.
 
 ## S56 — A pull request that changes only the design runs one short CI leg
-Status: todo
+Status: done
 Delivers: A developer running a design round waits a couple of minutes for each design or plan
 pull request instead of the full nine-leg run, while every pull request that touches anything
 else is still tested everywhere.

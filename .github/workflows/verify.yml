@@ -38,13 +38,43 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: node tools/reuse-pr-verification.ts --repository "${{ github.repository }}" --sha "${{ github.sha }}" --github-output "$GITHUB_OUTPUT"
 
+  # How much of `node` a run needs: `docs` when a pull request's merge commit changes only paths
+  # under design/, `full` for anything else, every push included. Any doubt is `full`, and so is a
+  # failure of this job: `node` runs the full matrix unless this printed exactly `docs`.
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      scope: ${{ steps.classify.outputs.scope }}
+    steps:
+      - if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - if: github.event_name == 'pull_request'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.18.0"
+      - id: classify
+        name: Classify the change
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            node tools/classify-change.ts --github-output "$GITHUB_OUTPUT"
+          else
+            echo "scope=full" >> "$GITHUB_OUTPUT"
+          fi
+
   # Typecheck, the no-runtime-dependency check and the Node tests on every OS and on the
   # Node floor, Node 24 and Node 26, through the shared library. Its `node / Result` check
-  # is the one a ruleset requires. It runs on every pull request, and on a push unless `reuse`
-  # proved its pull request already tested the same tree.
+  # is the one a ruleset requires. It runs on every pull request that `scope` did not find
+  # docs-only, and on a push unless `reuse` proved its pull request already tested the same tree.
+  # Anything but exactly `docs`, a failed `scope` included, runs it.
   node:
-    needs: reuse
-    if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.reuse.outputs.verified != 'true') }}
+    needs: [reuse, scope]
+    if: ${{ !cancelled() && needs.scope.outputs.scope != 'docs' && (github.event_name == 'pull_request' || needs.reuse.outputs.verified != 'true') }}
     uses: The-Running-Dev/GitHub-ActionTemplates/.github/workflows/node-ci.yml@v2
     permissions:
       contents: read
@@ -52,6 +82,23 @@ jobs:
       os: '["windows-latest", "ubuntu-latest", "macos-latest"]'
       node-versions: '["22.18.0", "24", "26"]'
       scripts: typecheck check:no-runtime-dependencies test
+
+  # The docs-only leg: one OS and the Node floor, and only the tests the merge commit's paths
+  # select. Named `node` so its check is the same required `node / Result`; the two jobs never
+  # both run. A separate job because the shared gates check derives gates from literal inputs
+  # only and refuses an input set by an expression (90-decisions, 2026-12-11, S56).
+  node-docs:
+    name: node
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.scope == 'docs' }}
+    uses: The-Running-Dev/GitHub-ActionTemplates/.github/workflows/node-ci.yml@v2
+    permissions:
+      contents: read
+    with:
+      os: '["ubuntu-latest"]'
+      node-versions: '["22.18.0"]'
+      scripts: typecheck check:no-runtime-dependencies test:pr-changed
+      fetch-depth: 2
 
   # The checks that run once rather than per OS and Node: they need the whole history, a runner
   # without PowerShell, or a Node below the floor.

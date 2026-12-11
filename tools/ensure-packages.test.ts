@@ -155,11 +155,11 @@ test('npm runs as its own script under this Node, never through a shell shim', (
 
 const repo = (path: string) => readFileSync(fileURLToPath(new URL(`../${path}`, import.meta.url)), 'utf8');
 
-test('S50.5 the gate list runs npm ci in exactly one gate, which installs through ensure-packages locally', () => {
+test('S50.5 the gate list runs npm ci only in the install gate of each node job, which installs through ensure-packages locally', () => {
   const { gates } = JSON.parse(repo('.github/gates.json')) as { gates: { name: string; command: string; local?: string }[] };
   const installs = gates.filter(gate => /\bnpm ci\b/.test(gate.command) || /\bnpm ci\b/.test(gate.local ?? ''));
-  assert.deepEqual(installs, [{ name: 'node / install', command: 'npm ci',
-    local: 'node tools/ensure-packages.ts --repo-root . --project . --project videos' }]);
+  const local = 'node tools/ensure-packages.ts --repo-root . --project . --project videos';
+  assert.deepEqual(installs, [{ name: 'node / install', command: 'npm ci', local }, { name: 'node-docs / install', command: 'npm ci', local }]);
 });
 
 test('S50.5 the checks job installs packages without marking that step as a gate', () => {

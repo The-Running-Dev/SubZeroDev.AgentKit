@@ -118,6 +118,15 @@ test('a change under skills/ selects the tests that walk that folder, which no l
   assert.deepEqual(selected(['skillset/plan.md'], files), []);
 });
 
+test('a change under design/ selects the test that reads the design documents by a built-up name', () => {
+  const files = {
+    'tools/test-shared-contract.test.ts': "const docs = ['00-brief', '20-contract'].map(name => read(`design/${name}.md`));\n",
+    'tools/other.test.ts': "const x = 1;\n",
+  };
+  assert.deepEqual(selected(['design/20-contract.md'], files), ['tools/test-shared-contract.test.ts']);
+  assert.deepEqual(selected(['designs/20-contract.md'], files), []);
+});
+
 test('every folder test named exists, so a rename cannot silently drop it from selection', () => {
   for (const tests of Object.values(FOLDER_TESTS)) {
     for (const path of tests) assert.ok(existsSync(new URL(`../../${path}`, import.meta.url)), path);

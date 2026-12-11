@@ -14,6 +14,9 @@ export const SELECT_ALL_PATHS: readonly string[] = [
 // a change anywhere under the folder selects them (#577).
 export const FOLDER_TESTS: Readonly<Record<string, readonly string[]>> = {
   'skills/': ['tools/build-chat-bundle.test.ts', 'tools/model-profile.test.ts'],
+  // Reads this repository's design documents by a built-up name, so a docs-only pull request's
+  // short CI leg still runs it.
+  'design/': ['tools/test-shared-contract.test.ts'],
 };
 
 export interface SelectionInput {
