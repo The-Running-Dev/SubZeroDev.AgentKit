@@ -755,7 +755,7 @@ Out of scope: scanning files outside `tools/` or files that are not tests; follo
 files; injecting a clock into tests the scan does not report.
 
 ## S59 — One command updates the kit and hands the chat bundle over only when it changed
-Status: todo
+Status: done
 Delivers: A developer updates the installed kit and, only when it is needed, gets the claude.ai
 bundle ready to upload, by running one command from the kit checkout that returns at once instead
 of waiting minutes for a copy that syncs later.
