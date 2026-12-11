@@ -659,6 +659,134 @@ Acceptance:
     checks; the report quotes it.
 Out of scope: changing any Settings script; adding CI to Settings; any other repository.
 
+## S56 — A pull request that changes only the design runs one short CI leg
+Status: todo
+Delivers: A developer running a design round waits a couple of minutes for each design or plan
+pull request instead of the full nine-leg run, while every pull request that touches anything
+else is still tested everywhere.
+Touches: `tools/classify-change.ts` (new), `tools/classify-change.test.ts` (new),
+`.github/workflows/verify.yml`, `package.json` (`test:pr-changed`), `tools/lib/test-selection.ts`
+(`FOLDER_TESTS['design/']`), `tools/lib/test-selection.test.ts`, `.github/gates.json` only if
+S56.1 finds it needed.
+Depends on: none
+Acceptance:
+  - S56.1 First, before anything else in the slice: whether the shared `node-ci.yml@v2` accepts
+    expressions in `os`, `node-versions`, `scripts` and `fetch-depth` without its gates check
+    failing is established from this slice's own pull request run, and the pull request quotes the
+    result. If the gates check objects, `.github/gates.json` gains the entry it asks for and
+    nothing else changes in it.
+  - S56.2 In a temporary git repository whose `HEAD` is a merge commit, a first parent changing
+    nothing and a second parent changing only `design/10-design.md` and `design/30-slices.md`:
+    `classifyChange` returns `Scope: 'docs'` and those two `Paths`; the CLI with
+    `--github-output <file>` appends exactly `scope=docs` and exits 0.
+  - S56.3 The same with the second parent also changing `README.md`, with a rename from
+    `design/a.md` to `docs/a.md`, or with a rename from `tools/x.ts` to `design/x.ts`, returns
+    `Scope: 'full'`. Paths are compared with forward slashes, so `design\a.md` is never a match.
+  - S56.4 `Scope: 'full'` with a non-empty `Reason` when `HEAD` has no first parent, when the diff
+    lists no paths, and when git fails (a `--repo-root` that is not a repository); each exits 0.
+  - S56.5 `selectTests` with a changed `design/20-contract.md` selects
+    `tools/test-shared-contract.test.ts`, and every test file found by searching `tools/` for a
+    test that reads `design/` through a built-up path is listed under `FOLDER_TESTS['design/']`;
+    the pull request names the search and what it found.
+  - S56.6 `npm run test:pr-changed` exists and runs `node tools/test-runner.ts --changed HEAD^1`.
+  - S56.7 `verify.yml`'s `node` job keeps its id and needs `reuse` and `scope`; on a push `scope`
+    writes `scope=full` without reading git; every `with:` expression yields the full value unless
+    `needs.scope.outputs.scope` is exactly `docs`. `reuse`, `checks` and `videos` are unchanged.
+  - S56.8 This slice's own pull request, which changes files outside `design/`, runs all nine
+    `node` legs and `node / Result` passes. The first pull request after merge that changes only
+    `design/` runs exactly one `node` test leg, `ubuntu-latest` with Node 22.18.0, its log shows
+    `test:pr-changed` selecting `tools/test-shared-contract.test.ts`, and `node / Result` passes;
+    the report quotes both runs.
+Out of scope: choosing tests by the change for pull requests outside `design/`; changing the
+shared workflow; changing `reuse` or the tested-tree record.
+
+## S57 — The drain-window test passes however slowly the machine starts a file
+Status: todo
+Delivers: A developer stops seeing the test runner's own drain-window test time out on a slow
+Windows runner and pass on a retry.
+Touches: `tools/test-runner.ts` (`runFile`'s timers), `tools/test-runner.test.ts`.
+Depends on: none
+Acceptance:
+  - S57.1 `runFile` takes optional timers for the per-file limit and the drain; omitted, it uses
+    the real ones, and `execute`'s signature and the CLI's options and output are unchanged.
+  - S57.2 The drain-window test runs a file that exits while a child it started keeps its pipes
+    open, with the limit timer firing only after the exit and before the drain ends, ordered by
+    the injected timers rather than by real sleeps or `process.uptime()`. The result is `passed`,
+    not `timed-out`, and the child is no longer running afterwards.
+  - S57.3 With the limit timer fired before the file exits, the same file is `timed-out`, and the
+    child is no longer running afterwards.
+  - S57.4 The test holds no comparison against a real elapsed time and no fixed real limit under
+    ten seconds; reverting S57.1's seam makes S57.2's test fail to compile or fail, and the pull
+    request says which.
+  - S57.5 `node tools/test-runner.ts tools/test-runner.test.ts` passes ten times in a row on this
+    machine; the pull request quotes the ten results.
+Out of scope: changing the drain length, the per-file limit, or how a timed-out file is ended.
+
+## S58 — A test that races the clock is caught before it flakes in CI
+Status: todo
+Delivers: A developer who writes a test that compares measured time is told so by the test run,
+and either makes it independent of machine speed or writes down why it is safe, instead of
+finding out from a red CI leg weeks later.
+Touches: `tools/lib/clock-scan.ts` (new), `tools/lib/clock-scan.test.ts` (new),
+`tools/lib/test-selection.ts` (`TEST_FILE_TESTS`), `tools/lib/test-selection.test.ts`, every test
+file under `tools/` the first scan reports, `tools/lib/held-files.ts` only if the lexer is shared.
+Depends on: S57
+Acceptance:
+  - S58.1 `findClockComparisons` reports, with 1-based line numbers and trimmed text,
+    `if (Date.now() > deadline)`, `assert.ok(took < 5_000)` where `const took = Date.now() - t0`,
+    `performance.now() - start >= 10`, `process.hrtime.bigint() < end` and `process.uptime() > 2`.
+  - S58.2 It does not report `const f = (a) => a`, `Promise<void>`, `a < b` with neither side
+    clock-derived, a comparison inside a `//` or `/* */` comment, a comparison inside a string or
+    template literal's text, `new Date() < new Date(x)`, or `Date.parse(s) > 0`.
+  - S58.3 A line ending `// clock-ok: polling deadline, a timeout already fails the wait` is not
+    reported; one ending `// clock-ok:` with nothing after it, or only spaces, is reported.
+  - S58.4 A name assigned from a clock reading in one file is not clock-derived in another file
+    given in the same call.
+  - S58.5 `tools/lib/clock-scan.test.ts` scans every `tools/**/*.test.ts` and fails listing
+    `file:line` and text for each report; on this slice's tree it passes.
+  - S58.6 Each line the first scan reported is either changed so it no longer compares real
+    elapsed time, or marked with a reason of the kinds `10-design.md` names; the pull request lists
+    every reported line with what was done to it. An upper bound on real elapsed time under ten
+    times its slowest CI time is changed, not marked.
+  - S58.7 `selectTests` with any changed `.test.ts` path selects `tools/lib/clock-scan.test.ts`.
+  - S58.8 If the held-file scan's lexer is shared, `findBypasses` returns exactly what it did
+    before on its existing tests and on the tree.
+Out of scope: scanning files outside `tools/` or files that are not tests; following a name across
+files; injecting a clock into tests the scan does not report.
+
+## S59 — One command updates the kit and hands the chat bundle over only when it changed
+Status: todo
+Delivers: A developer updates the installed kit and, only when it is needed, gets the claude.ai
+bundle ready to upload, by running one command from the kit checkout that returns at once instead
+of waiting minutes for a copy that syncs later.
+Touches: `tools/update-kit.ts` (new), `tools/update-kit.test.ts` (new), `README.md` where it
+describes updating the kit.
+Depends on: none
+Acceptance:
+  - S59.1 With a fake runner, `updateKit` runs `node <KitRoot>/setup.ts --version <branch>` with
+    the branch from `origin/HEAD`, and `main` when `origin/HEAD` does not resolve; `--branch x`
+    passes `x`.
+  - S59.2 When setup exits non-zero, `updateKit` rejects with setup's error text, the CLI exits 1,
+    and no chat-bundle function is called and no chat-bundle record is written.
+  - S59.3 With the installed kit's bundle inputs unchanged since the recorded bundle, the result is
+    `Bundle.Outcome: 'Current'`, nothing is built, the record is unchanged, and the CLI exits 0.
+  - S59.4 With a pending build whose synced copy is present, the result is `Settled` and the
+    record shows it uploaded; nothing new is built.
+  - S59.5 With the inputs changed, the result is `HandedOver`, `SkillArchive` names the built
+    file, the record holds it as pending, `publishChatBundle` is called with `waitSeconds: 0`, and
+    the call returns without any poll; `Next` names `--uploaded`. `--no-open` opens nothing.
+  - S59.6 `--uploaded` runs no setup, records the pending build through `confirmChatBundle`, and
+    reports `Recorded` with `Install: null`; with nothing pending it exits 1 with
+    `confirmChatBundle`'s message.
+  - S59.7 No git command `updateKit` runs writes: the fake runner sees no `push`, `tag`, `commit`,
+    `checkout`, `reset` or `fetch` from it.
+  - S59.8 The README's update section names `node tools/update-kit.ts` and `--uploaded`, and still
+    shows the two-step form.
+  - S59.9 Run on this machine from the kit checkout, the command installs and reports its outcome;
+    the pull request quotes the JSON.
+Out of scope: changing `setup.ts`, `publish-chat-bundle.ts`'s default wait or the chat-bundle
+record's shape; uploading to claude.ai.
+
 ## Landed
 
 | Slice | Name | Issue | Criteria | Body complete at |
