@@ -7,7 +7,7 @@ import { conversationMemory } from './conversation-memory.ts';
 import { accept, context, createContext, show } from './memorykit.ts';
 import { put, temp } from './lib/fixtures.ts';
 import { run } from './lib/process.ts';
-import { removePath } from './lib/held-files.ts';
+import { HELD_TIMEOUT_MS, removePath } from './lib/held-files.ts';
 
 // Executable stand-in follows the adapter tests' CLI protocol (JSON, exit codes,
 // operation identity, revisions). Disk persistence lets the actual entry point restart.
@@ -114,12 +114,13 @@ syncBuiltinESMExports();
   }
   const before = readFileSync(review);
   for (const [code, held] of [['EPERM', true], ['EIO', false]] as const) {
-    const failed = invoke(code, 99);
+    const started = Date.now(), failed = invoke(code, 99), elapsed = Date.now() - started;
     assert.equal(failed.code, 1); assert.equal(failed.stdout, '');
     assert.match(failed.stderr, new RegExp('synthetic cleanup ' + code));
-    // A held code is retried until retryHeld's 10 s deadline (about 26 attempts); any other code fails at once.
+    // A held code is retried until retryHeld's 10 s deadline, so the CLI runs at least that long; how many
+    // attempts fit depends on the machine, at most 26 on an exact clock (#609). Any other code fails at once.
     const tries = Number(readFileSync(attempts, 'utf8'));
-    assert.ok(held ? tries >= 20 && tries <= 26 : tries === 1, String(tries));
+    assert.ok(held ? tries > 1 && tries <= 26 && elapsed >= HELD_TIMEOUT_MS : tries === 1, `${tries} attempts in ${elapsed} ms`);
     assert.ok(existsSync(lock)); assert.deepEqual(readFileSync(review), before);
     // A later invocation must not remove a lock it did not acquire.
     const blocked = invoke(code, 0);

@@ -14,6 +14,9 @@ export interface FileRecord {
 }
 export interface RunTotals { Files: number; Tests: number; Passed: number; Failed: number; Skipped: number }
 export interface RunVerdict { Passed: boolean; Files: FileRecord[]; Totals: RunTotals } // Files sorted by Path
+// Names the marker file tools/lib/test-reporter.ts writes when node:test loads it (#613).
+export const STARTED_ENV = 'AGENTKIT_TEST_STARTED';
+
 export type TestEvent =
   | { Kind: 'pass' | 'fail' | 'skip' | 'cancel'; File: string; Suite: boolean } // suites are not counted as tests
   | { Kind: 'done'; File: string } // every test in the file has run

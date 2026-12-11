@@ -5,11 +5,11 @@
 // tests from one that finished.
 
 import { writeFileSync } from 'node:fs';
+import { STARTED_ENV } from './test-run.ts';
 
 // The marker file the runner names for this file. node:test loads its reporters before it runs the
 // first test, and not at all for a file that loads no test, so the marker tells a file that started
 // testing from one that never did, even when process.exit drops every line reported so far (#613).
-export const STARTED_ENV = 'AGENTKIT_TEST_STARTED';
 const marker = process.env[STARTED_ENV];
 if (marker) {
   writeFileSync(marker, '');

@@ -6,11 +6,10 @@ import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isMain, main } from './lib/runtime.ts';
 import {
-  account, FILE_TIMEOUT_MS, formatVerdict, isSerial, planRun,
+  account, FILE_TIMEOUT_MS, formatVerdict, isSerial, planRun, STARTED_ENV,
   type RunPlan, type RunVerdict, type TestEvent,
 } from './lib/test-run.ts';
 import { selectTests, type Selection } from './lib/test-selection.ts';
-import { STARTED_ENV } from './lib/test-reporter.ts';
 
 // Runs every *.test.ts file under tools/ in its own Node process, several at a time, and accounts
 // for each one: a file that loads no test, crashes or hangs fails the run by name. Each file runs
