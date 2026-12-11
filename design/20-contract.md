@@ -869,3 +869,137 @@ No other file is added. The kit's list of files it reads in a repository gains t
   the rollup was read. The design accepts that window.
 - How `/fix`, which has no slice, names its slice files: the design takes the fix branch's own
   diff from the default branch.
+
+## Round 2026-12-11 — a docs-only CI leg, a clock-comparison scan and one kit update command
+
+To be built. `design/10-design.md` § *Round 2026-12-11 — a docs-only CI leg* is the design. Where
+this section conflicts with an earlier one on which tests a pull request's CI runs, timing
+comparisons in tests, or how the kit is updated, this section wins.
+
+### Invariants
+
+- **Every push, and every pull request that changes anything outside `design/`, runs the full
+  `node` matrix and scripts.** Maintained by `verify.yml`'s expressions, which fall back to the full
+  values unless `scope` printed exactly `docs`.
+- **A pull request is `docs` only when its merge commit changes at least one path and every path,
+  renames split, is under `design/`.** Any read failure is `full`. Maintained by
+  `tools/classify-change.ts`.
+- **The required check is still `node / Result`, on every pull request.** Maintained by the `node`
+  job's id, which does not change.
+- **A docs-only run still runs every test that reads this repository's `design/` files.** Maintained
+  by `FOLDER_TESTS['design/']` and the selection's path naming.
+- **No test line under `tools/` compares a clock reading or a clock-derived name without
+  `// clock-ok: <reason>`.** Maintained by `tools/lib/clock-scan.test.ts`, in every CI leg and in
+  every local run where a test file changed.
+- **The drain-window test's verdict does not depend on how long a file takes to start.** Maintained
+  by that test, through the runner's injected timers.
+- **The update command never pushes, tags, commits or changes any repository.** It runs `setup.ts`
+  and the bundle functions only. Maintained by `tools/update-kit.ts`.
+- **The update command hands the bundle over only when its inputs changed since the last bundle
+  claude.ai is recorded or seen to have, and never waits for a synced copy.** Maintained by
+  `tools/update-kit.ts`, through `chatBundleStatus` and `publishChatBundle({ waitSeconds: 0 })`.
+- **No bundle step runs after a failed install.** Maintained by `tools/update-kit.ts`.
+
+### Public surface
+
+`.github/workflows/verify.yml`:
+
+```yaml
+scope:
+  runs-on: ubuntu-latest
+  outputs: { scope: ${{ steps.classify.outputs.scope }} }
+  # pull_request: checkout with fetch-depth 2, setup-node, then
+  #   node tools/classify-change.ts --github-output "$GITHUB_OUTPUT"
+  # push: echo "scope=full" >> "$GITHUB_OUTPUT"
+node:
+  needs: [reuse, scope]
+  # if: unchanged
+  with:
+    os:            ${{ needs.scope.outputs.scope == 'docs' && '["ubuntu-latest"]' || '["windows-latest", "ubuntu-latest", "macos-latest"]' }}
+    node-versions: ${{ needs.scope.outputs.scope == 'docs' && '["22.18.0"]' || '["22.18.0", "24", "26"]' }}
+    scripts:       ${{ needs.scope.outputs.scope == 'docs' && 'typecheck check:no-runtime-dependencies test:pr-changed' || 'typecheck check:no-runtime-dependencies test' }}
+    fetch-depth:   ${{ needs.scope.outputs.scope == 'docs' && 2 || 1 }}
+```
+
+`package.json`: `"test:pr-changed": "node tools/test-runner.ts --changed HEAD^1"`.
+
+`tools/classify-change.ts`:
+
+```ts
+export type Scope = 'docs' | 'full';
+export interface Classification { Scope: Scope; Paths: string[]; Reason: string }
+// Paths: the merge commit's changes against its first parent, renames split; [] when unread.
+export function classifyChange(input: { RepoRoot: string; Head?: string /* default HEAD */ }): Classification;
+// CLI: node tools/classify-change.ts [--repo-root <path>] [--head <rev>] [--github-output <file>] [--json]
+// Prints the JSON; with --github-output appends `scope=<Scope>`. Exit 0 for both scopes.
+```
+
+`tools/lib/test-selection.ts`:
+
+```ts
+export const FOLDER_TESTS = { 'skills/': [/* unchanged */], 'design/': ['tools/test-shared-contract.test.ts' /* and any other found */] };
+// Selected whenever any changed path ends in `.test.ts`.
+export const TEST_FILE_TESTS: readonly string[] = ['tools/lib/clock-scan.test.ts'];
+```
+
+`tools/lib/clock-scan.ts`:
+
+```ts
+export const CLOCK_MARKER = '// clock-ok:';
+export const CLOCK_READINGS: readonly string[]; // Date.now(), performance.now(), process.hrtime, process.uptime()
+export interface ClockComparison { File: string; Line: number; Text: string }
+export function findClockComparisons(files: { Path: string; Text: string }[]): ClockComparison[];
+// Paths are reported with forward slashes; lines are 1-based; Text is the trimmed source line.
+```
+
+`tools/test-runner.ts`: `runFile` takes optional timers for the per-file limit and the drain, for
+tests only; the exported `execute` and the CLI are unchanged.
+
+`tools/update-kit.ts`:
+
+```ts
+export interface UpdateKitInput {
+  KitRoot: string;          // the checkout setup.ts runs from
+  InstalledRoot: string;    // AGENTKIT_HOME, else ~/.agent-kit
+  Home: string;
+  Branch?: string;          // default: origin/HEAD of KitRoot, else 'main'
+  Uploaded?: boolean;       // record the pending build; install nothing
+  Runner?: Runner; Open?: boolean; Now?: () => Date; Log?: (line: string) => void;
+}
+export interface UpdateKitResult {
+  Install: { State: string; Version: string; Sha: string } | null;   // null with --uploaded
+  Bundle: { Outcome: 'Current' | 'Settled' | 'HandedOver' | 'Recorded'; Tag: string; Sha: string; SkillArchive?: string };
+  Next: string;
+}
+export function updateKit(input: UpdateKitInput): Promise<UpdateKitResult>;
+// CLI: node tools/update-kit.ts [--branch <name>] [--uploaded] [--no-open] [--kit-root <path>]
+// Prints UpdateKitResult as JSON on stdout; steps go to stderr.
+```
+
+README § updating the kit: one line naming `node tools/update-kit.ts` and `--uploaded`, beside the
+existing `setup.ts` and `publish-chat-bundle.ts` lines.
+
+### Persisted schemas
+
+None added. The update command writes the chat-bundle record only through
+`tools/lib/chat-bundle-state.ts`, in its existing shape. `scope` is a job output, never stored.
+
+### Error semantics
+
+| Module | Raises | When | Retryable | The caller |
+|---|---|---|---|---|
+| `classify-change.ts` | nothing; `Scope: 'full'` with `Reason` | Git fails, no first parent, no paths | — | CI runs the full matrix |
+| `verify.yml` `scope` job | job failure | The job itself fails | yes, re-run | `node` falls back to `full` |
+| `test-runner.ts --changed HEAD^1` | runs every test, as today | The diff cannot be read | — | A slower docs run, still correct |
+| `clock-scan.test.ts` | test failure listing `file:line` and text | An unmarked comparison, or a marker with no reason | yes, after a fix or a marker | Fix the comparison or mark it with why it is safe |
+| `update-kit.ts` | exit 1, setup's error text | `setup.ts` exits non-zero | yes | Fix the cause; no bundle step ran |
+| `update-kit.ts` | exit 1, the build error | The bundle build fails | yes | Install already succeeded; re-run |
+| `update-kit.ts --uploaded` | exit 1, `confirmChatBundle`'s message | No build is pending | no | Nothing to record |
+
+### Unresolved
+
+- Whether the shared workflow's gates check accepts an expression in `scripts`. The plan checks it
+  before anything else; the fallback is a gates entry for `test:pr-changed`.
+- The exact shape of the runner's timer seam, which the plan settles with the drain-window test.
+- Whether `findClockComparisons` shares the held-file scan's lexer. Sharing must leave
+  `findBypasses`' results unchanged.

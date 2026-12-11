@@ -259,3 +259,66 @@ why.
    target), edited, or missing.
 5. A registration counts as changed whenever it is not what AgentKit wrote, even when its files
    match byte for byte, because whoever owns the replacement can change it later.
+
+## Round 2026-12-11 — design pull requests run a short CI, tests stop racing the clock, and one command updates the kit
+
+The plan above is finished. This round takes three improvements the user chose on 2026-12-11 from
+the CI history and the day's kit updates. No issue was open.
+
+**Problem.** Every pull request runs all nine test legs (three systems, three Node versions),
+about 7 minutes on average and up to 13, most of it the Windows legs at about 330 s each. A design
+round's three pull requests (`/design`, `/plan` and the closing reconciliation) change only files
+under `design/` and still cost 5 to 12 minutes each, about 23 minutes a round, for tests that
+cannot be affected. Of the last 100 `verify` runs, 5 needed a second attempt, and every
+first-attempt failure was a test racing real time: a retry measured against a fixed deadline on
+macOS (#609), a runner outcome read too early (#613), and a drain-window test that took 3683 ms
+against its 3 s limit on Windows, which has no issue. Nothing stops a new test from comparing
+measured time with a fixed number. Updating the kit took two commands from two folders, and the
+chat-bundle step waits up to 8 minutes for claude.ai's synced copy, which in practice arrives later
+or not at all, so the run ends `HandedOver` after the wait anyway.
+
+**Goal.** A pull request that changes only `design/` runs the tests that read design files, once,
+on one leg. A test that compares measured time with a fixed number is caught before it merges,
+unless it says why it is safe. One command updates this machine's kit and hands over the bundle
+only when it changed, without waiting.
+
+**Done when**
+
+- A pull request whose every changed file is under `design/` runs, in the `node` job, typecheck,
+  the runtime-dependency check and the tests the runner's change selection picks for it, on
+  `ubuntu-latest` with Node 22.18.0 only, and `node / Result` reports as before. Every other pull
+  request, and every push, runs as today.
+- A scan, run as a test beside the held-file scan, reports each line of a test file under `tools/`
+  that compares a clock reading or a value measured from one with anything, unless the line carries
+  `// clock-ok: <reason>`. Every existing case is fixed or marked, and the drain-window test no
+  longer depends on how fast the machine starts a file.
+- `node tools/update-kit.ts`, run in the kit checkout, installs the default branch's latest commit
+  through `setup.ts`, checks the chat bundle, and when its contents changed builds it and hands it
+  over at once. `--uploaded` records the user's upload. The README names the command.
+
+**Non-goals**
+
+- Choosing CI tests by the change for any pull request that touches anything outside `design/`.
+- Changing what the `checks` or `videos` jobs run, or the main re-run skip.
+- CI in any other kit repository.
+- Proving a test free of every timing race: the scan sees comparisons, not a real limit racing real
+  work.
+- Pushing, tagging or releasing anything from the update command, or changing any repository.
+- Changing `publish-chat-bundle.ts`'s own default wait when it is run directly.
+
+**Premises agreed 2026-12-11**
+
+1. A docs-only pull request is one whose every changed file is under `design/`. It still runs the
+   tests that read design files, since `test-shared-contract` reads the real plan and design
+   documents, once on Linux instead of on all nine legs. `node / Result` still reports, so merging
+   is unchanged. Other kit repositories keep their own CI.
+2. A scan cannot tell a flaky timing check from a safe one, so the check flags every test line that
+   compares measured time with a fixed number, and each one that stays carries a short marker saying
+   why it is safe. It runs where the held-file scan runs, locally and in CI. The known drain-window
+   flake is fixed in this round, not only flagged.
+3. The combined command does not wait for claude.ai's synced copy. When an upload is needed it hands
+   over at once, and the user's "uploaded" reply is recorded. A synced copy seen on a later run still
+   settles a pending build.
+4. The combined command updates this machine's installed kit to the default branch's latest commit,
+   uploads the bundle only when its contents changed, and never pushes, tags or changes any
+   repository.
