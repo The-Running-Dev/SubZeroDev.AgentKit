@@ -97,7 +97,7 @@ function select(change: ChangeSet, testFiles: string[]): Selection {
   return selectTests({ TestFiles: testFiles.map(display), Sources: sources, Changed: change.Changed });
 }
 
-interface FileRun { Events: TestEvent[]; Output: string }
+export interface FileRun { Events: TestEvent[]; Output: string }
 
 // How long a file whose tree was ended may take to report its exit before it is settled anyway.
 const KILL_GRACE_MS = 5_000;
@@ -129,7 +129,18 @@ function endLeftovers(pid: number): void {
   try { process.kill(-pid, 'SIGKILL'); } catch { /* nothing left */ }
 }
 
-function runFile(path: string, name: string, eventsDir: string, index: number, timeoutMs: number): Promise<FileRun> {
+// Arms a timer that calls `fire` once after `ms`, and returns what disarms it.
+export type ArmTimer = (fire: () => void, ms: number) => () => void;
+// A test seam (S57): the timers for the per-file limit and for the drain after a file exits.
+// Omitted, each is a real timer; a test injects them to order the exit, the limit and the drain
+// without depending on how long the machine takes to start a file.
+export interface RunTimers { Limit?: ArmTimer; Drain?: ArmTimer }
+const realTimer: ArmTimer = (fire, ms) => { const timer = setTimeout(fire, ms); return () => clearTimeout(timer); };
+// How long the pipes of a file that has exited get to close before they are let go.
+const DRAIN_MS = 2_000;
+
+export function runFile(path: string, name: string, eventsDir: string, index: number, timeoutMs: number, timers: RunTimers = {}): Promise<FileRun> {
+  const armLimit = timers.Limit ?? realTimer, armDrain = timers.Drain ?? realTimer;
   const eventsPath = join(eventsDir, `${index}.jsonl`), startedPath = `${eventsPath}.started`;
   const env: NodeJS.ProcessEnv = { ...process.env, [STARTED_ENV]: startedPath };
   // A file must not think it is a child of a `node --test` run: it reports to its own reporters.
@@ -152,7 +163,7 @@ function runFile(path: string, name: string, eventsDir: string, index: number, t
     let settled = false;
     let deadline: NodeJS.Timeout | undefined;
     const release = () => { child.stdout.destroy(); child.stderr.destroy(); };
-    const timer = setTimeout(() => {
+    const disarmLimit = armLimit(() => {
       timedOut = true;
       if (pid !== undefined) endTree(pid);
       // A file that does not report its exit after being ended still settles, as timed out.
@@ -162,7 +173,7 @@ function runFile(path: string, name: string, eventsDir: string, index: number, t
     const finish = (code: number | null) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      disarmLimit();
       clearTimeout(deadline);
       if (pid !== undefined) {
         live.delete(pid);
@@ -190,13 +201,13 @@ function runFile(path: string, name: string, eventsDir: string, index: number, t
       exited = true;
       // From here its PID may be reused, so it is never again ended by PID or by taskkill.
       if (pid !== undefined) { live.delete(pid); exitedPids.add(pid); }
-      clearTimeout(timer);
+      disarmLimit();
       clearTimeout(deadline);
-      const drained = setTimeout(() => {
+      const disarmDrain = armDrain(() => {
         release();
         finish(code);
-      }, 2_000);
-      child.on('close', () => { clearTimeout(drained); finish(code); });
+      }, DRAIN_MS);
+      child.on('close', () => { disarmDrain(); finish(code); });
     });
   });
 }
