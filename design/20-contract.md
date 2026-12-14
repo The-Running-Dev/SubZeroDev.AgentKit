@@ -48,7 +48,7 @@ the repository files they use, where missing, with `tools/ensure-project-files.t
 
 ```
 ## S<n> — <name>
-Status: todo | done | dropped   (a note may follow the word: `Status: dropped (D12)`)
+Status: todo | done | dropped   (a note may follow the word: `Status: dropped (D12)`; `shipped` and `complete` read as done)
 Delivers: ...
 Touches: ...
 Depends on: <slice numbers, or none>
@@ -57,9 +57,15 @@ Acceptance:
 Out of scope: ...
 ```
 
-Only `## S<n>` headings are slices. `Status:` absent means not done. Ids and criterion ids are
-never reused or renumbered. A slice named only in a `## Landed` table or in prose is done and is
-never rebuilt; `Depends on:` pointing at one is satisfied.
+Only `## S<n>` headings are slices, with two allowances for plans that predate the kit. The `S`
+may be another run of capital letters, one per plan (`## UI<n>`); a plan that mixes prefixes is
+invalid. A plan with no level-2 slice heading has its slices at level 3 (`### UI<n>`). A plan in
+either form is read only once one of its slices carries a `Status:` line, because until then every
+slice reads as not done. Otherwise `Status:` absent means not done. Ids and criterion ids are never
+reused or renumbered. A slice named only in a `## Landed` section or in prose is done and is never
+rebuilt; `Depends on:` pointing at one is satisfied. A `## Landed` section runs to the next level-2
+heading that is not a slice heading, so a slice heading under it is history and `## Outstanding`
+after it is not.
 
 ## Pull request description (`/next`, `/fix`)
 
@@ -93,7 +99,7 @@ surface is `git show v2026.09.24:design/20-contract.md`.
 | `get-next-slice.ts` | `[--repo-root --default-branch --slice --pull-requests-json --quiet]` | `State` Resume / Start / Finished / Blocked with `Slice`, `Branch`, `PullRequest`, `Base`, `DirtyFiles`, `GuardedFiles`, `OwnFiles`, `Reason`, `Detail`; reads the plan from `origin/<default>` after a fetch; read-only otherwise; exit 0 / 1 (Blocked) |
 | `test-design.ts` | `[--repo-root --quiet]` | `State` Passed / Failed / NotEvaluated with `Findings` (`Check`, `File`, `Line`, `Message`); the `DecisionIndexStale`, `DecisionDuplicated` and `DecisionLogUnreadable` findings never change `State`; read-only; exit 0 / 1 / 2 |
 | `decisions.ts` | one of `--rotate`, `--show <words>`, `--since <YYYY-MM-DD>`; `[--repo-root --limit]` | `--rotate`: `State` Rotated / Unchanged / Refused with `Moved`, `Written` (paths) and `Refusal` (`Code`, `Path`, `Line`, `Message`); moves the oldest entries of `design/90-decisions.md` into `design/decisions/` and rewrites its `## Index`; exit 0, 1 when Refused. `--show`, `--since`: `State` Found / NotFound with `Entries`, read-only; exit 1 when NotFound |
-| `adopt-project.ts` | `--plan`, `[--repo-root --brief --design --contract]` | Writes the prepared plan and the missing design documents into a repository on a feature branch, then ensures its project files; `State` Publish with `Branch`, `Written`, `Project`, `Detail`. Throws on the default branch, a plan without unique `## S<n>` headings, or an occupied or divergent `design/`; never overwrites |
+| `adopt-project.ts` | `--plan`, `[--repo-root --brief --design --contract]` | Writes the prepared plan and the missing design documents into a repository on a feature branch, then ensures its project files; `State` Publish with `Branch`, `Written`, `Project`, `Detail`. Throws on the default branch, a plan without unique slice headings or with mixed id prefixes, or an occupied or divergent `design/`; never overwrites |
 | `build-chat-bundle.ts` | `--out-dir`, `[--kit-root --force]` | Builds the `agentkit-chat` skill folder and plugin and their `.skill` and `-plugin.zip` archives, with `Tag`, `Sha`, `Commands`, `Plugin`, `Skill`, `SkillArchive`, `PluginArchive`, `DescriptionLength` |
 | `publish-chat-bundle.ts` | `[--kit-root --url --wait-seconds --no-open --manual --check --uploaded]` | `--check`: the chat-bundle status, read-only. `--uploaded`: records the pending build as uploaded. Otherwise builds, copies the archive path, opens the plugin page unless `--no-open`, prints the steps to stderr and watches the synced copy for `--wait-seconds` (480); `Status` Confirmed / HandedOver with `Next`. `--manual` is accepted and ignored; exit 0, 1 when the build or `--url` fails |
 | `publish-release.ts` | `[--repo-root --default-branch --repository --workflow --allowed-signers --out-dir --dry-run --skip-unready]` | `State` Released / DryRun / Refused / Skipped / Failed / TagPushed with `Refusal`, `Tag`, `PreviousTag`, `HeadSha`, `Signature`, `Archive`, `Checksum`, `Sha256`, `Pushed`, `ReleaseUrl`, `TagRemoved`; refuses unless `main` is clean, equals `origin/main` and `verify` passed on HEAD; signs the tag with SSH and keeps it only if it verifies against `.github/allowed_signers`; `--dry-run` stops before the push; `--skip-unready` (the release after each `verify` run on `main`) reports the not-ready refusals — head already tagged, head not `origin/main`, `verify` not run or pending — as `Skipped`; exit 0 / 1 / 2 (TagPushed) |

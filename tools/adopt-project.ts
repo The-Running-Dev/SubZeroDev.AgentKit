@@ -18,7 +18,7 @@ export interface AdoptionInput { repoRoot: string; plan: string; brief?: string;
 export function adoptProject(input: AdoptionInput, kitRoot: string) {
   const root = resolve(input.repoRoot), source = readFileSync(resolve(input.plan), 'utf8').replace(/^\uFEFF/, '');
   const plan = getSlicePlan(source), ids = plan.Slices.map(s => s.Id);
-  if (!ids.length || new Set(ids).size !== ids.length) throw new Error('The prepared plan needs unique ## S<n> headings; reconcile the source before adoption.');
+  if (!ids.length || new Set(ids).size !== ids.length || plan.Prefixes.length > 1) throw new Error('The prepared plan needs unique ## S<n> headings, one id prefix throughout; reconcile the source before adoption.');
   const branch = run('git', ['-C', root, 'branch', '--show-current']);
   const head = run('git', ['-C', root, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD']);
   if (branch.code || !branch.stdout.trim() || head.code || !head.stdout.trim().startsWith('origin/')) throw new Error('Adoption needs a feature branch and a resolved origin/HEAD.');

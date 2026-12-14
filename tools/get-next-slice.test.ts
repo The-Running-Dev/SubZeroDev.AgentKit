@@ -85,3 +85,31 @@ test('a slice in progress with a prose dependency still fails closed once the re
   const r = next(fixture('## S1 - A\n**Status:** shipped\nDepends on: S0, and the contract amendment.\n\n## S2 - B\n**Status:** in progress. Blocked: the owner decides first\nDepends on: the owner\'s decision, and S1.\n\n## Landed\n| S0 | old |\n'));
   assert.equal(r.Reason, 'NoEligibleSlice'); assert.match(r.Detail!, /^Slices remain but none can start: S2 blocked by unresolved dependencies: the owner's decision\.$/);
 });
+test('a plan may give its slice ids one prefix and keep them at level 3', () => {
+  const f = fixture('# Slices\n\n## Landed\n\n### UI1 — First\n\n## Outstanding\n\n### UI2 — Second\n\n**Status:** complete\n\n### UI3 — Third\n\nStatus: todo\nDepends on: UI2, UI1\n\n#### Acceptance\n\n- UI3.1\n\n### UI4 — Fourth\n\nDepends on: UI3\n');
+  const r = next(f); assert.equal(r.State, 'Start'); assert.equal(r.Slice, 'UI3');
+  for (const slice of ['UI3', 'ui3', '3']) assert.equal(next(f, [], { slice }).Slice, 'UI3', slice);
+  assert.equal(next(f, [], { slice: 'S3' }).Reason, 'UnknownSlice');
+  assert.equal(next(f, [], { slice: 'UI2' }).Reason, 'AlreadyDone');
+  const open = next(f, [pr(7, 'slice/UI3-third')]); assert.equal(open.Reason, 'OpenPullRequest'); assert.equal(open.PullRequest, 7);
+  assert.equal(next(f, [pr(8, 'slice/UI30-other')]).Slice, 'UI3');
+});
+test('complete reads as done, and does not run into another word', () => {
+  assert.equal(next(fixture('## S1 - A\nStatus: complete. Merged in #12\n')).State, 'Finished');
+  assert.equal(next(fixture('## S1 - A\nStatus: completely different\n')).Slice, 'S1');
+});
+test('level-3 slice headings are not read where level-2 ones exist, and one plan uses one prefix', () => {
+  assert.equal(next(fixture('## S1 - A\nStatus: done\n\n### S2 - a note, not a slice\n')).State, 'Finished');
+  const mixed = next(fixture('### UI1 - A\nStatus: todo\n\n### J2 - B\nStatus: todo\n'));
+  assert.equal(mixed.Reason, 'InvalidPlan'); assert.match(mixed.Detail!, /mix id prefixes \(UI, J\)/);
+});
+test('a plan in another form is refused until a slice records a status; a plan of ## S<n> headings is not', () => {
+  const r = next(fixture('## J1 - A\n### Done when\n- J1.1\n\n## J2 - B\n'));
+  assert.equal(r.Reason, 'InvalidPlan'); assert.match(r.Detail!, /No J<n> slice records a Status: line/);
+  assert.equal(next(fixture('## S1 - A\n\n## S2 - B\n')).Slice, 'S1');
+});
+test('a Landed section ends at the next level-2 heading that is not a slice', () => {
+  const f = fixture('## Landed\n\n| S1 | old |\n\n## S2 — retired, kept as history\n\nDepends on: S1\n\n## Outstanding\n\n## S3 - C\nStatus: todo\nDepends on: S2\n');
+  const r = next(f); assert.equal(r.State, 'Start'); assert.equal(r.Slice, 'S3');
+  assert.equal(next(f, [], { slice: 'S2' }).Reason, 'UnknownSlice');
+});
