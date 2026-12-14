@@ -17,30 +17,46 @@ export const options = {
 export const sliceField = (label: string) => `^(?:\\*\\*)?${label}:(?:\\*\\*)?[ \\t]*`;
 /** A `Status:` line whose word is one of `words`, which may carry a note but not run into another word. */
 export const sliceStatus = (words: string) => new RegExp(`${sliceField('Status')}(?:${words})(?=[\\s.,;:(—–*]|$)`, 'mi');
-const isDone = sliceStatus('done|shipped');
+const isDone = sliceStatus('done|shipped|complete');
 const isDropped = sliceStatus('dropped');
 const isBlocked = sliceStatus('blocked');
 
+/** Slice headings at one level: `## <prefix><n>`, the prefix capital letters (`S12`, `UI12`). */
+const headingsAt = (text: string, level: number) => [...text.matchAll(new RegExp(`^${'#'.repeat(level)} ([A-Z]+)(\\d+)\\b`, 'gm'))];
+
 export function getSlicePlan(text: string) {
-  const index = text.search(/^## Landed\b/m);
-  const live = index < 0 ? text : text.slice(0, index);
+  // Slices are level-2 headings; a plan with none uses level 3. One level and one id prefix per plan.
+  const level = headingsAt(text, 2).length ? 2 : 3;
+  const headings = headingsAt(text, level);
+  const Prefixes = [...new Set(headings.map(h => h[1]))];
+  const prefix = Prefixes[0] ?? 'S';
+  const id = (n: string) => `${prefix}${Number(n)}`;
+  // A `## Landed` section is history. It runs to the next level-2 heading that does not open with a slice id
+  // (`## Outstanding`), so slices retired as `## S<n>` headings under it stay history.
+  const history: [number, number][] = [...text.matchAll(/^## Landed\b/gm)].map(m => {
+    const after = m.index! + m[0].length, end = text.slice(after).search(/^## (?![A-Z]+\d)/m);
+    return [m.index!, end < 0 ? text.length : after + end];
+  });
+  const inHistory = (i: number) => history.some(([from, to]) => i >= from && i < to);
+  const ownId = new RegExp(`^(?:${prefix})?\\d+$`, 'i');
   return {
-    Slices: [...live.matchAll(/^## S(\d+)\b/gm)].map(h => {
-      const rest = live.slice(h.index! + h[0].length);
-      const body = rest.split(/^#{1,2} /m)[0];
+    Prefix: prefix, Prefixes, Canonical: level === 2 && prefix === 'S',
+    Slices: headings.filter(h => !inHistory(h.index!)).map(h => {
+      const rest = text.slice(h.index! + h[0].length);
+      const body = rest.split(new RegExp(`^#{1,${level}} `, 'm'))[0];
       const dependencies = body.match(new RegExp(`${sliceField('Depends on')}(.*)$`, 'mi'))?.[1]?.trim() ?? '';
       // A closing full stop ends the sentence, not the token: `S1.` is S1 and `none.` is none.
       const tokens = dependencies.split(/[,\s]+/).map(t => t.replace(/[.;]+$/, '')).filter(Boolean);
       // Prose dependencies ("the owner's decision, and S18") are named as phrases, not word by word.
       const external = dependencies.split(/\s*(?:[,;]|\band\b)\s*/i).map(p => p.replace(/[.;]+$/, '').trim())
-        .filter(p => p && !p.split(/\s+/).every(t => /^(?:S?\d+|none|[-—])$/i.test(t)));
-      return { Id: Number(h[1]), Done: isDone.test(body), Dropped: isDropped.test(body),
+        .filter(p => p && !p.split(/\s+/).every(t => ownId.test(t) || /^(?:none|[-—])$/i.test(t)));
+      return { Id: id(h[2]), HasStatus: new RegExp(sliceField('Status'), 'mi').test(body), Done: isDone.test(body), Dropped: isDropped.test(body),
         BlockedBy: body.match(new RegExp(`${sliceField('Blocked by')}(.+)$`, 'mi'))?.[1]?.trim()
           || (external.length ? `unresolved dependencies: ${external.join(', ')}` : '')
           || (isBlocked.test(body) ? 'Status: blocked (prerequisite not resolved)' : ''),
-        DependsOn: tokens.filter(t => /^S?\d+$/i.test(t)).map(t => Number(t.replace(/^S/i, ''))) };
+        DependsOn: tokens.filter(t => ownId.test(t)).map(t => id(t.replace(/^[A-Za-z]+/, ''))) };
     }),
-    Landed: [...text.slice(live.length).matchAll(/\bS(\d+)\b/g)].map(m => Number(m[1])),
+    Landed: history.flatMap(([from, to]) => [...text.slice(from, to).matchAll(new RegExp(`\\b${prefix}(\\d+)\\b`, 'g'))].map(m => id(m[1]))),
   };
 }
 
@@ -98,23 +114,27 @@ export function getNextSlice(input: NextInput = {}, runner: Runner = run) {
     return complete('Prepare', 'NoPlan', `No design/30-slices.md on ${base}. Adopt the agreed plan with tools/adopt-project.ts, deliver the preparation through review and guarded merge, then rerun this selector. Do not ask the user to perform setup.`);
   }
   const plan = getSlicePlan(show.output);
+  if (plan.Prefixes.length > 1) return complete('Blocked', 'InvalidPlan', `Slice headings mix id prefixes (${plan.Prefixes.join(', ')}); a plan uses one.`);
+  // A plan in another form than `## S<n>` was refused before it could be read. It is read once a slice records a
+  // status; until then every slice would read as not done, and finished work would be rebuilt.
+  if (!plan.Canonical && plan.Slices.length && !plan.Slices.some(s => s.HasStatus)) return complete('Blocked', 'InvalidPlan', `No ${plan.Prefix}<n> slice records a Status: line; record which have landed before selecting from this plan.`);
   if (new Set(plan.Slices.map(s => s.Id)).size !== plan.Slices.length) return complete('Blocked', 'InvalidPlan', 'Duplicate slice ids on the remote default branch.');
   if (!plan.Slices.length && !plan.Landed.length) return complete('Blocked', 'InvalidPlan', 'The remote plan contains no slices or landed history.');
   const done = [...plan.Landed, ...plan.Slices.filter(s => s.Done).map(s => s.Id)];
   const dropped = plan.Slices.filter(s => s.Dropped && !s.Done).map(s => s.Id);
   let pending = plan.Slices.filter(s => !s.Done && !s.Dropped);
   if (input.slice) {
-    const match = /^[Ss]?(\d+)$/.exec(input.slice);
-    if (!match) return complete('Blocked', 'UnknownSlice', `'${input.slice}' is not a slice id.`);
-    const id = Number(match[1]); const wanted = plan.Slices.find(s => s.Id === id);
-    if (!wanted) return complete('Blocked', 'UnknownSlice', `S${id} is not a slice heading on ${base}.`);
-    result.Slice = `S${id}`;
-    if (wanted.Done) return complete('Blocked', 'AlreadyDone', `S${id} is already done on ${base}.`);
-    if (wanted.Dropped) return complete('Blocked', 'Dropped', `S${id} is dropped on ${base}; it is not built unless its status changes.`);
+    const match = /^([A-Za-z]*)(\d+)$/.exec(input.slice);
+    if (!match || (match[1] && match[1].toUpperCase() !== plan.Prefix)) return complete('Blocked', 'UnknownSlice', `'${input.slice}' is not a slice id.`);
+    const id = `${plan.Prefix}${Number(match[2])}`; const wanted = plan.Slices.find(s => s.Id === id);
+    if (!wanted) return complete('Blocked', 'UnknownSlice', `${id} is not a slice heading on ${base}.`);
+    result.Slice = id;
+    if (wanted.Done) return complete('Blocked', 'AlreadyDone', `${id} is already done on ${base}.`);
+    if (wanted.Dropped) return complete('Blocked', 'Dropped', `${id} is dropped on ${base}; it is not built unless its status changes.`);
     pending = [wanted];
   }
   if (!pending.length) return complete('Finished', null, dropped.length
-    ? `Every slice on ${base} is done or dropped (dropped: ${dropped.map(d => `S${d}`).join(', ')}).`
+    ? `Every slice on ${base} is done or dropped (dropped: ${dropped.join(', ')}).`
     : `Every slice on ${base} is done.`);
   let prs: { number: number; headRefName: string; baseRefName: string; isCrossRepository: boolean; url: string }[];
   try {
@@ -138,34 +158,34 @@ export function getNextSlice(input: NextInput = {}, runner: Runner = run) {
   }
   for (const s of pending) {
     if (s.BlockedBy) continue;
-    const pattern = new RegExp(`^slice/S${s.Id}(?![0-9])`, 'i');
+    const pattern = new RegExp(`^slice/${s.Id}(?![0-9])`, 'i');
     const matching = prs.filter(p => pattern.test(p.headRefName));
     if (matching.length > 1) {
-      result.Slice = `S${s.Id}`;
-      return complete('Blocked', 'AmbiguousPullRequest', `S${s.Id} has more than one open pull request: ${matching.map(p => `#${p.number} ${p.headRefName}`).join(', ')}.`);
+      result.Slice = `${s.Id}`;
+      return complete('Blocked', 'AmbiguousPullRequest', `${s.Id} has more than one open pull request: ${matching.map(p => `#${p.number} ${p.headRefName}`).join(', ')}.`);
     }
     const branches = [...flights].filter(([name]) => pattern.test(name));
     if (matching.length === 1) {
-      const p = matching[0]; result.Slice = `S${s.Id}`; result.Branch = p.headRefName; result.PullRequest = p.number; result.PullRequestUrl = p.url;
-      return complete('Resume', 'OpenPullRequest', `S${s.Id} has open pull request #${p.number} on ${p.headRefName}.`);
+      const p = matching[0]; result.Slice = `${s.Id}`; result.Branch = p.headRefName; result.PullRequest = p.number; result.PullRequestUrl = p.url;
+      return complete('Resume', 'OpenPullRequest', `${s.Id} has open pull request #${p.number} on ${p.headRefName}.`);
     }
     if (branches.length > 1) {
-      result.Slice = `S${s.Id}`;
-      return complete('Blocked', 'AmbiguousBranch', `S${s.Id} has work in flight on more than one branch: ${branches.map(b => b[0]).join(', ')}.`);
+      result.Slice = `${s.Id}`;
+      return complete('Blocked', 'AmbiguousBranch', `${s.Id} has work in flight on more than one branch: ${branches.map(b => b[0]).join(', ')}.`);
     }
     if (branches.length === 1) {
-      const [name, ahead] = branches[0]; result.Slice = `S${s.Id}`; result.Branch = name;
+      const [name, ahead] = branches[0]; result.Slice = `${s.Id}`; result.Branch = name;
       return complete('Resume', ahead ? 'UnmergedBranch' : 'EmptyBranch', ahead
-        ? `S${s.Id} has unmerged work on ${name} and no open pull request.`
-        : `S${s.Id} has branch ${name} with no commits yet and no open pull request.`);
+        ? `${s.Id} has unmerged work on ${name} and no open pull request.`
+        : `${s.Id} has branch ${name} with no commits yet and no open pull request.`);
     }
   }
   const waiting: string[] = [];
   for (const s of pending) {
-    if (s.BlockedBy) { waiting.push(`S${s.Id} blocked by ${s.BlockedBy}`); continue; }
+    if (s.BlockedBy) { waiting.push(`${s.Id} blocked by ${s.BlockedBy}`); continue; }
     const missing = s.DependsOn.filter(d => !done.includes(d));
-    if (!missing.length) { result.Slice = `S${s.Id}`; return complete('Start', null, `Start S${s.Id} from ${base}.`); }
-    waiting.push(`S${s.Id} waits on ${missing.map(d => `S${d}${dropped.includes(d) ? ' (dropped)' : ''}`).join(', ')}`);
+    if (!missing.length) { result.Slice = `${s.Id}`; return complete('Start', null, `Start ${s.Id} from ${base}.`); }
+    waiting.push(`${s.Id} waits on ${missing.map(d => `${d}${dropped.includes(d) ? ' (dropped)' : ''}`).join(', ')}`);
   }
   return complete('Blocked', 'NoEligibleSlice', `Slices remain but none can start: ${waiting.join('; ')}.`);
 }
