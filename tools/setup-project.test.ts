@@ -66,3 +66,30 @@ test('setup-project reports a deferred project without inventing decisions', () 
   assert.match(report, /git state/);
   assert.ok(driver.slice(driver.indexOf('## Never')).includes('Choose, suggest or default a language the user did not give, or invent install, build, test, lint or run commands for a deferred project.'));
 });
+
+test('setup-project commits the adoption record with the definition', () => {
+  const commit = section('## 4. Commit the definition', '## 5. Report');
+  assert.ok(commit.includes('`git add repositories/<owner>/<Name>.yaml config/adoptions.json`'));
+  assert.match(commit, /The body says what was created[^\n]*`config\/adoptions\.json`/);
+});
+
+test('setup-project looks for definitions in the owner folders', () => {
+  assert.doesNotMatch(driver, /repositories\/<Name>\.yaml/);
+  const preconditions = section('## 2. Preconditions', '## 3. Run the scripts');
+  for (const owner of ['The-Running-Dev', 'AbsoluteZeroDev']) assert.ok(preconditions.includes(`\`repositories/${owner}/<Name>.yaml\``), owner);
+});
+
+test('setup-project passes a named owner and reads back under it', () => {
+  assert.match(section('## Options', '## 1. Locate the checkout'), /`--owner`[^\n]*both scripts/);
+  assert.match(section('## 2. Preconditions', '## 3. Run the scripts'), /`owners` lists `<owner>`/);
+  const report = section('## 5. Report', '## Never');
+  assert.ok(report.includes('`gh repo view <owner>/<Name> --json url,visibility`'));
+  assert.ok(report.includes('`gh api repos/<owner>/<Name>/rulesets`'));
+  assert.doesNotMatch(driver, /The-Running-Dev\/<Name>(?!\.yaml)/);
+});
+
+test('setup-project names the record repair for a stopped publication', () => {
+  const commit = section('## 4. Commit the definition', '## 5. Report');
+  assert.ok(commit.includes('`npm run adopt:record -- --owner <owner> --name <Name>`'));
+  assert.match(commit, /leave the YAML and `config\/adoptions\.json` uncommitted/);
+});
