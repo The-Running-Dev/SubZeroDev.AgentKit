@@ -55,3 +55,17 @@ Rulings made in this review at the user's request. The prior findings remain def
 | Q3 | defect, LOCAL | The design requires refusal for continued writes with no process found. The revised error row only admits a found process that cannot be ended. |
 
 End state: `BLOCKED` on Q1.
+
+## Risk acceptance after re-review 4
+
+Recorded 2026-12-17 at the user's instruction ("Accept risk", answering whether to authorize another review or accept named findings as `ACCEPTED_RISK`).
+
+Q1, Q2 and Q3 were corrected in `4ad5e10`. That correction has had no independent review, and the review budget for this deliverable is spent. The user accepts the risk that it still holds a defect. The finding bodies and `Recommended:` lines above are unchanged, and each finding's `Status:` stays `defect`: the correction is written, not verified.
+
+| ID | Ruling | Basis |
+|---|---|---|
+| Q1 | `accepted risk`: the unreviewed correction of the transfer-write states | User's words, this entry |
+| Q2 | `accepted risk`: the unreviewed correction of the delivery search | User's words, this entry |
+| Q3 | `accepted risk`: the unreviewed correction of the `StopUnconfirmed` refusal | User's words, this entry |
+
+End state: `ACCEPTED_RISK`. Nothing else is accepted: any new evidenced `BLOCKING` finding, and any further review the user authorizes, are outside this entry. PR 631 is not merged; merge goes only through `tools/merge-pull-request.ts` and only when the user asks.
