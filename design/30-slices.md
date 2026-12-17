@@ -912,6 +912,10 @@ Acceptance:
     (the one holding `Takes`), the next `--prepare`, `--show` or `--remove` completes the transfer,
     `--remove` through the earlier run gives `NotOwner`, the edits are still in the worktree and no
     attempt is used.
+  - S62.2d `--show`, `--prepare` and `--remove` called while `--again` is alive and holds
+    `prepare.lock` write nothing and give `Preparing` or `PrepareBusy`. After a takeover has
+    completed the transfer and an attempt is recorded in the new run, the original `--again`'s late
+    final write is refused by its re-read and the attempt record is unchanged.
   - S62.3 `--prepare` for work that has an open run for the same engine and mode returns
     `State: 'Open'` with that run, its engine, its mode and its attempts left, and makes nothing.
   - S62.3a `--prepare` for work with an open run for another engine, or with `--trial` against a
@@ -919,7 +923,7 @@ Acceptance:
     nothing and returns nothing from the other run.
   - S62.4 A run left open by a launcher that was killed has its attempt recorded as `Crashed`,
     counted, and the one that remains is allowed, but only after `settleRun` has shown that the
-    recorded process tree is gone and the worktree has been quiet for five seconds.
+    recorded attempt's findable processes are gone and the worktree has been quiet for five seconds.
   - S62.4a A launcher killed while its child and a grandchild keep running and keep writing: the
     next `--prepare` or `--attempt` ends them, lists processes again, finds none, then records
     `Crashed`. A process that cannot be ended gives `StopUnconfirmed` naming it and uses no
@@ -930,8 +934,10 @@ Acceptance:
     grandchild that stays silent for longer than five seconds and descends from the child is also
     ended before `Crashed` is recorded; quiet alone never frees the lane.
   - S62.4c A grandchild whose parent has exited and whose command line holds no token is not found,
-    so settling records `Crashed`; a text check shows the brief, the design, the contract invariant
-    and the failure mode each state that limit and none promises that no process exists.
+    so settling records `Crashed`; a text check shows the brief, the design (step 6 and the time-limit failure mode
+    included), the contract (the invariant and the `TimedOut` and `StopUnconfirmed` rows) and the
+    died-session failure mode each state that limit, and none promises that a whole tree, or that no
+    process, exists.
   - S62.5 A second attempt started while one runs is refused with `LaneBusy`. A lock whose launcher
     and child are both gone is taken over; one whose child is still there is not.
   - S62.6 `--close` records the result, the reviewer and the findings, and returns the engine line
@@ -948,8 +954,10 @@ Acceptance:
     both are recorded it is `Delivered` and a new `--prepare` starts a new run.
   - S62.6b `--show` on an accepted run whose session died after the commit, or after the pull
     request, and before `--delivered`, reports the commit and the pull request the branch and the
-    repository already hold, the commit only when it is newer than the latest attempt's `StartHead`
-    and has its `EndTree`, the pull request only when its head is that commit. A user commit on the
+    repository already hold, the commit only when it is reachable from the head, not from the latest attempt's
+    `StartHead`, and has its `EndTree`; the pull request only when its head is that commit or
+    descends from it. Where the user commits D after the delivery commit C and before `--show`, it
+    still reports C, and the session records it and commits nothing. A user commit on the
     branch before the last attempt, with the reviewed edits uncommitted, gives `Commit: null`: the
     session commits the edits, records that commit, and the earlier one is never recorded. Recording them and finishing the delivery makes no second commit and
     opens no second pull request, and each interruption point is covered by a test.

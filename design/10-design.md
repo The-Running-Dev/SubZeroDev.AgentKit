@@ -1227,7 +1227,7 @@ Code version is recorded, and a version with no pass starts no attempt.
    command. The launcher checks that the address answers, builds the launch plan, checks it, and
    starts Claude Code in the worktree.
 5. The model edits files and runs the listed checks. Anything else is refused without asking.
-6. The attempt ends when the process exits or the time limit ends its whole process tree. The
+6. The attempt ends when the process exits or the time limit ends every process the launcher can find (those that carry the attempt's token, are recorded for it or descend from one of those). The
    launcher records the outcome, the refused calls, and the files that differ from the worktree as
    this attempt found it. It then checks the branch's head. If a check moved it, the launcher puts
    the branch back at the head this attempt started from (the run's base only when nothing was
@@ -1240,7 +1240,7 @@ Code version is recorded, and a version with no pass starts no attempt.
    recorded as soon as they exist (`--delivered`); until both are, the run is accepted but not
    delivered. A session that starts again, or one that died between making the commit or the pull
    request and recording it, first reads `--show`, which reports what the branch and the repository's
-   pull requests already hold, and does only what is missing: it never repeats a commit that is there, and never opens a second pull request for the branch. A commit counts as this run's delivery only when it is newer than the last attempt's start head and its tree is the tree the reviewer was shown (`EndTree`), and a pull request only when its head is that commit. A commit that was on the branch before the attempt, a user's for one, is never taken for the delivery: the reviewed edits are then still in the worktree and the session commits them.
+   pull requests already hold, and does only what is missing: it never repeats a commit that is there, and never opens a second pull request for the branch. A commit counts as this run's delivery when it is reachable from the branch's head, is not reachable from the last attempt's start head, and its tree is the tree the reviewer was shown (`EndTree`); a later commit on the branch, a user's for one, does not hide it. A pull request counts only when its head is that commit or descends from it. A commit that was on the branch before the attempt, a user's for one, is never taken for the delivery: the reviewed edits are then still in the worktree and the session commits them.
 9. On failure the session makes the second attempt with the findings attached, in the same worktree.
    The findings are the failed criteria and the evidence for each, cut to fit the size limit. If
    that fails too, it closes the run as rejected and stops.
@@ -1290,7 +1290,7 @@ does not know.
 `EngineError`, kept apart from `NoChange` and failed checks, so that a protocol fault is never read
 as a weak model.
 
-**The time limit passes.** The whole process tree is ended and the outcome is `TimedOut`. Partial
+**The time limit passes.** Every process the launcher can find is ended, as when a crashed attempt is settled, and the outcome is `TimedOut`; a tokenless grandchild whose parent has exited is outside that, as above. Partial
 edits stay in the worktree for the second attempt. Whether a later attempt did anything is measured
 against the worktree as that attempt found it, never against the branch base, so a retry that leaves
 the first attempt's edits untouched is `NoChange`.
@@ -1348,9 +1348,7 @@ attempt, and no attempt starts from a run that is not `Open`.
 under `prepare.lock`: the new run is written first, `Preparing`, naming the worktree and holding
 `Takes`, the earlier run's identifier; the earlier run is then written `Superseded` with no
 worktree; the new run is last written `Open` with `Takes` cleared. While `Takes` is set the new run
-owns the path, whatever the earlier record says, so at no moment is there no owner or two. A
-prepare, a `--show` or a `--remove` that finds a run holding `Takes` completes the two remaining
-writes, which are the same whenever they are repeated, and uses no attempt.
+owns the path, whatever the earlier record says, so at no moment is there no owner or two. A prepare, a `--show` or a `--remove` that finds a run holding `Takes` first tries `prepare.lock` without waiting. Where a live launcher holds it, that launcher is still making the transfer: the call writes nothing, `--show` reports the run `Preparing`, and `--prepare` and `--remove` are refused as `PrepareBusy`. Where the lock is free or its holder is gone, the call takes it and completes the two remaining writes. Every write of the transfer, the original's last one included, re-reads both records under the lock and writes only if they are still as that writer expects them (the new run `Preparing` with `Takes`, the earlier run not yet `Superseded`); a writer that finds the new run already `Open` or further on writes nothing, so a late write never replaces a record an attempt has since changed. A transfer completed this way uses no attempt.
 
 **Credentials outside the environment.** Git's credential helper is cleared for the process, so a
 check cannot push by accident. Code that sets out to use the Windows credential store still can.
@@ -1359,7 +1357,7 @@ check cannot push by accident. Code that sets out to use the Windows credential 
 
 One attempt runs at a time on the machine, held by a lock file that names the launcher and the
 process it started, each with its start time so that a reused process id is not taken for it. A lock
-is taken over only after the settling above has found and ended the process tree. Preparing a run is
+is taken over only after the settling above has found and ended the processes it can find. Preparing a run is
 serialised by its own short lock, so two prepares for one work never act on each other's half-made
 worktree, and an attempt in the lane does not hold up a prepare for other work. The worktree keeps the
 attempt apart from the user's checkout and from other sessions. The stored choice belongs to the

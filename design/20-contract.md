@@ -1142,7 +1142,9 @@ export function proveIsolation(home: string, claude: string): Promise<{ Version:
   *  mode. Undelivered: accepted and not fully delivered, returned only to a request for the same
  *  engine and mode; a trial is never Undelivered. With again it writes the new run first (naming the
  *  worktree, Takes set), then marks the earlier run Superseded, then clears Takes; a call that finds
- *  Takes set completes the remaining writes. A dead prepare is settled by its token before its
+ *  Takes set takes prepare.lock without waiting and completes the remaining writes only when it is
+ *  free or its holder is gone; each write re-reads both records and writes only if they are as the
+ *  writer expects. A dead prepare is settled by its token before its
  *  worktree is touched. Throws OpenRunMismatch, PrepareBusy,
  *  AttemptsSpent, WorktreeDirty. */
 export function openRun(home: string, record: RunRecord, again: boolean): { State: 'Prepared' | 'Open' | 'Undelivered'; Run: RunRecord };
@@ -1184,9 +1186,12 @@ export function startStandIn(steps: StandInStep[]): Promise<{
 //   --delivered <run> [--commit <sha>] [--pull-request <n>]  → { State: 'Pending' | 'Delivered' }
 //       Records what exists, each as soon as it does; Delivered once both are recorded.
 //   --show <run>                    → the engine record, with SessionMayRun and, for an accepted
-//       run, what the branch and the repository's pull requests already hold (Commit, PullRequest). Commit
-//       is the branch's head only when it is newer than the latest attempt's StartHead and its tree
-//       is that attempt's EndTree, else null; PullRequest only when its head is that commit
+//       run, what the branch and the repository's pull requests already hold (Commit, PullRequest). A
+//       run holding Takes whose prepare.lock has a live holder is reported Preparing and nothing is
+//       written. Commit
+//       is the first commit reachable from the branch's head and not from the latest attempt's
+//       StartHead whose tree is that attempt's EndTree, else null, so a later commit does not hide
+//       it; PullRequest only when its head is that commit or descends from it
 //   --remove <run> [--discard]      → { State: 'Removed' }; a Superseded run is refused as NotOwner
 // A refusal prints { State: 'Refused', Code, Message }.
 // Exit 0; 1 for Failed or Refused; 2 on a bad argument.
@@ -1266,7 +1271,7 @@ Attempt outcomes. All but `Finished` are failed attempts, and all count.
 | `NoChange` | It ended normally and the worktree's content equals that attempt's `StartSnapshot`. Edits kept from the earlier attempt are part of the snapshot, so they do not count as a change | Second attempt |
 | `Unreachable` | The address did not answer within ten seconds, or answered with a redirect | Second attempt, without findings |
 | `EngineError` | The engine answered with an error or an unreadable reply | Second attempt, with the error (scrubbed) |
-| `TimedOut` | The limit passed and the process tree was ended | Second attempt |
+| `TimedOut` | The limit passed and every process the launcher can find was ended | Second attempt |
 | `HeadMoved` | The branch's head or the worktree's checked-out branch changed. The launcher resets the head to the attempt's `StartHead`, deleting any ref the check made, and keeps the written files as uncommitted changes | Second attempt is refused; the run is rejected |
 | `Crashed` | The process died, or the launcher did, and `settleRun` showed nothing of it is left | Second attempt |
 
@@ -1288,7 +1293,7 @@ Refusals. None uses an attempt.
 | `PrepareBusy` | The run is being prepared by a launcher that is alive | Wait for it, then retry |
 | `NotOwner` | `--remove` on a `Superseded` run, or on a run whose worktree another run owns | Remove through the owning run |
 | `ReviewStale` | `--reviewed` names a snapshot that is not the latest attempt's `EndSnapshot` | Read the diff of the latest attempt |
-| `StopUnconfirmed` | A recorded attempt's process tree could not be shown to be gone (names the process) | Report; stop. No attempt is used |
+| `StopUnconfirmed` | A process of a recorded attempt that the launcher found could not be ended (names the process) | Report; stop. No attempt is used |
 | `OpenRunMismatch` | The work has an open run for another engine or run mode (names the run) | Continue that run, or remove it, then retry |
 | `NotOpen` | `--attempt` on a run that is `Preparing`, `Accepted`, `Rejected` or `Superseded` | A defect; stop |
 | `InputTooLarge` | The task exceeds three quarters of the size limit for `contextTokens`, or the findings exceed the last quarter (gives both sizes) | Cut the findings to the failed criteria; a task is the user's to split, so a task that was admitted always leaves room for findings |
@@ -1304,7 +1309,7 @@ worktree is made, and the earlier run's `Worktree` becomes null so that only the
 it. The transfer is three writes in a fixed order: the new run first, `Preparing`, naming the path and
 holding `Takes`; then the earlier run, `Superseded` with no worktree; then the new run `Open` with
 `Takes` cleared. While `Takes` is set the new run owns the path, and `--remove` through any other run
-is `NotOwner`; any call that finds `Takes` set completes the remaining writes, which repeat safely. If the worktree was removed with `--discard`, the new run starts from `Base`.
+is `NotOwner`; a call that finds `Takes` set takes `prepare.lock` without waiting and completes the remaining writes only when it is free or its holder is gone; with a live holder it writes nothing and reports the run `Preparing` (`--prepare` and `--remove` give `PrepareBusy`). Each write re-reads both records and writes only if they are as that writer expects, so a late write never replaces a record that has moved on. If the worktree was removed with `--discard`, the new run starts from `Base`.
 
 ### Changes to earlier sections
 
