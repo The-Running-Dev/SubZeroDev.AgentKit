@@ -340,7 +340,9 @@ function endPrepareProcesses(record: RunRecord, api: ProcessApi): void {
 }
 
 const worktreeMatches = (record: RunRecord) => record.Worktree !== null && existsSync(join(record.Worktree, '.git')) && gitOut(record.Worktree, ['symbolic-ref', '-q', 'HEAD']) === `refs/heads/${record.Branch}`;
-const pathKey = (p: string) => process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p);
+// git reports real paths (macOS /var is /private/var), so a path is compared by where it really is, falling back to its spelling when it is not there.
+const realKey = (p: string) => { try { return realpathSync.native(p); } catch { return resolve(p); } };
+const pathKey = (p: string) => process.platform === 'win32' ? realKey(p).toLowerCase() : realKey(p);
 export const sameRepository = (a: string, b: string) => pathKey(a) === pathKey(b);
 
 /** The path of the checkout that has the branch checked out, if any. */
@@ -445,7 +447,9 @@ export function openRun(home: string, repoRoot: string, request: Request, engine
     const taking = live.find(r => r.Takes !== null);
     if (taking) {
       finishTransfer(home, taking, deps, api);
-      return { State: 'Prepared', Run: readRun(home, taking.Run) as RunRecord };
+      const finished = readRun(home, taking.Run) as RunRecord;
+      if (finished.State !== 'Open') throw new Refusal('PrepareBusy', `Run ${taking.Previous ?? taking.Takes} could not be handed over to ${finished.Run}, which is ${finished.State}; the earlier run still owns its worktree.`);
+      return { State: 'Prepared', Run: finished };
     }
     const open = live.find(r => r.State === 'Open');
     if (open && (attemptsLeft(open) > 0 || !deps.Again)) {

@@ -250,6 +250,20 @@ test('S62.8c --prepare settles an attempt a killed launcher left running before 
   } finally { await s.Done(); }
 });
 
+test('S62.8d a handover that cannot finish because the earlier run was closed meanwhile is PrepareBusy, never Prepared for a run that is still Preparing', async () => {
+  const r = await rig();
+  try {
+    const p = spent(r);
+    assert.throws(() => openRun(r.Home, r.Repo, r.Request, engineOf(r), false, { Api: r.Deps.Api, Again: true, OnStep: killedAt('Taking') }), /killed at/);
+    const last = recordOf(r, p.Run).Attempts[1];
+    reviewRun(r.Home, p.Run, 'm', last.EndSnapshot as string);
+    closeRun(r.Home, p.Run, 'accepted', 'm', 'ok');
+    const error = await refused(() => again(r), 'PrepareBusy');
+    assert.ok(error.message.includes('Preparing'), error.message);
+    assert.equal(recordOf(r, p.Run).State, 'Accepted');
+  } finally { await r.Done(); }
+});
+
 // ---- S62.2c, 2d, 2e the three writes --------------------------------------------------------------------
 const killedAt = (step: TransferStep) => (s: TransferStep) => { if (s === step) throw new Error(`killed at ${step}`); };
 
