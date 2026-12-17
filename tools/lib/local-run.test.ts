@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { otherCheckouts, refsOf, restoreHead } from './local-run.ts';
+import { listProcesses, otherCheckouts, refsOf, restoreHead } from './local-run.ts';
 import type { Attempt, RunRecord } from './local-run.ts';
 
 const git = (cwd: string, ...args: string[]) =>
@@ -49,4 +49,16 @@ test('S61.11a undoing a moved head leaves another checkout\'s branch, the user\'
   assert.ok(after['refs/remotes/origin/main'], 'a remote ref stays');
   assert.equal(after['refs/tags/made-by-check'], undefined, 'a tag a check made is removed');
   assert.deepEqual([...otherCheckouts(worktree)].sort(), ['refs/heads/main', 'refs/heads/work/w2']);
+});
+
+test('S61.1 the process list on Linux and macOS reads pid, parent, start and command, and leaves out a process that has ended and only waits to be collected', () => {
+  const ps = [
+    '  101     1 Ss   Thu Dec 17 22:00:01 2026 /usr/bin/node a.js agentkit.prepare=abc',
+    '  102   101 Z+   Thu Dec 17 22:00:02 2026 [node] <defunct>',
+    '  103   101 S    Thu Dec 17 22:00:03 2026 git worktree add x',
+  ].join('\n');
+  const seen: string[][] = [];
+  const list = listProcesses((command, args) => { seen.push([command, ...args]); return { code: 0, stdout: ps, stderr: '', found: true }; }, 'linux');
+  assert.deepEqual(list.map(p => [p.Pid, p.Ppid, p.Command]), [[101, 1, '/usr/bin/node a.js agentkit.prepare=abc'], [103, 101, 'git worktree add x']]);
+  assert.deepEqual(seen[0].slice(0, 2), ['ps', '-eo']);
 });

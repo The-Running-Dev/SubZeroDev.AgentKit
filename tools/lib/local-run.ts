@@ -69,12 +69,13 @@ export function listProcesses(runner: Runner = run, platform = process.platform)
     const parsed = JSON.parse(result.stdout || '[]') as { P: number; Q: number; S: string; C: string | null } | { P: number; Q: number; S: string; C: string | null }[];
     return (Array.isArray(parsed) ? parsed : [parsed]).map(p => ({ Pid: p.P, Ppid: p.Q, Started: normalDate(p.S), Command: p.C ?? '' }));
   }
-  const result = runner('ps', ['-eo', 'pid=,ppid=,lstart=,args='], { timeout: 60000 });
+  const result = runner('ps', ['-eo', 'pid=,ppid=,stat=,lstart=,args='], { timeout: 60000 });
   if (result.code !== 0) throw new Error(`Could not list processes: ${result.stderr || result.stdout}`);
   const out: Proc[] = [];
   for (const line of result.stdout.split('\n')) {
-    const m = /^\s*(\d+)\s+(\d+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s+(.*)$/.exec(line);
-    if (m) out.push({ Pid: Number(m[1]), Ppid: Number(m[2]), Started: normalDate(m[3]), Command: m[4] });
+    const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s+(.*)$/.exec(line);
+    // A zombie has ended and only waits for its parent to collect it, so it is not listed.
+    if (m && !m[3].startsWith('Z')) out.push({ Pid: Number(m[1]), Ppid: Number(m[2]), Started: normalDate(m[4]), Command: m[5] });
   }
   return out;
 }

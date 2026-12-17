@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { readdirSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { prepare } from '../invoke-local-implementer.ts';
 import type { Deps } from '../invoke-local-implementer.ts';
 import { startStandIn } from './stand-in-engine.ts';
@@ -41,6 +41,6 @@ export async function rig(steps: StandInStep[] = [], engine: Record<string, unkn
 }
 export const prepared = (r: Rig, trial = false) => prepare(r.Deps, r.Repo, 'local1', r.Request, trial);
 export const recordOf = (r: Rig, id: string) => readRun(r.Home, id) as RunRecord;
-export const filesUnder = (folder: string): string[] =>
+export const filesUnder = (folder: string): string[] => !existsSync(folder) ? [] :
   readdirSync(folder, { withFileTypes: true, recursive: true }).filter(e => e.isFile()).map(e => join(e.parentPath, e.name));
 export const bodyText = (r: Rig) => JSON.stringify(r.Engine.Requests.map(q => q.Body));
