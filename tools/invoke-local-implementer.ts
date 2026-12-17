@@ -13,18 +13,26 @@ import type { Claude, Proof } from './lib/local-launch.ts';
 import {
   attemptsLeft, endAttempt, gitIn, headOf, isAlive, logFile, openRun, readRun, refsOf, runFolderOf, saveRun, selfIdentity,
   settleRun, sha256, snapshotFiles, snapshotHash, systemProcesses, takeLane, token, tokenCarriers, updateLane, writeStartFiles,
-  releaseLane,
+  releaseLane, wt, closeRun, recordDelivery, removeRun, reviewRun, showRun, engineLineOf,
 } from './lib/local-run.ts';
 import type { Attempt, Outcome, ProcessApi, Request, RunRecord } from './lib/local-run.ts';
 import type { Runner } from './lib/process.ts';
 
 // One confined attempt by a local engine, with a record (design/10-design.md, round 2026-12-17).
-//   --prepare --engine <name> --request-file <path> [--trial] [--repo-root .]
-//   --attempt <run>
+//   --prepare --engine <name> --request-file <path> [--trial] [--again] [--repo-root .]
+//   --attempt <run> [--findings-file <path>]
+//   --reviewed <run> --reviewer <model> --snapshot <hash>
+//   --close <run> --result accepted|rejected --reviewer <model> [--findings-file <path>]
+//   --delivered <run> [--commit <sha>] [--pull-request <n>]
+//   --show <run>
+//   --remove <run> [--discard]
 // Prints one JSON object. Exit 0; 1 for a Failed attempt or a refusal; 2 for a bad argument.
 export const options = {
   prepare: { type: 'boolean' }, attempt: { type: 'string' }, engine: { type: 'string' }, 'request-file': { type: 'string' },
-  trial: { type: 'boolean' }, 'repo-root': { type: 'string' },
+  trial: { type: 'boolean' }, 'repo-root': { type: 'string' }, again: { type: 'boolean' }, 'findings-file': { type: 'string' },
+  reviewed: { type: 'string' }, reviewer: { type: 'string' }, snapshot: { type: 'string' }, close: { type: 'string' },
+  result: { type: 'string' }, delivered: { type: 'string' }, commit: { type: 'string' }, 'pull-request': { type: 'string' },
+  show: { type: 'string' }, remove: { type: 'string' }, discard: { type: 'boolean' },
 } as const;
 
 export interface Deps {
@@ -59,7 +67,7 @@ export function readRequest(path: string): Request {
   return { Work: text('Work'), Branch: text('Branch'), Base: text('Base'), Task: text('Task'), Checks: checks as string[] };
 }
 
-export function prepare(deps: Deps, repoRoot: string, engineName: string, request: Request, trial: boolean) {
+export function prepare(deps: Deps, repoRoot: string, engineName: string, request: Request, trial: boolean, again = false) {
   const { Engine } = engineFor(deps.Home, engineName, trial, deps.Runner);
   for (const check of request.Checks) {
     if (badCheck(check)) throw new Refusal('BadCheck', `The check ${JSON.stringify(check)} is empty or holds '*', a line break or one of ; & | < > \` $( — a check is one plain command line.`);
@@ -67,9 +75,13 @@ export function prepare(deps: Deps, repoRoot: string, engineName: string, reques
   const bytes = Buffer.byteLength(request.Task);
   const limit = inputLimits(Engine).Task;
   if (bytes > limit) throw new Refusal('InputTooLarge', `The task is ${bytes} bytes; the engine's context allows ${limit} for a task (about three quarters of ${Engine.ContextTokens} tokens at four bytes each).`);
-  const opened = openRun(deps.Home, repoRoot, request, Engine, trial, { Api: deps.Api, Runner: deps.Runner });
+  const opened = openRun(deps.Home, repoRoot, request, Engine, trial, { Api: deps.Api, Runner: deps.Runner, Again: again });
   const run = opened.Run;
-  return { State: opened.State, Run: run.Run, Worktree: run.Worktree, Branch: run.Branch, AttemptsLeft: attemptsLeft(run) };
+  const shared = { Run: run.Run, Engine: run.Engine, Mode: run.Trial ? 'Trial' : 'Standard' };
+  const where = { Worktree: wt(run), Branch: run.Branch, AttemptsLeft: attemptsLeft(run) };
+  return opened.State === 'Undelivered'
+    ? { State: opened.State, ...shared, ...where, Commit: run.Commit, PullRequest: run.PullRequest, Delivery: run.Delivery }
+    : { State: opened.State, ...shared, ...where };
 }
 
 // ---- The attempt ------------------------------------------------------------------------------
@@ -79,6 +91,7 @@ const describe = (input: unknown): string => {
   for (const name of ['command', 'file_path', 'path', 'pattern']) if (typeof o[name] === 'string') return o[name] as string;
   return JSON.stringify(input);
 };
+const FINDINGS_HEADING = '\n\n## Findings from the review of your earlier attempt\n\n';
 const clip = (text: string, n = 500) => text.length > n ? `${text.slice(0, n)}…` : text;
 
 function findClaude(deps: Deps): Claude {
@@ -87,18 +100,26 @@ function findClaude(deps: Deps): Claude {
   return claude;
 }
 
-export async function attempt(deps: Deps, runId: string) {
+export async function attempt(deps: Deps, runId: string, findingsFile: string | null = null) {
   const { Home: home } = deps;
   const api = deps.Api ?? systemProcesses;
   const record = readRun(home, runId);
   if (!record) throw new Refusal('NotOpen', `There is no run '${runId}'.`);
   if (record.State !== 'Open') throw new Refusal('NotOpen', `Run ${runId} is ${record.State}, not Open; it takes no attempt.`);
+  const findings = findingsFile === null ? null : readFileSync(findingsFile, 'utf8');
+  if (findings !== null && !findings.trim()) throw new Refusal('NotOpen', 'The findings file is empty; give the criteria the earlier attempt failed.');
   if (record.Attempts.some(a => a.Outcome === 'Running')) {
     await settleRun(home, record, { Api: api, QuietMs: deps.QuietMs, Sleep: deps.Sleep });
   }
   if (attemptsLeft(record) === 0) throw new Refusal('AttemptsSpent', `Run ${runId} has used its ${record.Trial ? 'one attempt' : 'two attempts'}.`);
 
   const { Engine, KeyPath } = engineFor(home, record.Engine, record.Trial, deps.Runner);
+  const limits = inputLimits(Engine);
+  const taskBytes = Buffer.byteLength(readFileSync(join(runFolderOf(home, record.Run), 'task.md'), 'utf8'));
+  const findingsBytes = findings === null ? 0 : Buffer.byteLength(findings);
+  if (taskBytes > limits.Task || findingsBytes > limits.Findings) {
+    throw new Refusal('InputTooLarge', `The task is ${taskBytes} bytes and the findings ${findingsBytes}; the engine's context allows ${limits.Task} for a task and ${limits.Findings} for findings (${Engine.ContextTokens} tokens at four bytes each, three quarters and one quarter).`);
+  }
   const claude = findClaude(deps);
   const managed = (deps.ManagedPaths ?? managedSettingsPaths()).filter(p => { try { readFileSync(p); return true; } catch { return false; } });
   if (managed.length) throw new Refusal('ManagedSettings', `Managed settings exist on this machine (${managed.join(', ')}) and would override the launch settings.`);
@@ -110,17 +131,18 @@ export async function attempt(deps: Deps, runId: string) {
 
   const folder = runFolderOf(home, record.Run);
   const taskText = readFileSync(join(folder, 'task.md'), 'utf8');
-  const inputBytes = Buffer.byteLength(taskText);
+  const input = findings === null ? taskText : `${taskText}${FINDINGS_HEADING}${findings}`;
+  const inputBytes = Buffer.byteLength(input);
   for (const dir of ['home', 'config']) mkdirSync(join(folder, dir), { recursive: true });
-  const autoCrlf = gitIn(record.Worktree, ['config', '--get', 'core.autocrlf'], deps.Runner);
+  const autoCrlf = gitIn(wt(record), ['config', '--get', 'core.autocrlf'], deps.Runner);
   const key = KeyPath ? readFileSync(KeyPath, 'utf8').trim() : null;
   const number = record.Attempts.length + 1;
   const attemptToken = token('agentkit-attempt');
   const plan = planLaunch({
-    Claude: claude, Engine, KeyPath, RunFolder: folder, Worktree: record.Worktree, Checks: record.Checks,
+    Claude: claude, Engine, KeyPath, RunFolder: folder, Worktree: wt(record), Checks: record.Checks,
     AutoCrlf: autoCrlf.code === 0 && autoCrlf.stdout.trim() ? autoCrlf.stdout.trim() : null, CallerEnv: deps.Env, Token: attemptToken,
   });
-  checkLaunch(plan, Engine, folder, inputBytes);
+  checkLaunch(plan, Engine, folder, taskBytes);
 
   const self = selfIdentity(api);
   const holder = { Run: record.Run, Attempt: number, LauncherPid: self.Pid, LauncherStarted: self.Started, ChildPid: null, ChildStarted: null };
@@ -131,16 +153,17 @@ export async function attempt(deps: Deps, runId: string) {
     throw new Refusal('LaneBusy', `Run ${runId} changed while this attempt waited for the lane; read it again.`);
   }
   const startedMs = Date.now();
-  const startHead = headOf(record.Worktree);
-  const startFiles = snapshotFiles(record.Worktree);
-  const refsBefore = refsOf(record.Worktree);
+  const startHead = headOf(wt(record));
+  const startFiles = snapshotFiles(wt(record));
+  const refsBefore = refsOf(wt(record));
   const entry: Attempt = {
     Number: number, StartedAt: new Date(startedMs).toISOString(), Token: attemptToken, LauncherPid: self.Pid, LauncherStarted: self.Started,
     ChildPid: null, ChildStarted: null, StartHead: startHead, StartSnapshot: snapshotHash(number, startHead, startFiles),
-    EndSnapshot: null, EndTree: null, InputBytes: inputBytes, TaskSha256: sha256(taskText), FindingsSha256: null,
+    EndSnapshot: null, EndTree: null, InputBytes: inputBytes, TaskSha256: sha256(taskText), FindingsSha256: findings === null ? null : sha256(findings),
     Seconds: null, Outcome: 'Running', ReportedModel: null, Turns: null, InputTokens: null, OutputTokens: null,
     ChangedFiles: [], Refused: [], Detail: '',
   };
+  record.DiffReviewedAt = null; record.ReviewedSnapshot = null;
   record.ClaudeVersion = claude.Version;
   record.Variables = Object.keys(plan.Env);
   record.Attempts.push(entry);
@@ -204,7 +227,7 @@ export async function attempt(deps: Deps, runId: string) {
     child.on('error', () => end(null));
     child.on('close', code => { if (buffer) handle(buffer); end(code); });
     child.stdin.on('error', () => undefined);
-    child.stdin.end(taskText);
+    child.stdin.end(input);
     if (child.pid) {
       entry.ChildPid = child.pid;
       try { entry.ChildStarted = api.List().find(p => p.Pid === child.pid)?.Started ?? null; } catch { entry.ChildStarted = null; }
@@ -240,25 +263,87 @@ export async function attempt(deps: Deps, runId: string) {
   return finish('Finished', '');
 }
 
+// ---- The other modes ----------------------------------------------------------------------------
+export function reviewed(deps: Deps, runId: string, reviewer: string, snapshot: string) {
+  const record = reviewRun(deps.Home, runId, reviewer, snapshot);
+  return { State: 'Reviewed', Run: record.Run, ReviewedSnapshot: record.ReviewedSnapshot };
+}
+export async function close(deps: Deps, runId: string, result: 'accepted' | 'rejected', reviewer: string, findingsFile: string | null) {
+  const record = readRun(deps.Home, runId);
+  if (record?.Attempts.some(a => a.Outcome === 'Running')) await settleRun(deps.Home, record, { Api: deps.Api, QuietMs: deps.QuietMs, Sleep: deps.Sleep });
+  const findings = findingsFile === null ? '' : readFileSync(findingsFile, 'utf8');
+  const closed = closeRun(deps.Home, runId, result, reviewer, findings);
+  return { State: 'Closed', Run: closed.Run.Run, Result: result, Delivery: closed.Run.Delivery, EngineLine: closed.EngineLine };
+}
+export function delivered(deps: Deps, runId: string, commit: string | null, pullRequest: string | null) {
+  const record = recordDelivery(deps.Home, runId, commit, pullRequest);
+  return { State: record.Delivery, Run: record.Run, Commit: record.Commit, PullRequest: record.PullRequest };
+}
+export function show(deps: Deps, runId: string) {
+  const shown = showRun(deps.Home, runId, { Api: deps.Api, Runner: deps.Runner });
+  const r = shown.Record;
+  return {
+    State: shown.State, Run: r.Run, Engine: r.Engine, Model: r.Model, Mode: r.Trial ? 'Trial' : 'Standard', Work: r.Work, Branch: r.Branch,
+    Worktree: r.Worktree, Previous: r.Previous, Takes: r.Takes, AttemptsLeft: attemptsLeft(r), Attempts: r.Attempts,
+    DiffReviewedAt: r.DiffReviewedAt, ReviewedSnapshot: r.ReviewedSnapshot, Review: r.Review, Delivery: r.Delivery,
+    SessionMayRun: shown.SessionMayRun, Commit: shown.Commit, PullRequest: shown.PullRequest,
+    EngineLine: r.State === 'Accepted' ? engineLineOf(deps.Home, r) : null,
+  };
+}
+export function remove(deps: Deps, runId: string, discard: boolean) {
+  const record = removeRun(deps.Home, runId, discard, { Api: deps.Api, Runner: deps.Runner });
+  return { State: 'Removed', Run: record.Run };
+}
+
 // ---- Entry point ------------------------------------------------------------------------------
+const MODES = ['prepare', 'attempt', 'reviewed', 'close', 'delivered', 'show', 'remove'] as const;
+const ALLOWED: Record<(typeof MODES)[number], string[]> = {
+  prepare: ['engine', 'request-file', 'trial', 'again', 'repo-root'], attempt: ['findings-file'], reviewed: ['reviewer', 'snapshot'],
+  close: ['result', 'reviewer', 'findings-file'], delivered: ['commit', 'pull-request'], show: [], remove: ['discard'],
+};
+const bad = (Message: string) => ({ Output: { State: 'Error', Message }, Code: 2 });
+
 export async function cli(args: string[], env = process.env): Promise<{ Output: object; Code: number }> {
   let values;
   try { values = parseOptions(options, args); }
-  catch (error) { return { Output: { State: 'Error', Message: (error as Error).message }, Code: 2 }; }
-  const modes = [values.prepare ? 1 : 0, values.attempt !== undefined ? 1 : 0].reduce((a, b) => a + b, 0);
-  if (modes !== 1) return { Output: { State: 'Error', Message: 'Give exactly one of --prepare or --attempt <run>.' }, Code: 2 };
-  if (values.prepare && (!values.engine?.trim() || !values['request-file']?.trim())) return { Output: { State: 'Error', Message: '--prepare needs --engine and --request-file.' }, Code: 2 };
-  if (values.attempt !== undefined && (!values.attempt.trim() || values.engine || values['request-file'] || values.trial)) return { Output: { State: 'Error', Message: '--attempt takes only a run name.' }, Code: 2 };
+  catch (error) { return bad((error as Error).message); }
+  const given = MODES.filter(m => values[m] !== undefined && values[m] !== false);
+  if (given.length !== 1) return bad('Give exactly one of --prepare, --attempt <run>, --reviewed <run>, --close <run>, --delivered <run>, --show <run> or --remove <run>.');
+  const mode = given[0];
+  const valueFlags = Object.keys(options).filter(k => !(MODES as readonly string[]).includes(k));
+  for (const flag of valueFlags) {
+    if ((values as Record<string, unknown>)[flag] !== undefined && (values as Record<string, unknown>)[flag] !== false && !ALLOWED[mode].includes(flag)) return bad(`--${mode} does not take --${flag}.`);
+  }
+  const named = mode === 'prepare' ? null : String((values as Record<string, unknown>)[mode] ?? '').trim();
+  if (mode !== 'prepare' && !named) return bad(`--${mode} needs a run name.`);
+  const need = (flag: string) => String((values as Record<string, unknown>)[flag] ?? '').trim();
+  if (mode === 'prepare' && (!need('engine') || !need('request-file'))) return bad('--prepare needs --engine and --request-file.');
+  if (mode === 'reviewed' && (!need('reviewer') || !need('snapshot'))) return bad('--reviewed needs --reviewer and --snapshot.');
+  if (mode === 'close') {
+    if (!need('reviewer')) return bad('--close needs --reviewer.');
+    if (need('result') !== 'accepted' && need('result') !== 'rejected') return bad('--close needs --result accepted or --result rejected.');
+  }
+  if (mode === 'delivered' && !need('commit') && !need('pull-request')) return bad('--delivered needs --commit, --pull-request or both.');
+  if (values['findings-file'] !== undefined && !need('findings-file')) return bad('--findings-file needs a path.');
   const deps: Deps = { Home: defaultHome(env), Env: env };
   try {
-    if (values.prepare) {
-      let request: Request;
-      try { request = readRequest(resolve(values['request-file']!)); }
-      catch (error) { return { Output: { State: 'Error', Message: (error as Error).message }, Code: 2 }; }
-      return { Output: prepare(deps, resolve(values['repo-root'] ?? '.'), values.engine!.trim(), request, !!values.trial), Code: 0 };
+    switch (mode) {
+      case 'prepare': {
+        let request: Request;
+        try { request = readRequest(resolve(need('request-file'))); }
+        catch (error) { return bad((error as Error).message); }
+        return { Output: prepare(deps, resolve(values['repo-root'] ?? '.'), need('engine'), request, !!values.trial, !!values.again), Code: 0 };
+      }
+      case 'attempt': {
+        const result = await attempt(deps, named!, values['findings-file'] === undefined ? null : resolve(need('findings-file')));
+        return { Output: result, Code: result.State === 'Finished' ? 0 : 1 };
+      }
+      case 'reviewed': return { Output: reviewed(deps, named!, need('reviewer'), need('snapshot')), Code: 0 };
+      case 'close': return { Output: await close(deps, named!, need('result') as 'accepted' | 'rejected', need('reviewer'), values['findings-file'] === undefined ? null : resolve(need('findings-file'))), Code: 0 };
+      case 'delivered': return { Output: delivered(deps, named!, need('commit') || null, need('pull-request') || null), Code: 0 };
+      case 'show': return { Output: show(deps, named!), Code: 0 };
+      case 'remove': return { Output: remove(deps, named!, !!values.discard), Code: 0 };
     }
-    const result = await attempt(deps, values.attempt!.trim());
-    return { Output: result, Code: result.State === 'Finished' ? 0 : 1 };
   } catch (error) {
     if (error instanceof Refusal) return { Output: { State: 'Refused', Code: error.Code, Message: error.message }, Code: 1 };
     return { Output: { State: 'Error', Message: (error as Error).message }, Code: 1 };

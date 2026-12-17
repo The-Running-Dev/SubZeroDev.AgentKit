@@ -15,6 +15,20 @@ node tools/invoke-local-implementer.ts --attempt <run>
 
 The attempt ends `Finished` (files changed), or `Failed` with one of `NoChange`, `TimedOut`, `EngineError`, `Unreachable` or `HeadMoved`. `EngineError` and `Unreachable` are reported at the client's first retry rather than after its backoff. A key, if the engine has one, is passed through the client's key helper and replaced with `[key]` in everything written down.
 
+## One more try, then stop
+
+Each run allows two attempts (one for a `--trial`). Review what the first attempt wrote, then give the engine the findings:
+
+```powershell
+node tools/invoke-local-implementer.ts --attempt <run> --findings-file findings.md
+node tools/invoke-local-implementer.ts --show <run>
+node tools/invoke-local-implementer.ts --reviewed <run> --reviewer opus --snapshot <EndSnapshot>
+node tools/invoke-local-implementer.ts --close <run> --result accepted --reviewer opus
+node tools/invoke-local-implementer.ts --delivered <run> --commit <sha> --pull-request <n>
+```
+
+The findings follow the task on the engine's input. A task over three quarters of the engine's context, or findings over one quarter, are refused with `InputTooLarge` and both sizes. A third attempt is `AttemptsSpent`. `--prepare ... --again` moves the same worktree, with its edits, to a new run with a fresh allowance; the earlier run becomes `Superseded` and no longer owns it. `--prepare` for work that has an open run returns it; for an accepted run not yet delivered it returns `Undelivered`. `--close` accepts only a run whose latest snapshot was named in `--reviewed`. `--show` reports a run, and the delivery commit and pull request the branch already holds. `--remove` takes the worktree away (`--discard` when it holds uncommitted changes); the record and logs stay. A launcher that was killed is settled by the next command: its processes are ended and the attempt is recorded as `Crashed`.
+
 ## The request
 
 ```json

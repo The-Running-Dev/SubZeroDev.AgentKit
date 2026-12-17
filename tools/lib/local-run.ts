@@ -22,12 +22,17 @@ export interface Attempt {
 export interface RunRecord {
   Run: string; State: 'Preparing' | 'Open' | 'Accepted' | 'Rejected' | 'Superseded'; Trial: boolean; Engine: string;
   Address: string; Model: string; ClaudeVersion: string | null; Repository: string; Work: string; Branch: string; Base: string;
-  Worktree: string; PreparePid: number | null; PrepareStarted: string | null; PrepareToken: string | null;
-  Takes: number; Previous: string | null; Variables: string[]; DiffReviewedAt: string | null; ReviewedSnapshot: string | null;
+  Worktree: string | null; PreparePid: number | null; PrepareStarted: string | null; PrepareToken: string | null;
+  Takes: string | null; Previous: string | null; Variables: string[]; DiffReviewedAt: string | null; ReviewedSnapshot: string | null;
   Review: { Result: string; Reviewer: string; Findings: string; ClosedAt: string } | null;
   Delivery: 'None' | 'Pending' | 'Delivered'; Commit: string | null; PullRequest: string | null;
   Checks: string[]; Attempts: Attempt[];
 }
+/** The run's worktree; a Superseded run has none. */
+export const wt = (r: RunRecord): string => {
+  if (r.Worktree === null) throw new Refusal('NotOwner', `Run ${r.Run} has no worktree.`);
+  return r.Worktree;
+};
 export interface Request { Work: string; Branch: string; Base: string; Task: string; Checks: string[] }
 
 export const runsDir = (home: string) => join(stateDir(home), 'local-runs');
@@ -216,7 +221,7 @@ const ownedRefs = (worktree: string): Record<string, string> => {
 
 /** Puts the run's branch back at the attempt's start head and removes any ref a check made. The written files stay as changes. */
 export function restoreHead(run_: RunRecord, attempt: Attempt, refsBefore: Record<string, string>): void {
-  const w = run_.Worktree;
+  const w = wt(run_);
   gitIn(w, ['symbolic-ref', 'HEAD', `refs/heads/${run_.Branch}`]);
   for (const [name, id] of Object.entries(ownedRefs(w))) {
     if (!(name in refsBefore)) gitIn(w, ['update-ref', '-d', name]);
@@ -226,7 +231,7 @@ export function restoreHead(run_: RunRecord, attempt: Attempt, refsBefore: Recor
   gitIn(w, ['reset', '--mixed', '-q']);
 }
 export function headMoved(run_: RunRecord, attempt: Attempt): boolean {
-  const w = run_.Worktree;
+  const w = wt(run_);
   return headOf(w) !== attempt.StartHead || gitOut(w, ['symbolic-ref', '-q', 'HEAD']) !== `refs/heads/${run_.Branch}`;
 }
 
@@ -246,16 +251,16 @@ export function endAttempt(home: string, record: RunRecord, attempt: Attempt, ou
     if (result === 'Finished' || result === 'NoChange') result = 'HeadMoved';
     if (result === 'HeadMoved') detail = detail || 'A command left the branch at another commit; the branch was put back and the written files kept as changes.';
   } else {
-    const after = ownedRefs(record.Worktree);
+    const after = ownedRefs(wt(record));
     for (const [name, id] of Object.entries(after)) {
       if (!(name in refsBefore) && result === 'Finished') { result = 'HeadMoved'; detail = `A command made the ref ${name} (${id}); it was removed.`; }
-      if (!(name in refsBefore)) gitIn(record.Worktree, ['update-ref', '-d', name]);
+      if (!(name in refsBefore)) gitIn(wt(record), ['update-ref', '-d', name]);
     }
   }
-  const end = snapshotFiles(record.Worktree);
+  const end = snapshotFiles(wt(record));
   attempt.ChangedFiles = changedBetween(readStartFiles(home, record, attempt.Number), end);
   attempt.EndSnapshot = snapshotHash(attempt.Number, attempt.StartHead, end);
-  attempt.EndTree = treeOf(record.Worktree);
+  attempt.EndTree = treeOf(wt(record));
   if (result === 'Finished' && !attempt.ChangedFiles.length) result = 'NoChange';
   attempt.Outcome = result; attempt.Detail = detail;
   attempt.Seconds = Math.round((Date.now() - startedMs) / 100) / 10;
@@ -287,14 +292,14 @@ export async function settleRun(home: string, record: RunRecord, deps: SettleDep
     const left = found.filter(p => isAlive(procs, p.Pid, p.Started));
     if (left.length) throw new Refusal('StopUnconfirmed', `Could not end ${left.map(p => `${p.Pid} (${p.Command.slice(0, 80)})`).join(', ')}; attempt ${attempt.Number} stays Running and the lane stays closed.`);
   }
-  const before = fingerprint(record.Worktree);
+  const before = fingerprint(wt(record));
   await sleep(quiet);
-  const after = fingerprint(record.Worktree);
+  const after = fingerprint(wt(record));
   const changed = changedBetween(before, after);
   if (changed.length) {
     throw new Refusal('StopUnconfirmed', `${found.length ? 'The processes were ended' : 'No process of attempt ' + attempt.Number + ' was found'}, but ${changed[0]} changed while the worktree was watched for ${Math.round(quiet / 1000)} seconds; attempt ${attempt.Number} stays Running and the lane stays closed.`);
   }
-  endAttempt(home, record, attempt, 'Crashed', 'The launcher ended before it recorded how the attempt finished.', refsOf(record.Worktree), Date.parse(attempt.StartedAt));
+  endAttempt(home, record, attempt, 'Crashed', 'The launcher ended before it recorded how the attempt finished.', refsOf(wt(record)), Date.parse(attempt.StartedAt));
   const lane = readLane(home);
   if (lane && lane.Run === record.Run && lane.Attempt === attempt.Number) removePath(laneFile(home), { Force: true });
   saveRun(home, record);
@@ -333,54 +338,317 @@ function endPrepareProcesses(record: RunRecord, api: ProcessApi): void {
   if (left.length) throw new Refusal('StopUnconfirmed', `Could not end the unfinished prepare ${left.map(p => p.Pid).join(', ')} of run ${record.Run}; nothing was changed.`);
 }
 
-const worktreeMatches = (record: RunRecord) => existsSync(join(record.Worktree, '.git')) && gitOut(record.Worktree, ['symbolic-ref', '-q', 'HEAD']) === `refs/heads/${record.Branch}`;
+const worktreeMatches = (record: RunRecord) => record.Worktree !== null && existsSync(join(record.Worktree, '.git')) && gitOut(record.Worktree, ['symbolic-ref', '-q', 'HEAD']) === `refs/heads/${record.Branch}`;
+const pathKey = (p: string) => process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p);
+export const sameRepository = (a: string, b: string) => pathKey(a) === pathKey(b);
 
-export interface OpenDeps { Api?: ProcessApi; Runner?: Runner }
-/** Makes the worktree on the request's branch from its base and marks the run Open; finishes one an earlier prepare left half done. */
-export function openRun(home: string, repoRoot: string, request: Request, engine: LocalEngine, trial: boolean, deps: OpenDeps = {}): { State: 'Prepared' | 'Open'; Run: RunRecord } {
+/** The path of the checkout that has the branch checked out, if any. */
+function branchOwner(repository: string, branch: string, runner?: Runner): string | null {
+  const r = gitIn(repository, ['worktree', 'list', '--porcelain'], runner);
+  if (r.code !== 0) return null;
+  for (const block of r.stdout.split(/\r?\n\r?\n/)) {
+    const path = /^worktree (.+)$/m.exec(block)?.[1], ref = /^branch (.+)$/m.exec(block)?.[1];
+    if (path && ref?.trim() === `refs/heads/${branch}`) return path.trim();
+  }
+  return null;
+}
+
+/** Makes the worktree for a run that has none or a half-made one. */
+function ensureWorktree(record: RunRecord, runner?: Runner): void {
+  if (worktreeMatches(record)) return;
+  const w = wt(record);
+  gitIn(record.Repository, ['worktree', 'remove', '--force', w], runner);
+  removePath(w, { Recursive: true, Force: true });
+  gitIn(record.Repository, ['worktree', 'prune'], runner);
+  const hasBranch = gitIn(record.Repository, ['show-ref', '--verify', '--quiet', `refs/heads/${record.Branch}`], runner).code === 0;
+  const prefix = ['-c', `agentkit.prepare=${record.PrepareToken}`, 'worktree', 'add'];
+  const add = hasBranch
+    ? gitIn(record.Repository, [...prefix, w, record.Branch], runner)
+    : gitIn(record.Repository, [...prefix, '-b', record.Branch, w, record.Base], runner);
+  if (add.code !== 0 && /already (?:used by|checked out at)/.test(add.stderr)) {
+    throw new Refusal('NotOwner', `The branch '${record.Branch}' is checked out in another worktree; remove that one (--remove) or finish with it first. ${add.stderr.trim()}`);
+  }
+  if (add.code !== 0) throw new Error(`Could not make the worktree for branch '${record.Branch}' from '${record.Base}': ${add.stderr.trim() || add.stdout.trim()}`);
+}
+
+// The three writes of `--again`. Each one re-reads both records and writes only from the state named for it,
+// so a late writer, or a second one, finds the records moved on and writes nothing.
+/** Write 2: the earlier run gives up the worktree. From any state but "new run Preparing with Takes naming it, earlier Open or Rejected, neither with a Running attempt" nothing is written. */
+export function markSuperseded(home: string, newRun: string, earlierRun: string): boolean {
+  const n = readRun(home, newRun), e = readRun(home, earlierRun);
+  if (!n || !e || n.State !== 'Preparing' || n.Takes !== earlierRun || n.Attempts.length) return false;
+  if ((e.State !== 'Open' && e.State !== 'Rejected') || e.Attempts.some(a => a.Outcome === 'Running')) return false;
+  e.State = 'Superseded'; e.Worktree = null;
+  saveRun(home, e);
+  return true;
+}
+/** Write 3: the new run is Open and holds nothing more. */
+export function openTaken(home: string, newRun: string, earlierRun: string): boolean {
+  const n = readRun(home, newRun), e = readRun(home, earlierRun);
+  if (!n || !e || n.State !== 'Preparing' || n.Takes !== earlierRun || n.Attempts.length || e.State !== 'Superseded') return false;
+  n.State = 'Open'; n.Takes = null;
+  saveRun(home, n);
+  return true;
+}
+
+export type TransferStep = 'Taking' | 'Superseded' | 'Open';
+export interface OpenDeps { Api?: ProcessApi; Runner?: Runner; Again?: boolean; OnStep?: (step: TransferStep) => void }
+
+/** Completes the transfer a run holding `Takes` was part of. The caller holds prepare.lock. */
+function finishTransfer(home: string, taker: RunRecord, deps: OpenDeps, api: ProcessApi): void {
+  const earlier = taker.Takes;
+  if (!earlier) return;
+  if (markSuperseded(home, taker.Run, earlier)) deps.OnStep?.('Superseded');
+  const fresh = readRun(home, taker.Run);
+  if (fresh && fresh.State === 'Preparing' && fresh.Takes === earlier && readRun(home, earlier)?.State === 'Superseded') {
+    endPrepareProcesses(fresh, api);
+    const self = selfIdentity(api);
+    fresh.PreparePid = self.Pid; fresh.PrepareStarted = self.Started; fresh.PrepareToken = token('prep');
+    saveRun(home, fresh);
+    ensureWorktree(fresh, deps.Runner);
+    if (openTaken(home, taker.Run, earlier)) deps.OnStep?.('Open');
+  }
+}
+
+/** The run holding `Takes` that names this run, or this run itself when it holds it. */
+const takerOf = (home: string, record: RunRecord): RunRecord | null =>
+  record.State === 'Preparing' && record.Takes ? record : listRuns(home).find(r => r.State === 'Preparing' && r.Takes === record.Run) ?? null;
+
+const lastStart = (r: RunRecord) => r.Attempts.at(-1)?.StartedAt ?? '';
+
+export interface Opened { State: 'Prepared' | 'Open' | 'Undelivered'; Run: RunRecord }
+/**
+ * Makes the worktree on the request's branch from its base and marks the run Open; finishes one an earlier prepare
+ * left half done. A run that has used its attempts is refused until `Again` continues it in its own worktree.
+ */
+export function openRun(home: string, repoRoot: string, request: Request, engine: LocalEngine, trial: boolean, deps: OpenDeps = {}): Opened {
   const api = deps.Api ?? systemProcesses;
   const release = takePrepareLock(home, request.Work, api);
   try {
-    const existing = listRuns(home).filter(r => r.Work === request.Work && (r.State === 'Preparing' || r.State === 'Open'));
-    for (const r of existing) {
+    const mine = listRuns(home).filter(r => sameRepository(r.Repository, repoRoot) && r.Work === request.Work);
+    const live = mine.filter(r => r.State === 'Preparing' || r.State === 'Open');
+    const pending = mine.filter(r => r.State === 'Accepted' && r.Delivery === 'Pending');
+    for (const r of [...live, ...pending]) {
       if (r.Engine !== engine.Name || r.Trial !== trial) {
-        throw new Refusal('OpenRunMismatch', `Run ${r.Run} is open for '${request.Work}' with engine '${r.Engine}'${r.Trial ? ' as a trial' : ''}; this request is for '${engine.Name}'${trial ? ' as a trial' : ''}.`);
+        throw new Refusal('OpenRunMismatch', `Run ${r.Run} is ${r.State === 'Accepted' ? 'accepted and not yet delivered' : 'open'} for '${request.Work}' with engine '${r.Engine}'${r.Trial ? ' as a trial' : ''}; this request is for '${engine.Name}'${trial ? ' as a trial' : ''}.`);
       }
     }
-    const current = existing[0];
-    if (current?.State === 'Open') return { State: 'Open', Run: current };
+    const taking = live.find(r => r.Takes !== null);
+    if (taking) {
+      finishTransfer(home, taking, deps, api);
+      return { State: 'Prepared', Run: readRun(home, taking.Run) as RunRecord };
+    }
+    const open = live.find(r => r.State === 'Open');
+    if (open && (attemptsLeft(open) > 0 || !deps.Again)) {
+      if (attemptsLeft(open) === 0) throw new Refusal('AttemptsSpent', `Run ${open.Run} for '${request.Work}' has used its ${open.Trial ? 'one attempt' : 'two attempts'}; --again continues it in its worktree.`);
+      // A worktree that --remove took away is made again, on the branch, so the work starts from where the branch is.
+      if (open.Worktree !== null && !existsSync(open.Worktree)) ensureWorktree(open, deps.Runner);
+      return { State: 'Open', Run: open };
+    }
+    if (!open && pending[0]) return { State: 'Undelivered', Run: pending[0] };
+    const rejected = mine.filter(r => r.State === 'Rejected' && r.Engine === engine.Name && r.Trial === trial).sort((a, b) => lastStart(b).localeCompare(lastStart(a)))[0];
+    const earlier = open ?? rejected;
+    if (!open && rejected && !deps.Again) {
+      throw new Refusal('AttemptsSpent', `Run ${rejected.Run} for '${request.Work}' was rejected after ${rejected.Attempts.length} attempt${rejected.Attempts.length === 1 ? '' : 's'}; --again continues it in its worktree.`);
+    }
     const self = selfIdentity(api);
-    const record: RunRecord = current ?? {
-      Run: token('run').replace(/-/g, '').slice(0, 20), State: 'Preparing', Trial: trial, Engine: engine.Name, Address: engine.Address,
-      Model: engine.Model, ClaudeVersion: null, Repository: resolve(repoRoot), Work: request.Work, Branch: request.Branch, Base: request.Base,
-      Worktree: '', PreparePid: null, PrepareStarted: null, PrepareToken: null, Takes: 0, Previous: null, Variables: [],
-      DiffReviewedAt: null, ReviewedSnapshot: null, Review: null, Delivery: 'None', Commit: null, PullRequest: null,
-      Checks: request.Checks, Attempts: [],
-    };
-    if (current) endPrepareProcesses(current, api);
+    const stuck = live.find(r => r.State === 'Preparing');
+    if (deps.Again && earlier && !stuck) {
+      // Write 1: the new run, naming the path and holding Takes.
+      const w = earlier.Worktree;
+      if (w !== null && existsSync(w) && !worktreeMatches(earlier)) {
+        throw new Refusal('NotOwner', `The worktree ${w} is not on branch '${earlier.Branch}'; it was not taken over.`);
+      }
+      const owner = branchOwner(earlier.Repository, request.Branch, deps.Runner);
+      if (owner && (w === null || pathKey(owner) !== pathKey(w))) {
+        throw new Refusal('NotOwner', `Branch '${request.Branch}' is checked out in ${owner}, which is not this run's worktree; it was not taken over.`);
+      }
+      const record = blankRun(repoRoot, request, engine, trial);
+      const folder = runFolderOf(home, record.Run);
+      record.Worktree = w ?? join(folder, 'worktree');
+      record.Takes = earlier.Run; record.Previous = earlier.Run;
+      record.PreparePid = self.Pid; record.PrepareStarted = self.Started; record.PrepareToken = token('prep');
+      saveRun(home, record);
+      writeFileSync(join(folder, 'task.md'), request.Task);
+      deps.OnStep?.('Taking');
+      finishTransfer(home, record, deps, api);
+      return { State: 'Prepared', Run: readRun(home, record.Run) as RunRecord };
+    }
+    const record = stuck ?? blankRun(repoRoot, request, engine, trial);
+    if (stuck) endPrepareProcesses(stuck, api);
     const folder = runFolderOf(home, record.Run);
     record.Worktree = join(folder, 'worktree');
     record.PreparePid = self.Pid; record.PrepareStarted = self.Started; record.PrepareToken = token('prep');
     saveRun(home, record);
     writeFileSync(join(folder, 'task.md'), request.Task);
-    if (!worktreeMatches(record)) {
-      gitIn(record.Repository, ['worktree', 'remove', '--force', record.Worktree], deps.Runner);
-      removePath(record.Worktree, { Recursive: true, Force: true });
-      gitIn(record.Repository, ['worktree', 'prune'], deps.Runner);
-      const hasBranch = gitIn(record.Repository, ['show-ref', '--verify', '--quiet', `refs/heads/${record.Branch}`], deps.Runner).code === 0;
-      const prefix = ['-c', `agentkit.prepare=${record.PrepareToken}`, 'worktree', 'add'];
-      const add = hasBranch
-        ? gitIn(record.Repository, [...prefix, record.Worktree, record.Branch], deps.Runner)
-        : gitIn(record.Repository, [...prefix, '-b', record.Branch, record.Worktree, record.Base], deps.Runner);
-      if (add.code !== 0) throw new Error(`Could not make the worktree for branch '${record.Branch}' from '${record.Base}': ${add.stderr.trim() || add.stdout.trim()}`);
-    }
+    ensureWorktree(record, deps.Runner);
     record.State = 'Open';
     saveRun(home, record);
     return { State: 'Prepared', Run: record };
   } finally { release(); }
 }
 
-export const engineLineOf = (record: RunRecord) => `Written by local engine ${record.Engine} (${record.Model}).`;
+function blankRun(repoRoot: string, request: Request, engine: LocalEngine, trial: boolean): RunRecord {
+  return {
+    Run: token('run').replace(/-/g, '').slice(0, 20), State: 'Preparing', Trial: trial, Engine: engine.Name, Address: engine.Address,
+    Model: engine.Model, ClaudeVersion: null, Repository: resolve(repoRoot), Work: request.Work, Branch: request.Branch, Base: request.Base,
+    Worktree: null, PreparePid: null, PrepareStarted: null, PrepareToken: null, Takes: null, Previous: null, Variables: [],
+    DiffReviewedAt: null, ReviewedSnapshot: null, Review: null, Delivery: 'None', Commit: null, PullRequest: null,
+    Checks: request.Checks, Attempts: [],
+  };
+}
+
+// ---- Review, close, delivery, show, remove ------------------------------------------------------------
+const runOf = (home: string, id: string): RunRecord => {
+  const record = readRun(home, id);
+  if (!record) throw new Refusal('NotOpen', `There is no run '${id}'.`);
+  return record;
+};
+const latestAttempt = (record: RunRecord): Attempt | null => record.Attempts.at(-1) ?? null;
+const noRunning = (record: RunRecord) => {
+  const running = record.Attempts.find(a => a.Outcome === 'Running');
+  if (running) throw new Refusal('LaneBusy', `Attempt ${running.Number} of run ${record.Run} is still recorded as Running; settle it first.`);
+};
+
+/** The reviewer read the diff the latest attempt ended on. */
+export function reviewRun(home: string, id: string, reviewer: string, snapshot: string, now: () => Date = () => new Date()): RunRecord {
+  const record = runOf(home, id);
+  if (record.State !== 'Open') throw new Refusal('NotOpen', `Run ${id} is ${record.State}, not Open; there is nothing to review.`);
+  noRunning(record);
+  const latest = latestAttempt(record);
+  if (!latest || latest.EndSnapshot === null) throw new Refusal('ReviewStale', `Run ${id} has no finished attempt to review.`);
+  if (snapshot !== latest.EndSnapshot) throw new Refusal('ReviewStale', `Snapshot ${snapshot} is not where attempt ${latest.Number} ended (${latest.EndSnapshot}); read the diff of the latest attempt.`);
+  record.DiffReviewedAt = now().toISOString(); record.ReviewedSnapshot = snapshot;
+  record.Review = null;
+  saveRun(home, record);
+  void reviewer;
+  return record;
+}
+
+/** The engine line for a run: the attempts of the run and of every run it continued. */
+export function engineLineOf(home: string, record: RunRecord): string {
+  let attempts = 0;
+  const seen = new Set<string>();
+  for (let r: RunRecord | null = record; r && !seen.has(r.Run); r = r.Previous ? readRun(home, r.Previous) : null) { seen.add(r.Run); attempts += r.Attempts.length; }
+  return `Engine: ${record.Engine}, model ${record.Model}, ${attempts} local attempt${attempts === 1 ? '' : 's'}.`;
+}
+
+/** Records the result. An accepted run needs the review of exactly the snapshot the last attempt ended on. */
+export function closeRun(home: string, id: string, result: 'accepted' | 'rejected', reviewer: string, findings: string, now: () => Date = () => new Date()): { Run: RunRecord; EngineLine: string } {
+  const record = runOf(home, id);
+  if (record.State !== 'Open') throw new Refusal('NotOpen', `Run ${id} is ${record.State}, not Open; it takes no close.`);
+  noRunning(record);
+  const latest = latestAttempt(record);
+  if (result === 'accepted') {
+    if (!latest || latest.EndSnapshot === null || record.ReviewedSnapshot !== latest.EndSnapshot) {
+      throw new Refusal('ReviewMissing', `Run ${id} has no review of the snapshot attempt ${latest?.Number ?? 0} ended on; read its diff and record it with --reviewed first.`);
+    }
+  }
+  record.State = result === 'accepted' ? 'Accepted' : 'Rejected';
+  record.Delivery = result === 'accepted' && !record.Trial ? 'Pending' : 'None';
+  record.Review = { Result: result, Reviewer: reviewer, Findings: findings, ClosedAt: now().toISOString() };
+  saveRun(home, record);
+  return { Run: record, EngineLine: engineLineOf(home, record) };
+}
+
+/** Records the commit and the pull request an accepted run has, each as soon as it exists. */
+export function recordDelivery(home: string, id: string, commit: string | null, pullRequest: string | null): RunRecord {
+  const record = runOf(home, id);
+  if (record.State !== 'Accepted' || record.Trial) throw new Refusal('NotOpen', `Run ${id} is ${record.Trial ? 'a trial' : record.State}; only an accepted run is delivered.`);
+  if (commit !== null) {
+    const r = gitIn(record.Repository, ['rev-parse', '--verify', '--quiet', `${commit}^{commit}`]);
+    if (r.code !== 0) throw new Refusal('NotOpen', `'${commit}' is not a commit in ${record.Repository}.`);
+    record.Commit = r.stdout.trim();
+  }
+  if (pullRequest !== null) {
+    if (!/^[1-9][0-9]*$/.test(pullRequest)) throw new Refusal('NotOpen', `'${pullRequest}' is not a pull request number.`);
+    record.PullRequest = pullRequest;
+  }
+  record.Delivery = record.Commit && record.PullRequest ? 'Delivered' : 'Pending';
+  saveRun(home, record);
+  return record;
+}
+
+/** Whether the session may run what is in the worktree: nothing was written yet, or the reviewer read exactly this diff. */
+export function sessionMayRun(home: string, record: RunRecord): boolean {
+  if (record.State === 'Preparing' || record.State === 'Superseded') return false;
+  const latest = latestAttempt(record);
+  if (!latest) {
+    const before = record.Previous ? readRun(home, record.Previous) : null;
+    return before ? sessionMayRun(home, { ...before, State: 'Open' }) : true;
+  }
+  return latest.Outcome !== 'Running' && latest.EndSnapshot !== null && record.ReviewedSnapshot === latest.EndSnapshot;
+}
+
+/** What the branch and the repository's pull requests already hold for an accepted run. */
+export function deliveredSoFar(record: RunRecord, runner: Runner = run): { Commit: string | null; PullRequest: string | null } {
+  const latest = latestAttempt(record);
+  let commit = record.Commit;
+  if (!commit && latest?.EndTree) {
+    const list = gitIn(record.Repository, ['rev-list', '--reverse', `refs/heads/${record.Branch}`, `^${latest.StartHead}`], runner);
+    for (const id of list.code === 0 ? list.stdout.split('\n').map(l => l.trim()).filter(Boolean) : []) {
+      const tree = gitIn(record.Repository, ['rev-parse', `${id}^{tree}`], runner);
+      if (tree.code === 0 && tree.stdout.trim() === latest.EndTree) { commit = id; break; }
+    }
+  }
+  let pullRequest = record.PullRequest;
+  if (!pullRequest && commit) {
+    const listed = runner('gh', ['pr', 'list', '--head', record.Branch, '--state', 'all', '--json', 'number,headRefOid', '--limit', '100'], { cwd: record.Repository });
+    let prs: { number: number; headRefOid: string }[] = [];
+    try { prs = listed.code === 0 ? JSON.parse(listed.stdout || '[]') : []; } catch { prs = []; }
+    for (const pr of prs.sort((a, b) => a.number - b.number)) {
+      const ok = pr.headRefOid === commit || gitIn(record.Repository, ['merge-base', '--is-ancestor', commit, pr.headRefOid], runner).code === 0;
+      if (ok) { pullRequest = String(pr.number); break; }
+    }
+  }
+  return { Commit: commit, PullRequest: pullRequest };
+}
+
+export interface Shown { State: string; Record: RunRecord; SessionMayRun: boolean; Commit: string | null; PullRequest: string | null }
+/** The engine record. A transfer another process is making is reported as Preparing and nothing is written. */
+export function showRun(home: string, id: string, deps: OpenDeps = {}): Shown {
+  const api = deps.Api ?? systemProcesses;
+  let record = runOf(home, id);
+  if (takerOf(home, record)) {
+    let release: (() => void) | null = null;
+    try { release = takePrepareLock(home, record.Work, api); }
+    catch (error) {
+      if (error instanceof Refusal && error.Code === 'PrepareBusy') return { State: 'Preparing', Record: record, SessionMayRun: false, Commit: null, PullRequest: null };
+      throw error;
+    }
+    try { const taker = takerOf(home, runOf(home, id)); if (taker) finishTransfer(home, taker, deps, api); } finally { release(); }
+    record = runOf(home, id);
+  }
+  const found = record.State === 'Accepted' && !record.Trial ? deliveredSoFar(record, deps.Runner) : { Commit: record.Commit, PullRequest: record.PullRequest };
+  return { State: record.State, Record: record, SessionMayRun: sessionMayRun(home, record), Commit: found.Commit, PullRequest: found.PullRequest };
+}
+
+/** Takes the worktree away through the run that owns it. The record and the logs stay. */
+export function removeRun(home: string, id: string, discard: boolean, deps: OpenDeps = {}): RunRecord {
+  const api = deps.Api ?? systemProcesses;
+  const first = runOf(home, id);
+  const release = takePrepareLock(home, first.Work, api);
+  try {
+    const taker = takerOf(home, runOf(home, id));
+    if (taker) finishTransfer(home, taker, deps, api);
+    const record = runOf(home, id);
+    if (record.State === 'Superseded' || record.Worktree === null || listRuns(home).some(r => r.Run !== id && r.State === 'Preparing' && r.Takes === id)) {
+      throw new Refusal('NotOwner', `Run ${id} does not own its worktree${record.Previous ? '' : ''}; remove it through the run that does.`);
+    }
+    noRunning(record);
+    const w = record.Worktree;
+    if (existsSync(w)) {
+      const status = gitIn(w, ['status', '--porcelain', '--untracked-files=all']);
+      if (status.code === 0 && status.stdout.trim() && !discard) {
+        throw new Refusal('WorktreeDirty', `The worktree ${w} has uncommitted changes (${status.stdout.trim().split('\n')[0].trim()}); --discard throws them away.`);
+      }
+      gitIn(record.Repository, ['worktree', 'remove', '--force', w], deps.Runner);
+      removePath(w, { Recursive: true, Force: true });
+      gitIn(record.Repository, ['worktree', 'prune'], deps.Runner);
+    }
+    return record;
+  } finally { release(); }
+}
 
 /** `roots` and everything under them, without this process. */
 export const tokenCarriers = (procs: Proc[], roots: Proc[]): Proc[] => withDescendants(procs, roots).filter(p => p.Pid !== process.pid);

@@ -882,7 +882,7 @@ Acceptance:
 Out of scope: a second attempt; any change to a skill; a live engine.
 
 ## S62 — Failed local work gets one more try and then stops
-Status: todo
+Status: done
 Delivers: A user whose local engine fails gets one corrected try with the findings attached, never an
 endless loop, and can see, keep or throw away what was written.
 Touches: `invoke-local-implementer.ts`, `lib/local-run.ts`, their tests.
