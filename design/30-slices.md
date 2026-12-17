@@ -787,6 +787,291 @@ Acceptance:
 Out of scope: changing `setup.ts`, `publish-chat-bundle.ts`'s default wait or the chat-bundle
 record's shape; uploading to claude.ai.
 
+## S60 — A user lists a local engine and the kit says whether it is usable
+Status: todo
+Delivers: A user describes an engine on their own network in their personal kit settings, and one
+command says whether the entry is sound, its key file is private and its address answers.
+Touches: `local-engines.ts` (new), `lib/local-engines.ts` (new), their tests,
+`docs/local-engines.md` (new), the Scripts table in `design/20-contract.md`.
+Depends on: none
+Acceptance:
+  - S60.1 With no `config.json`, or one without `localEngines`, the output is empty `Engines` and
+    `Invalid` lists and the exit code is 0.
+  - S60.2 An entry with only `address`, `model` and `contextTokens` is listed with
+    `TimeLimitMinutes: 20`, `Enabled: false` and `KeyFile: null`.
+  - S60.3 Each of these puts the entry in `Invalid` naming the field: a missing `model`; an address
+    with a user name, a query, the scheme `ftp`, or a host under `anthropic.com`; `contextTokens` of
+    0; `timeLimitMinutes` of 0 or 121; `enabled: "yes"`; a `keyFile` holding a path separator; the
+    name `local`. Sound entries beside it are still listed.
+  - S60.4 `--check` on a key file that Everyone or Users can read (Windows), or with mode 644
+    (elsewhere), fails with `KeyFileUnsafe`; one only the user can read gives `KeyFile: 'Ok'`.
+  - S60.5 `--check` against a stand-in server reports `Reachable: true` when it answers 200, 401 or
+    404, and `false` when it redirects, or when nothing listens there.
+  - S60.6 A key file holding `test-key-123` never puts that text in the output or an error.
+  - S60.7 `setOverride`, `clearOverride` and `setUpdatePolicy` each leave the `localEngines`
+    member's content unchanged, and `policy/model-profiles.json` is unchanged.
+  - S60.8 The document shows one entry reached directly and one behind a gateway, says which key
+    each `keyFile` holds, and says a gateway route must be local with no cloud fallback.
+Out of scope: starting a model; writing an entry for the user.
+
+## S61 — One confined attempt by a local engine, with a record
+Status: todo
+Delivers: A user can have a named engine write one change in a worktree of its own, knowing it could
+reach nothing but that engine, and read a record of what it did.
+Touches: `invoke-local-implementer.ts` (new), `lib/local-launch.ts` (new), `lib/local-run.ts` (new),
+`lib/stand-in-engine.ts` (new), their tests, the Scripts table.
+Depends on: S60
+Acceptance:
+  - S61.1 `--prepare` writes the run record as `Preparing`, makes the worktree on the request's
+    branch from its base, marks the run `Open`, and leaves the calling checkout's branch, index and
+    files as they were. Interrupted after the record and before the worktree, and again after the
+    worktree and before `Open`, the next `--prepare` finishes or redoes it, leaves one worktree and
+    one run, and uses no attempt. `--attempt` on a run that is `Preparing` gives `NotOpen`. Two
+    `--prepare` calls for one work at once leave one worktree and one run, and the second gives
+    `PrepareBusy` while the first is alive; one whose launcher is gone is taken over. A `--prepare`
+    for other work is not held up by an attempt running in the lane. A prepare killed while its
+    `git worktree add` runs on: the next prepare ends that process by its token and lists again
+    before it removes or remakes anything; one it cannot end gives `StopUnconfirmed` and touches
+    nothing.
+  - S61.2 An attempt against the stand-in engine, scripted to edit a file and run a listed check,
+    ends `Finished`, lists the file, and the record holds every field the contract names.
+  - S61.3 With `GH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` and `SECRET_X` set in the
+    caller, a check that prints its variable names shows none of them, and no key.
+  - S61.4 The stand-in receives the entry's key, and the key is in no argument, variable, record,
+    log or error. An entry with no `keyFile` also completes an attempt.
+  - S61.4a A stand-in that echoes the key in its 401 body, in a reply, and in a tool call it asks
+    for leaves no file under the run folder, including `attempt-<n>.jsonl`, `Detail` and
+    `Refused`, holding the key, its URL-encoded form, its base64 form or its JSON-escaped form;
+    they read `[key]`. The findings the launcher builds from them hold none either.
+  - S61.4b With a key that holds `"`, `\` and a non-ASCII character, the stand-in's echo of it in
+    a tool call reaches `attempt-<n>.jsonl` JSON-escaped, and the file holds no form of the key.
+  - S61.5 The stand-in asks for an unlisted command, `git commit`, `git push`, a write and a read
+    outside the worktree. Each is refused without a prompt and listed in `Refused`.
+  - S61.6 In a project whose `.claude/settings.json` names a second server and a hook, and whose
+    `.mcp.json` names a server, the second server gets no request and neither program starts. The
+    same project without `--restricted` does reach the second server, which shows the test can fail.
+  - S61.7 `checkLaunch` refuses, by its code, a plan with no base URL, another base URL, one extra
+    variable, and a run folder holding a credentials file, a settings file or a plugin.
+  - S61.8 Every other refusal in the contract that applies to `--prepare` or a first attempt has a
+    test that gets its code and shows that no process was started.
+  - S61.9 The proof runs once for a Claude Code version and is recorded. A version not recorded runs
+    it again, and a failed proof gives `IsolationUnproven` naming what got through.
+  - S61.9a The proof's scripted conversation has the stand-in answer `POST /v1/messages` with a
+    redirect to a second server. The second server receives nothing on the passing version. A
+    stand-in version whose client follows the redirect makes the proof fail with
+    `IsolationUnproven`, and `reachEngine` shows the same refusal for the probe.
+  - S61.10 An attempt whose process starts a child and never ends is `TimedOut` when the injected
+    limit fires, and neither process is running afterwards.
+  - S61.11 The stand-in answering 401, 500 and invalid JSON gives `EngineError`; nothing listening
+    gives `Unreachable`; a normal end with no edit gives `NoChange`.
+  - S61.11a A commit made by a listed check gives `HeadMoved`. Afterwards the branch's head is the
+    attempt's `StartHead` again (the run's `Base` only when nothing was committed before), no ref
+    made by the check remains, the written files are present as uncommitted
+    changes, and the run is `Rejected`. A check that checks out another branch also gives
+    `HeadMoved` and leaves the worktree on the run's branch. A second attempt over a kept commit
+    resets to that attempt's own `StartHead`, not to `Base`, so the earlier work is not lost.
+  - S61.11b `ChangedFiles` and the `NoChange` decision are measured against the worktree as that
+    attempt found it (`StartSnapshot`), so a later attempt over kept edits that changes nothing is
+    `NoChange` and one that changes a file lists only that file.
+  - S61.11c The attempt record, with the launcher's pid and start time and a random token, is on
+    disk before the stand-in is first called, and the child's pid and start time as soon as it
+    exists. The token is on the child's command line.
+  - S61.12 A switched-off engine is refused with `EngineOff`, and runs with `--trial`.
+  - S61.13 Tests that need the real Claude Code say they were skipped where it is not installed. The
+    pull request quotes their result from this machine.
+Out of scope: a second attempt; any change to a skill; a live engine.
+
+## S62 — Failed local work gets one more try and then stops
+Status: todo
+Delivers: A user whose local engine fails gets one corrected try with the findings attached, never an
+endless loop, and can see, keep or throw away what was written.
+Touches: `invoke-local-implementer.ts`, `lib/local-run.ts`, their tests.
+Depends on: S61
+Acceptance:
+  - S62.1 After a failed attempt, `--attempt <run> --findings-file f` starts a second one in the same
+    worktree with the earlier edits present, and the stand-in receives the text of `f`.
+  - S62.1a A task over three quarters of the size limit for `contextTokens`, or findings over the
+    last quarter, is refused with `InputTooLarge` giving both sizes, starts no process and uses no
+    attempt. A task at its limit still leaves room for findings of the full reserved size, and a
+    second attempt over such a task runs. A second attempt whose
+    findings are cut to the failed criteria fits and runs, and its record holds the size and hash
+    of what the stand-in received.
+  - S62.2 A third attempt is refused with `AttemptsSpent`, and so is a second one for a trial. A new
+    `--prepare` for the same repository, work, engine and mode is refused the same way until
+    `--again` is given.
+  - S62.2a `--prepare --again` on a rejected run whose worktree is kept makes a new run in that
+    same worktree with the earlier edits present and two attempts, marks the earlier run
+    `Superseded`, and makes no second worktree or branch. After `--remove --discard` it starts from
+    `Base`. A `--prepare --again` while the branch is owned by another worktree is refused, not
+    stolen.
+  - S62.2b After `--again` the earlier run's `Worktree` is null and the new run's names the path.
+    `--remove` on the `Superseded` run is refused with `NotOwner` and touches no path; `--remove
+    --discard` through the new run removes the worktree.
+  - S62.2c `--again` killed after the new run is written and before the earlier run is `Superseded`,
+    and again after that and before the new run is `Open`: in both, exactly one run owns the path
+    (the one holding `Takes`), the next `--prepare`, `--show` or `--remove` completes the transfer,
+    `--remove` through the earlier run gives `NotOwner`, the edits are still in the worktree and no
+    attempt is used.
+  - S62.2d `--show`, `--prepare` and `--remove` called while `--again` is alive and holds
+    `prepare.lock` write nothing and give `Preparing` or `PrepareBusy`. After a takeover has
+    completed the transfer and an attempt is recorded in the new run, the original `--again`'s late
+    final write is refused by its re-read and the attempt record is unchanged.
+  - S62.2e An uninterrupted `--again` reads the earlier run `Superseded` before its last write and
+    still writes the new run `Open` with `Takes` cleared; a `--again` killed between the second and
+    last writes is finished by the next call with that same last write. Each write has a test that
+    it is refused from any state but its own, and none changes a run that has an attempt.
+  - S62.3 `--prepare` for work that has an open run for the same engine and mode returns
+    `State: 'Open'` with that run, its engine, its mode and its attempts left, and makes nothing.
+  - S62.3a `--prepare` for work with an open run for another engine, or with `--trial` against a
+    non-trial run or the reverse, is refused with `OpenRunMismatch` naming that run, and makes
+    nothing and returns nothing from the other run.
+  - S62.4 A run left open by a launcher that was killed has its attempt recorded as `Crashed`,
+    counted, and the one that remains is allowed, but only after `settleRun` has shown that the
+    recorded attempt's findable processes are gone and the worktree has been quiet for five seconds.
+  - S62.4a A launcher killed while its child and a grandchild keep running and keep writing: the
+    next `--prepare` or `--attempt` ends them, lists processes again, finds none, then records
+    `Crashed`. A process that cannot be ended gives `StopUnconfirmed` naming it and uses no
+    attempt. A lock naming a pid that is now another program, shown by a different start time, is
+    not taken for the attempt's process.
+    - S62.4a2 A launcher killed, no process found, and an editor still writing to the worktree
+    through the five-second observation: `StopUnconfirmed` says none was found and names the path
+    that changed, the attempt stays `Running`, the lane stays closed and no attempt is used; once
+    the files have been quiet for five seconds the next call records `Crashed`.
+  - S62.4b A launcher killed after the attempt record is written and before `ChildPid` is: the
+    child it had started is found by its token and ended, and the lane is freed only then. A
+    grandchild that stays silent for longer than five seconds and descends from the child is also
+    ended before `Crashed` is recorded; quiet alone never frees the lane.
+  - S62.4c A grandchild whose parent has exited and whose command line holds no token is not found,
+    so settling records `Crashed`; a text check shows the brief, the design (step 6 and the time-limit failure mode
+    included), the contract (the invariant and the `TimedOut` and `StopUnconfirmed` rows) and the
+    died-session failure mode each state that limit, and none promises that a whole tree, or that no
+    process, exists.
+  - S62.5 A second attempt started while one runs is refused with `LaneBusy`. A lock whose launcher
+    and child are both gone is taken over; one whose child is still there is not.
+  - S62.6 `--close` records the result, the reviewer and the findings, and returns the engine line
+    exactly as the contract words it. A closed run takes no further attempt. `--close accepted`
+    without `--reviewed` for the latest attempt's `EndSnapshot` is refused with `ReviewMissing`,
+    and `--reviewed` with any other snapshot is refused with `ReviewStale`, including one from an
+    earlier attempt and one after a second attempt changed the worktree. Where the user commits
+    file X between two attempts and attempt two restores X's earlier content, so that both attempts
+    end on the same files, the two `EndSnapshot` values differ and the first is refused.
+  - S62.6a An accepted run is `Delivery: 'Pending'` until `--delivered` has recorded both its
+    commit and its pull request, each as soon as it exists. A new `--prepare` for that work with the
+    same engine and mode returns `State: 'Undelivered'` with the run and makes nothing; one for
+    another engine or mode is refused with `OpenRunMismatch`; a trial is never `Undelivered`. After
+    both are recorded it is `Delivered` and a new `--prepare` starts a new run.
+  - S62.6b `--show` on an accepted run whose session died after the commit, or after the pull
+    request, and before `--delivered`, reports the commit and the pull request the branch and the
+    repository already hold, the commit only when it is reachable from the head, not from the latest attempt's
+    `StartHead`, and has its `EndTree`; the pull request only when its head is that commit or
+    descends from it. Where the user commits D after the delivery commit C and before `--show`, it
+    still reports C, and the session records it and commits nothing. Where a pull request is at C,
+    a later commit E restores the same tree and the branch head is beyond E, it reports C (the
+    oldest with that tree) and that pull request, records both, and makes no commit and no second
+    pull request. A user commit on the
+    branch before the last attempt, with the reviewed edits uncommitted, gives `Commit: null`: the
+    session commits the edits, records that commit, and the earlier one is never recorded. Recording them and finishing the delivery makes no second commit and
+    opens no second pull request, and each interruption point is covered by a test.
+  - S62.7 `--remove` on a worktree with uncommitted changes is refused with `WorktreeDirty` and
+    removes nothing. With `--discard` the worktree goes, and the record and logs stay. `--remove`
+    on a run that does not own its worktree gives `NotOwner`.
+Out of scope: deciding who finishes failed work.
+
+## S63 — The user picks a local engine for one request
+Status: todo
+Delivers: A user says "use local", or answers one question, and gets the change written by their own
+engine, reviewed by the cloud model and delivered as usual, with the engine named in the pull
+request.
+Touches: `implementer-choice.ts` (new), its test, `skills/implement/SKILL.md`, `AGENTS.shared.md`
+(attribution exception), `design/20-contract.md` (Commands, Pull request description, Scripts),
+`test-shared-contract.test.ts`, `README.md`.
+Depends on: S62
+Acceptance:
+  - S63.1 With no engine on and nothing named, the script gives `Choice: 'session'`, `Ask: false`,
+    and the skill makes no other call from this round.
+  - S63.2 With one engine on and nothing named, it gives `Ask: true` with that engine and `session`
+    in `Options`, and no default.
+  - S63.3 `--request local` picks the only engine that is on, and asks among them when several are.
+    `--request session` and `--request <engine>` ask nothing.
+  - S63.4 Naming a switched-off or unknown engine, or `local` with none on, gives `Unavailable` with
+    the reason and no choice. The skill reports it and does not fall back to the session.
+  - S63.5 The skill runs the attempt in the background, has a subagent on `opus` read the diff before
+    the session runs anything from the worktree, then runs the project's checks itself. It states
+    that the checks inside an attempt ran before that review.
+  - S63.5a The skill installs dependencies in the worktree only when `--show` gives
+    `SessionMayRun: true`: before the first attempt, or after `--reviewed` for the latest attempt's
+    `EndSnapshot`.
+    Given a resumed run with an attempt and no review, the skill goes straight to the review and
+    runs nothing, and a text check on the skill shows the install step is conditioned this way.
+  - S63.6 The pull request text for a change by a local engine ends *What* with the engine line. One
+    written by the session has no such line. The rule against AI attribution names this one
+    exception, and the commit check still rejects attribution in a commit.
+  - S63.7 After two failed attempts the skill stops, reports the branch, worktree and findings, and
+    asks who finishes. It opens no pull request.
+  - S63.8 `/implement --trial <engine>` makes one attempt, is reviewed, closes the run and commits
+    nothing. No skill text offers a trial. A trial run is never returned as `Undelivered`, and the
+    skill never reaches step 8 for one.
+  - S63.9 A run of the whole path against the stand-in engine, ending before the push, is quoted in
+    the pull request.
+Out of scope: `/next`; choosing Codex as the writer; hosts other than Claude Code.
+
+## S64 — `/next` keeps the user's choice for a whole assignment
+Status: todo
+Delivers: A user chooses the writer once when a plan's build starts, and it holds through every
+slice, compaction and restart, until they change it or the assignment ends.
+Touches: `implementer-choice.ts`, its test, `skills/next/SKILL.md`, `AGENTS.shared.md` (the new
+blocker), `test-shared-contract.test.ts`, `design/20-contract.md` (files the kit writes).
+Depends on: S63
+Acceptance:
+  - S64.1 `--set local:a` is read back by a new process and from another worktree of the repository,
+    and `git status` shows no change. The call returns an assignment identifier and the stored
+    value carries it.
+  - S64.1a A second `--set` or `--clear` with another identifier, or with none, from another
+    worktree changes and removes nothing and gives `Held`; with `--replace` it replaces the value
+    and the identifier. A read with another identifier, or with none, gives `Held` and no choice,
+    and no call but `--adopt` returns the stored identifier. The first assignment's own `--clear`
+    removes its keys and no one else's.
+  - S64.2 `--set session --slice S7` wins for S7 and leaves S8 on the assignment's value.
+  - S64.3 With a value stored and the caller's identifier, the script never gives `Ask: true`, so a
+    resumed run that holds its identifier asks nothing.
+  - S64.3a A restarted session with no identifier gets `Held` and no choice and asks the user once,
+    to adopt or to replace; after either it holds an identifier and asks nothing more.
+  - S64.4 A stored engine that is now off, missing or invalid gives `Unavailable` and leaves the
+    stored value as it was.
+  - S64.5 `--clear` with the matching identifier removes the assignment's, the identifier's and
+    every slice's key and no other git config. With nothing stored it succeeds.
+  - S64.6 The skill asks at most once before the first slice, and once more only when a restart has
+    lost its identifier (S64.3a). After two failed attempts it stops,
+    leaves the slice `todo`, keeps the stored value and asks who finishes. It names the three
+    answers, "you finish this one", "finish the rest yourself" and "try it again", and what each
+    stores.
+  - S64.7 The skill clears the choice, with the identifier it holds, when the plan is finished,
+    when the assigned slice limit is reached and when the user ends the assignment. It does not clear
+    it at a blocker, and does not clear a value another assignment holds.
+  - S64.8 The existing assertions on the skill's text still pass: it continues in the same session,
+    never stashes, and never asks in the middle of a run.
+  - S64.9 In a scratch repository with two slices and a stand-in that fails the first slice twice,
+    the run stops there; after "you finish this one" the second slice goes to the engine. The pull
+    request quotes it.
+Out of scope: more than one lane; going on to later slices after a failure.
+
+## S65 — A real engine is tried once, end to end
+Status: todo
+Delivers: A user sees a real engine on their network take one small change from launch to review, and
+knows from its record which stage failed if one did.
+Touches: `docs/local-engines.md`, and any script from S60 to S63 that the trial shows to be wrong.
+Depends on: S63
+Acceptance:
+  - S65.1 `local-engines.ts --check` passes for a switched-off entry on the machine that runs the kit.
+    If the engine does not answer there, the slice is blocked and the report says so.
+  - S65.2 `/implement --trial <engine>` on a small change in a scratch repository runs every stage:
+    prepare, attempt, diff read, checks and close. The quality of the code does not matter.
+  - S65.3 The pull request quotes the engine record without the address or any key, and says whether
+    the engine was reached directly or through a gateway.
+  - S65.4 The engine is still switched off afterwards.
+  - S65.5 Each fault the trial finds in the kit has a regression test against the stand-in.
+Out of scope: judging the model; switching an engine on; watching outbound connections.
+
 ## Landed
 
 | Slice | Name | Issue | Criteria | Body complete at |

@@ -1114,3 +1114,280 @@ left, since its PID may be reused (#574) (90-decisions, 2026-12-11, S57).
 - ~~Whether more tests than `test-shared-contract` read design files by built-up paths.~~ As built by
   S56, `FOLDER_TESTS`' `design/` entry lists `test-shared-contract` alone.
 - ~~How many lines the first scan reports.~~ Settled by S58: twelve, each fixed or marked.
+
+## Round 2026-12-17 — a local model can write the code when the user asks for it
+
+`00-brief.md` § *Round 2026-12-17* is the brief. The approach is a launcher in the kit that runs a
+separate, confined Claude Code process against the engine's address (`90-decisions.md`,
+2026-12-17).
+
+### Data model
+
+**Engine entry.** One member of `localEngines` in `~/.agent-kit-state/config.json`, beside
+`modelProfiles`, keyed by the engine's name.
+
+| Field | Meaning |
+|---|---|
+| `address` | The base URL; `/v1/messages` is found under it. `http` or `https`, with an optional path, and no user name, query or fragment |
+| `model` | The model name this address expects |
+| `contextTokens` | The context size the engine serves |
+| `timeLimitMinutes` | Per attempt, 1 to 120; 20 when absent |
+| `enabled` | Offered to the user only when `true`; off when absent |
+| `keyFile` | A bare file name in `~/.agent-kit-state/`; absent when the address needs no key |
+
+**The address and key when a gateway is in between.** An entry describes the address the launcher
+calls, and nothing behind it. `keyFile` always holds the key that *that address* checks.
+
+| | Engine reached directly | Engine behind a gateway |
+|---|---|---|
+| `address` | The engine's own | The gateway's, with a path if it needs one |
+| `model` | The engine's model name | The name the gateway gives that route |
+| `keyFile` | The engine's key, or absent | The gateway's key for this client, never its master key |
+| The engine's own key | The same key | Held by the gateway; never on this PC |
+
+The launcher behaves the same in both cases. Moving an engine behind a gateway changes these three
+fields and no code. What the launcher cannot see is where a gateway sends a request, so the route an
+entry names must serve a local model and have no cloud fallback. That is a condition for switching
+the engine on, checked when the engine is qualified, not here.
+
+**Choice.** `session`, or `local:<engine name>`. `/next` keeps it in the repository's local git
+config: `agentkit.implementer` for the assignment, and `agentkit.<slice>.implementer` for one
+slice, which wins. Beside the assignment's value sit `agentkit.implementerAssignment`, a random
+identifier made when the choice is first stored, and `agentkit.implementerSetAt`. A call from a
+running assignment passes the identifier it holds, and the skill keeps it in its task list so that
+compaction carries it. A value whose identifier is not the caller's, or a caller with none, is never
+read as the caller's, never overwritten and never cleared; the caller is told it is held, and the
+user decides to adopt it or replace it. Nothing stored tells a restarted session from another
+assignment, so no call hands an identifier back except `--set` and, on the user's word, `--adopt`. A session that holds its identifier asks nothing when it resumes; one that restarted and lost it is told `Held`, and the skill asks the user once to adopt or replace the value.
+
+**Run.** One piece of work given to one engine, with at most two attempts, or one for a trial. Its
+folder is `~/.agent-kit-state/local-runs/<run id>/`:
+
+| Path | Holds |
+|---|---|
+| `run.json` | The engine record: engine, address, models, versions, work, branch, every attempt with the process it started and a snapshot of the worktree before and after, the review, and the delivery |
+| `task.md` | What the model was given |
+| `attempt-<n>.jsonl` | The process's own output |
+| `worktree/` | The only folder the model may write to |
+| `home/`, `config/` | An empty home and Claude Code configuration folder, made for the run |
+
+**Task.** The slice or request, its acceptance criteria, the contract sections it names, and the
+check commands. Never the whole `design/` folder. Task and findings together may not exceed the
+engine's `contextTokens` in bytes (about a quarter of the context in tokens, which leaves room for
+Claude Code's own prompt and the answer). Three quarters of that is the task's and the last quarter
+is kept for findings, so a task that was admitted always leaves room for the findings of a second
+attempt. A task over its share, or findings over theirs, is refused before a process starts and
+uses no attempt, and the record keeps the size and a hash of what was delivered.
+
+**Isolation proof.** A short scripted conversation the launcher runs between the installed Claude
+Code and a stand-in engine inside the kit, which tries each forbidden thing once. A passing Claude
+Code version is recorded, and a version with no pass starts no attempt.
+
+### Module boundaries
+
+```
+/implement, /next
+  └─ implementer-choice.ts          who writes, and whether to ask
+  └─ invoke-local-implementer.ts    prepare · attempt · close · remove
+       ├─ lib/local-engines.ts      entries, key file, reachability
+       ├─ lib/local-launch.ts       the environment, the arguments, the refusals
+       ├─ lib/local-run.ts          run.json, the attempt count, the lane lock
+       ├─ lib/stand-in-engine.ts    the scripted server, for the proof and the tests
+       └─ claude -p ──POST /v1/messages──▶ the engine's address
+```
+
+- `lib/local-engines.ts` owns reading and checking entries. Nothing else reads `localEngines`.
+- `lib/local-launch.ts` owns what the process is given. It builds a launch plan, and a separate
+  check refuses any plan that breaks a rule. Nothing starts a plan the check has not passed.
+- `lib/local-run.ts` owns the engine record. The attempt limit is enforced here, not by the skill.
+- `implementer-choice.ts` owns the git config keys and the decision to ask. The skill only words the
+  question.
+- The session owns everything outside the attempt: writing the task, installing dependencies in the
+  worktree, reviewing, running the checks itself, committing, pushing and the pull request.
+
+### Control flow
+
+1. The session asks `implementer-choice.ts` who writes. With no engine switched on and none named,
+   the answer is `session` and nothing else in this round runs. When the request names a writer,
+   that is the answer. Otherwise the session asks the user once, with no default.
+2. The session writes the task and prepares a run. The launcher checks the entry, the key file, the
+   Claude Code version and the proof, writes the run record as `Preparing`, makes the worktree on
+   the work's branch, and then marks the run `Open`. If the work already has an open run for the
+   same engine and the same mode, that run is returned instead. An open run for another engine or
+   another mode is refused, and the answer names it. An accepted run whose delivery is not finished
+   is returned as `Undelivered` to a request for the same engine and mode, and refused to any other
+   as an open run is; the session then carries on from step 8. Preparation holds a short lock for
+   its whole length. A run left `Preparing` by a holder that is gone is finished or redone from what
+   git shows, and uses no attempt; one whose holder is alive is left alone and the call is refused.
+3. The session installs the project's dependencies in the worktree if it needs any, and only while
+   `--show` says the session may run code there: before the first attempt, or after the diff of the
+   latest attempt has been reviewed (step 7). A resumed run whose attempt has not been reviewed
+   installs nothing. The local process could not install: it has no command for it.
+4. The session starts the attempt in the background, since an attempt can outlast a foreground
+   command. The launcher checks that the address answers, builds the launch plan, checks it, and
+   starts Claude Code in the worktree.
+5. The model edits files and runs the listed checks. Anything else is refused without asking.
+6. The attempt ends when the process exits or the time limit ends every process the launcher can find (those that carry the attempt's token, are recorded for it or descend from one of those). The
+   launcher records the outcome, the refused calls, and the files that differ from the worktree as
+   this attempt found it. It then checks the branch's head. If a check moved it, the launcher puts
+   the branch back at the head this attempt started from (the run's base only when nothing was
+   committed before), keeps the written files as uncommitted changes and rejects the run.
+7. A subagent on `opus` reads the diff, before the session runs anything from the worktree, and
+   the session records what it read (`--reviewed`, naming the attempt and its snapshot, which holds the attempt's number and start head as well as the content the reviewer was shown). Then the session runs the project's checks
+   itself, and the review is finished against the criteria.
+8. On success the session closes the run as accepted, then commits from the worktree and delivers as
+   it does today. The pull request carries the engine line. The commit and the pull request are each
+   recorded as soon as they exist (`--delivered`); until both are, the run is accepted but not
+   delivered. A session that starts again, or one that died between making the commit or the pull
+   request and recording it, first reads `--show`, which reports what the branch and the repository's
+   pull requests already hold, and does only what is missing: it never repeats a commit that is there, and never opens a second pull request for the branch. A commit counts as this run's delivery when it is reachable from the branch's head, is not reachable from the last attempt's start head, and its tree is the tree the reviewer was shown (`EndTree`). Where several commits in that range have that tree, it is the oldest of them: the session commits the reviewed edits once, straight after review, and a later commit that restores the tree is not a second delivery. A later commit on the branch, a user's for one, does not hide it. A pull request counts only when it is for this branch and its head is that commit or descends from it; of several, the lowest-numbered. A commit that was on the branch before the attempt, a user's for one, is never taken for the delivery: the reviewed edits are then still in the worktree and the session commits them.
+9. On failure the session makes the second attempt with the findings attached, in the same worktree.
+   The findings are the failed criteria and the evidence for each, cut to fit the size limit. If
+   that fails too, it closes the run as rejected and stops.
+
+**What reading first protects.** Step 7 protects only the checks the session runs. In step 5 the
+local process has already run the listed checks, which execute code the model has just written, under
+the user's account, before any person or cloud model has seen it. The clean environment takes tokens
+out of the variables that code sees. It does not stop that code from reading files the account can
+read, including Claude Code's own sign-in and the key file, or from using the network. The approved
+design assumed this is acceptable and left it as an open question; approving this plan answers it.
+The two ways to refuse it are under *Alternatives considered*.
+
+**When a local attempt fails during `/next`.**
+
+| Situation | What `/next` does | The stored choice |
+|---|---|---|
+| First attempt fails, unless it moved the branch's head, which rejects the run at once | Makes the second attempt with the findings | Unchanged |
+| Second attempt fails | Stops. The slice stays `todo` and its branch, worktree and record are kept. The report asks who finishes | Unchanged |
+| The stored engine is now missing, invalid or switched off | Stops without using an attempt, and says which | Unchanged |
+| `/next` resumes and the user has not answered | Stops again with the same question; the launcher refuses a third attempt | Unchanged |
+| "You finish this one" | Writes `session` for that slice, continues from the kept worktree, then returns to the engine for the next slice | Assignment value unchanged |
+| "Finish the rest yourself" | Writes `session` for the assignment | Replaced |
+| "Try it again" | Starts a new run with two new attempts in the kept worktree, with the earlier edits in it. The earlier run is marked `Superseded` and gives its worktree to the new run, which alone can remove it. To start from nothing instead, the session removes the worktree with discard first | Unchanged |
+| The assignment ends | Reports, then clears every `agentkit` writer key | Cleared |
+
+It never moves work to the cloud model by itself. It does not go on to later slices either:
+`get-next-slice.ts` would return the same unfinished slice, and an engine that is down would fail
+them all. Stopping this way is one more genuine blocker, not a question in the middle of a run. A
+stop is not the end of the assignment, so it does not clear the choice.
+
+**A trial.** `/implement --trial <engine>` follows the same steps with one attempt, and works on an
+engine that is switched off. It ends after the review with no commit and no pull request. No command
+offers it.
+
+### Distribution
+
+The scripts and skills ship with the kit as usual. A new `docs/local-engines.md` covers adding an
+entry, with and without a gateway. No entry is ever written by setup. `policy/model-profiles.json`
+is unchanged, and so is every other reader and writer of `config.json`: each already keeps keys it
+does not know.
+
+### Failure modes
+
+**The engine does not answer.** The attempt ends as `Unreachable` within ten seconds and counts.
+
+**The engine answers wrongly.** A refused key, an unknown model or a malformed reply is
+`EngineError`, kept apart from `NoChange` and failed checks, so that a protocol fault is never read
+as a weak model.
+
+**The time limit passes.** Every process the launcher can find is ended, as when a crashed attempt is settled, and the outcome is `TimedOut`; a tokenless grandchild whose parent has exited is outside that, as above. Partial
+edits stay in the worktree for the second attempt. Whether a later attempt did anything is measured
+against the worktree as that attempt found it, never against the branch base, so a retry that leaves
+the first attempt's edits untouched is `NoChange`.
+
+**The engine sends the key back.** An engine or gateway may echo a key in an error body. Everything
+the launcher writes from the process's output (the log, `Detail`, the refused calls, findings built
+from them) is passed through a scrub that replaces the key, and its URL-encoded, base64 and
+JSON-escaped forms, with `[key]`, line by line. The JSON-escaped form is what a key holding a
+quotation mark or a backslash looks like inside `attempt-<n>.jsonl`, which is JSON lines.
+
+**The address answers a request with a redirect.** The probe refuses one. For the real request the
+kit cannot choose what Claude Code does, so the proof gives the stand-in a redirect on
+`POST /v1/messages` and refuses a version that goes to the second address.
+
+**The input does not fit.** Task plus findings over the size limit is refused before a process
+starts and uses no attempt. A first task that is too large is the user's to split; for the second
+attempt the session cuts the findings to the criteria that failed.
+
+**A project's settings try to redirect the process.** Observed on 2026-12-17 with Claude Code
+2.1.322: a project `settings.json` naming another base URL took all seven requests of an ordinary
+run. With `--restricted` the same project took none and the engine received all eight. Every launch
+uses `--restricted`, and the proof repeats this test.
+
+**Claude Code updates itself and a limit stops holding.** The new version has no recorded proof, so
+the proof runs before the next attempt, and a failure refuses the launch.
+
+**Managed settings exist on the machine.** `--restricted` still applies them, so the launcher
+refuses while such a file is present.
+
+**A check command needs a variable that was removed.** The check fails in the attempt and may pass
+in the session. The record lists the variables that were passed, so the two can be compared.
+
+**The session dies during an attempt.** The run stays open. The attempt is written to the record
+before anything starts, with the launcher's identity and a random token that the launcher also puts
+on the process's command line, as an argument of the key helper that the helper ignores. The
+process's own identity is added as soon as it has started, so an attempt that began always counts,
+and one whose identity was never written is still found by its token. The next prepare for the same
+work returns the run. A record that shows an attempt still running is settled before anything else:
+the launcher lists the machine's processes, ends each one that carries the token, is recorded for
+the attempt, or descends from one of those, and lists them again. Only a second listing with none
+left, and a worktree whose files have not changed for five seconds, lets it record `Crashed` and
+free the lane. Quiet is a further refusal, never the proof: a process waiting for a slow engine is
+found by its token, not by its silence. If a process cannot be ended, or files are still changing,
+it refuses with what it found, and uses no attempt: either the process it could not end, or, where no process was found, the path that was still changing. The attempt stays `Running`, so the lane stays closed, and the next call settles it again. A grandchild whose parent has exited, and whose
+command line holds no token, cannot be found; that is the limit of a guard rail, not a sandbox. So the guarantee is that no process the launcher can find is left, not that none exists, and the brief, the contract and the slices say the same.
+
+**Preparing is interrupted.** The record says `Preparing` before git is touched. Preparing holds
+`local-runs/prepare.lock`, which names the launcher and its start time as the lane lock does, from
+before the record is written until the run is `Open`. A prepare that finds the lock held by a live
+launcher is refused as `PrepareBusy` and touches nothing. One that takes a free or dead lock and finds a `Preparing` record first settles the dead prepare as it settles an attempt: git runs with `-c agentkit.prepare=<token>` for a random token the record holds, so the launcher lists the machine's processes, ends each that carries the token or descends from one that does, lists again, and goes on only when none is left; one it cannot end is refused as `StopUnconfirmed` and nothing is touched. It then looks at the worktree list: a worktree on the branch at the recorded path
+completes the run, a half-made one is removed and made again, and none at all starts over. Nothing in this uses an
+attempt, and no attempt starts from a run that is not `Open`.
+
+**A worktree changes owner and the launcher dies.** `--again` changes three records, in this order
+under `prepare.lock`: the new run is written first, `Preparing`, naming the worktree and holding
+`Takes`, the earlier run's identifier; the earlier run is then written `Superseded` with no
+worktree; the new run is last written `Open` with `Takes` cleared. While `Takes` is set the new run
+owns the path, whatever the earlier record says, so at no moment is there no owner or two. A prepare, a `--show` or a `--remove` that finds a run holding `Takes` first tries `prepare.lock` without waiting. Where a live launcher holds it, that launcher is still making the transfer: the call writes nothing, `--show` reports the run `Preparing`, and `--prepare` and `--remove` are refused as `PrepareBusy`. Where the lock is free or its holder is gone, the call takes it and completes the two remaining writes. Every write of the transfer, the original's last one included, re-reads both records under the lock and is made only from the state named for it. Marking the earlier run `Superseded` needs the new run `Preparing` holding `Takes` and the earlier run `Open`; one already `Superseded` is skipped. Writing the new run `Open` needs the new run `Preparing` holding the same `Takes` and the earlier run `Superseded`, which the write before it has just made, so an uninterrupted transfer and one finished after a crash take the same last step. From any other state, a new run already `Open` or further on included, a writer writes nothing, so a late write never replaces a record an attempt has since changed. A transfer completed this way uses no attempt.
+
+**Credentials outside the environment.** Git's credential helper is cleared for the process, so a
+check cannot push by accident. Code that sets out to use the Windows credential store still can.
+
+### Concurrency and ordering
+
+One attempt runs at a time on the machine, held by a lock file that names the launcher and the
+process it started, each with its start time so that a reused process id is not taken for it. A lock
+is taken over only after the settling above has found and ended the processes it can find. Preparing a run is
+serialised by its own short lock, so two prepares for one work never act on each other's half-made
+worktree, and an attempt in the lane does not hold up a prepare for other work. The worktree keeps the
+attempt apart from the user's checkout and from other sessions. The stored choice belongs to the
+repository, so all its worktrees share it, which lets a restarted session in another worktree find
+it. Two assignments in one repository at once therefore share one value, and the identifier keeps
+that from happening unseen: the second is refused its own value until the user adopts the first
+or replaces it, and only the assignment that holds the identifier clears it.
+
+### Alternatives considered
+
+- **Start the engine's session by hand and bring the result back.** Rejected: it moves the isolation,
+  the time limit and the record onto the user each time.
+- **An MCP tool the session calls to get code from the model.** Rejected: the model would write
+  without being able to read the project or run a check, or the tool would have to become an agent.
+- **A third provider in `policy/model-profiles.json`.** Rejected: every profile requires exactly the
+  two providers there, and the file is committed while an engine belongs to one person's machine.
+- **Give the local process no command at all, so nothing it wrote runs before the review.** Rejected
+  for now: the model could not see a failing test, which is most of what an attempt is for. It
+  is the cheap answer if the user refuses premise 5: one entry in the tool list.
+- **Run the local process under a separate Windows account.** Rejected for now: it keeps the checks
+  and protects the user's files, but needs an account, folder rights and tool access set up on each
+  PC. It is the thorough answer if the user refuses premise 5.
+- **Let `/next` finish a failed slice with the cloud model.** Rejected: it overrides the user's
+  choice without telling them until the end.
+- **`--bare` or `--safe-mode` instead of `--restricted`.** Rejected: neither confines the file tools
+  to the worktree.
+
+### Open questions
+
+- Whether an engine keeps to `contextTokens`. `CLAUDE_CODE_MAX_CONTEXT_TOKENS` changed the size
+  Claude Code reports, but no long conversation has been tried.
+- Whether the user's gateway answers `POST /v1/messages` for its local routes. The live trial, or
+  the engine's qualification, settles it.
