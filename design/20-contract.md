@@ -1050,11 +1050,14 @@ the files the kit writes, this section wins.
 - **Work gets two local attempts, a trial one.** More needs the user's word, passed as `--again`.
   An attempt counts from the moment its record is written, so one that began always counts, even
   if the launcher died. Maintained by `lib/local-run.ts`, whatever the session remembers.
-- **No attempt starts while the previous one cannot be shown to have stopped.** Showing it means
+- **No attempt starts while a process of the previous one can be found.** Finding it means listing
   every process on the machine that carries the attempt's token, is recorded for it, or descends from
-  one of those has been ended and a second listing finds none, and then the worktree has been quiet
-  for five seconds. Quiet alone never shows it. Maintained by `lib/local-run.ts`.
-- **An attempt leaves no process running, and the branch at the head the attempt started from.**
+  one of those; each is ended, a second listing finds none, and then the worktree has been quiet for
+  five seconds. Quiet alone never frees the lane. A process that cannot be ended refuses the start. A
+  grandchild whose parent has exited and whose command line holds no token cannot be found; that is
+  the limit of a guard rail, not a sandbox, and the guarantee is no more than this. Maintained by
+  `lib/local-run.ts`.
+- **An attempt leaves no process the launcher can find running, and the branch at the head the attempt started from.**
   A commit made by a check is undone by the launcher, which keeps the files as uncommitted changes
   and rejects the run. Maintained by `invoke-local-implementer.ts`.
 - **An open run is never given to another engine or run mode, and a run that is not `Open` takes no
@@ -1108,7 +1111,8 @@ export interface ImplementerChoice {
 //   stored it also writes a new identifier and the time, and returns the identifier. With a value
 //   stored under another identifier it writes nothing and gives Held, unless --replace is given.
 // --assignment <id> is the identifier the caller got from --set, or from --adopt. A caller that
-//   has none, or another, gets Held and no choice; no read hands the stored identifier back.
+//   has none, or another, gets Held and no choice; no read hands the stored identifier back. A
+//   restarted session that lost its identifier is such a caller: the skill asks the user once.
 // --adopt returns the stored identifier. The skill calls it only after the user has said to adopt
 //   the value held by another assignment.
 // --clear removes every one of those keys, but only when the caller's identifier matches the stored
@@ -1135,8 +1139,11 @@ export function proveIsolation(home: string, claude: string): Promise<{ Version:
 
 // lib/local-run.ts (RunRecord is run.json, under Persisted schemas)
 /** Prepared: new, or finished from Preparing by a holder that is gone. Open: the same engine and
- *  mode. Undelivered: accepted and not fully delivered, returned only to a request for the same
- *  engine and mode; a trial is never Undelivered. Throws OpenRunMismatch, PrepareBusy,
+  *  mode. Undelivered: accepted and not fully delivered, returned only to a request for the same
+ *  engine and mode; a trial is never Undelivered. With again it writes the new run first (naming the
+ *  worktree, Takes set), then marks the earlier run Superseded, then clears Takes; a call that finds
+ *  Takes set completes the remaining writes. A dead prepare is settled by its token before its
+ *  worktree is touched. Throws OpenRunMismatch, PrepareBusy,
  *  AttemptsSpent, WorktreeDirty. */
 export function openRun(home: string, record: RunRecord, again: boolean): { State: 'Prepared' | 'Open' | 'Undelivered'; Run: RunRecord };
 /** Lists the machine's processes, ends each that carries the attempt's token, is recorded for it
@@ -1169,14 +1176,17 @@ export function startStandIn(steps: StandInStep[]): Promise<{
 //   --attempt <run> [--findings-file <path>]
 //       → { State: 'Finished' | 'Failed', Outcome, AttemptsLeft, ChangedFiles, Refused, Detail }
 //   --reviewed <run> --reviewer <model> --snapshot <hash>     → { State: 'Reviewed' }
-//       <hash> is the EndSnapshot the reviewer was shown. A hash that is not the latest attempt's
-//       EndSnapshot is refused as ReviewStale.
+//       <hash> is the EndSnapshot the reviewer was shown. It covers the attempt's number and start
+//       head as well as its content, so a hash from another attempt never matches, whatever the
+//       files hold. A hash that is not the latest attempt's EndSnapshot is refused as ReviewStale.
 //   --close <run> --result accepted|rejected --reviewer <model> [--findings-file <path>]
 //       → { State: 'Closed', EngineLine }
 //   --delivered <run> [--commit <sha>] [--pull-request <n>]  → { State: 'Pending' | 'Delivered' }
 //       Records what exists, each as soon as it does; Delivered once both are recorded.
 //   --show <run>                    → the engine record, with SessionMayRun and, for an accepted
-//       run, what the branch and the repository's pull requests already hold (Commit, PullRequest)
+//       run, what the branch and the repository's pull requests already hold (Commit, PullRequest). Commit
+//       is the branch's head only when it is newer than the latest attempt's StartHead and its tree
+//       is that attempt's EndTree, else null; PullRequest only when its head is that commit
 //   --remove <run> [--discard]      → { State: 'Removed' }; a Superseded run is refused as NotOwner
 // A refusal prints { State: 'Refused', Code, Message }.
 // Exit 0; 1 for Failed or Refused; 2 on a bad argument.
@@ -1225,15 +1235,14 @@ SYSTEM or Administrators can read it, or group or others can off Windows.
 `run.json` in `~/.agent-kit-state/local-runs/<run id>/`, rewritten whole through a temporary file:
 `Run`, `State` (`Preparing`, `Open`, `Accepted`, `Rejected`, `Superseded`), `Trial`, `Engine`,
 `Address`, `Model`, `ClaudeVersion`, `Repository`, `Work`, `Branch`, `Base`, `Worktree` (null on a
-`Superseded` run, whose worktree its successor owns), `PreparePid` and `PrepareStarted` (the
-launcher preparing it, while `Preparing`), `Previous` (the run this one continued, or null),
+`Superseded` run, whose worktree its successor owns), `PreparePid`, `PrepareStarted` and `PrepareToken` (the launcher preparing it and the random token on its git commands' command lines, while `Preparing`), `Takes` (the earlier run whose worktree this one is taking over, set until the transfer is complete; while set, this run owns the path), `Previous` (the run this one continued, or null),
 `Variables` (names only), `DiffReviewedAt` and `ReviewedSnapshot` (the `EndSnapshot` the reviewer
 was shown; both cleared when an attempt starts), `Review` (`Result`, `Reviewer`, `Findings`, `ClosedAt`), `Delivery` (`None` for a
 trial or a rejected run, `Pending` once accepted, `Delivered`), `Commit`, `PullRequest` and
 `Attempts`. Each attempt has `Number`, `StartedAt`, `Token` (random, put on the process's command
 line), `LauncherPid`, `LauncherStarted`, `ChildPid`, `ChildStarted`, `StartHead` (the branch's head
-when the attempt began), `StartSnapshot`, `EndSnapshot` (a hash of the worktree's tracked and untracked
-content), `InputBytes`, `TaskSha256`, `FindingsSha256`, `Seconds`, `Outcome` (`Running` until it
+when the attempt began), `StartSnapshot`, `EndSnapshot` (a hash of the attempt's `Number`, its `StartHead`, and the worktree's tracked and
+untracked content), `EndTree` (the git tree of that content), `InputBytes`, `TaskSha256`, `FindingsSha256`, `Seconds`, `Outcome` (`Running` until it
 ends), `ReportedModel`, `Turns`, `InputTokens`, `OutputTokens`, `ChangedFiles` (against its own
 `StartSnapshot`), `Refused` (tool and input of each refused call, scrubbed) and `Detail` (scrubbed).
 The attempt is written, with the launcher's identity and token, before the process starts, and the
@@ -1292,7 +1301,10 @@ Refusals. None uses an attempt.
 opens a new run in that worktree, with two new attempts and `Previous` naming the earlier run; the
 earlier run becomes `Superseded`. The branch is then owned by the new run's worktree, so no second
 worktree is made, and the earlier run's `Worktree` becomes null so that only the new run can remove
-it. If the worktree was removed with `--discard`, the new run starts from `Base`.
+it. The transfer is three writes in a fixed order: the new run first, `Preparing`, naming the path and
+holding `Takes`; then the earlier run, `Superseded` with no worktree; then the new run `Open` with
+`Takes` cleared. While `Takes` is set the new run owns the path, and `--remove` through any other run
+is `NotOwner`; any call that finds `Takes` set completes the remaining writes, which repeat safely. If the worktree was removed with `--discard`, the new run starts from `Base`.
 
 ### Changes to earlier sections
 

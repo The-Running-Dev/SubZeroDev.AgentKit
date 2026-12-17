@@ -829,7 +829,10 @@ Acceptance:
     one run, and uses no attempt. `--attempt` on a run that is `Preparing` gives `NotOpen`. Two
     `--prepare` calls for one work at once leave one worktree and one run, and the second gives
     `PrepareBusy` while the first is alive; one whose launcher is gone is taken over. A `--prepare`
-    for other work is not held up by an attempt running in the lane.
+    for other work is not held up by an attempt running in the lane. A prepare killed while its
+    `git worktree add` runs on: the next prepare ends that process by its token and lists again
+    before it removes or remakes anything; one it cannot end gives `StopUnconfirmed` and touches
+    nothing.
   - S61.2 An attempt against the stand-in engine, scripted to edit a file and run a listed check,
     ends `Finished`, lists the file, and the record holds every field the contract names.
   - S61.3 With `GH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` and `SECRET_X` set in the
@@ -904,6 +907,11 @@ Acceptance:
   - S62.2b After `--again` the earlier run's `Worktree` is null and the new run's names the path.
     `--remove` on the `Superseded` run is refused with `NotOwner` and touches no path; `--remove
     --discard` through the new run removes the worktree.
+  - S62.2c `--again` killed after the new run is written and before the earlier run is `Superseded`,
+    and again after that and before the new run is `Open`: in both, exactly one run owns the path
+    (the one holding `Takes`), the next `--prepare`, `--show` or `--remove` completes the transfer,
+    `--remove` through the earlier run gives `NotOwner`, the edits are still in the worktree and no
+    attempt is used.
   - S62.3 `--prepare` for work that has an open run for the same engine and mode returns
     `State: 'Open'` with that run, its engine, its mode and its attempts left, and makes nothing.
   - S62.3a `--prepare` for work with an open run for another engine, or with `--trial` against a
@@ -921,13 +929,18 @@ Acceptance:
     child it had started is found by its token and ended, and the lane is freed only then. A
     grandchild that stays silent for longer than five seconds and descends from the child is also
     ended before `Crashed` is recorded; quiet alone never frees the lane.
+  - S62.4c A grandchild whose parent has exited and whose command line holds no token is not found,
+    so settling records `Crashed`; a text check shows the brief, the design, the contract invariant
+    and the failure mode each state that limit and none promises that no process exists.
   - S62.5 A second attempt started while one runs is refused with `LaneBusy`. A lock whose launcher
     and child are both gone is taken over; one whose child is still there is not.
   - S62.6 `--close` records the result, the reviewer and the findings, and returns the engine line
     exactly as the contract words it. A closed run takes no further attempt. `--close accepted`
     without `--reviewed` for the latest attempt's `EndSnapshot` is refused with `ReviewMissing`,
     and `--reviewed` with any other snapshot is refused with `ReviewStale`, including one from an
-    earlier attempt and one after a second attempt changed the worktree.
+    earlier attempt and one after a second attempt changed the worktree. Where the user commits
+    file X between two attempts and attempt two restores X's earlier content, so that both attempts
+    end on the same files, the two `EndSnapshot` values differ and the first is refused.
   - S62.6a An accepted run is `Delivery: 'Pending'` until `--delivered` has recorded both its
     commit and its pull request, each as soon as it exists. A new `--prepare` for that work with the
     same engine and mode returns `State: 'Undelivered'` with the run and makes nothing; one for
@@ -935,7 +948,10 @@ Acceptance:
     both are recorded it is `Delivered` and a new `--prepare` starts a new run.
   - S62.6b `--show` on an accepted run whose session died after the commit, or after the pull
     request, and before `--delivered`, reports the commit and the pull request the branch and the
-    repository already hold. Recording them and finishing the delivery makes no second commit and
+    repository already hold, the commit only when it is newer than the latest attempt's `StartHead`
+    and has its `EndTree`, the pull request only when its head is that commit. A user commit on the
+    branch before the last attempt, with the reviewed edits uncommitted, gives `Commit: null`: the
+    session commits the edits, records that commit, and the earlier one is never recorded. Recording them and finishing the delivery makes no second commit and
     opens no second pull request, and each interruption point is covered by a test.
   - S62.7 `--remove` on a worktree with uncommitted changes is refused with `WorktreeDirty` and
     removes nothing. With `--discard` the worktree goes, and the record and logs stay. `--remove`
@@ -997,12 +1013,16 @@ Acceptance:
     and no call but `--adopt` returns the stored identifier. The first assignment's own `--clear`
     removes its keys and no one else's.
   - S64.2 `--set session --slice S7` wins for S7 and leaves S8 on the assignment's value.
-  - S64.3 With a value stored, the script never gives `Ask: true`, so a resumed run asks nothing.
+  - S64.3 With a value stored and the caller's identifier, the script never gives `Ask: true`, so a
+    resumed run that holds its identifier asks nothing.
+  - S64.3a A restarted session with no identifier gets `Held` and no choice and asks the user once,
+    to adopt or to replace; after either it holds an identifier and asks nothing more.
   - S64.4 A stored engine that is now off, missing or invalid gives `Unavailable` and leaves the
     stored value as it was.
   - S64.5 `--clear` with the matching identifier removes the assignment's, the identifier's and
     every slice's key and no other git config. With nothing stored it succeeds.
-  - S64.6 The skill asks at most once, before the first slice. After two failed attempts it stops,
+  - S64.6 The skill asks at most once before the first slice, and once more only when a restart has
+    lost its identifier (S64.3a). After two failed attempts it stops,
     leaves the slice `todo`, keeps the stored value and asks who finishes. It names the three
     answers, "you finish this one", "finish the rest yourself" and "try it again", and what each
     stores.

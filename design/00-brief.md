@@ -345,7 +345,7 @@ one engine: an engine is an address that answers Anthropic's `POST /v1/messages`
 - On a PC with no engine switched on, every command behaves as it does today and asks nothing new.
 - With an engine switched on, `/implement` takes the writer from the request, or asks once with no
   default. `/next` does the same once, at the start of the assignment, for all slices or named
-  ones, and the answer survives compaction and restart without ever being committed. A second
+  ones, and the answer survives compaction and restart without ever being committed. A restarted session that still holds its assignment's identifier asks nothing; one that has lost it asks once whether to adopt the stored answer or replace it, because nothing stored tells it from another assignment. A second
   assignment in the same repository never changes or clears the first one's answer without the
   user saying so. Work that already has an open run is never given to another writer or run mode.
 - The local process reaches only the engine's address, holds no Anthropic, GitHub or other token,
@@ -353,9 +353,9 @@ one engine: an engine is an address that answers Anthropic's `POST /v1/messages`
   worktree, the listed check commands and four read-only git commands. A redirect answered to its
   requests is not followed. The engine's key appears in no file the kit writes, whatever the
   engine sends back.
-- An attempt ends at its time limit with nothing left running. Work gets at most two attempts, the
+- An attempt ends at its time limit with nothing left running that the launcher can find. Work gets at most two attempts, the
   second with findings attached, and an attempt that was started counts even if the launcher died.
-  An attempt that cannot be shown to have stopped blocks the next one. After that the run stops and
+  A process of an attempt that is found still running and cannot be ended blocks the next one; a grandchild whose parent has exited and whose command line holds no token cannot be found, which is the stated limit of a guard rail and not a sandbox. After that the run stops and
   the user picks who finishes, and "try it again" keeps what was written. An attempt never leaves
   the branch moved.
 - The pull request names the engine and model that wrote the change. A run is not finished until

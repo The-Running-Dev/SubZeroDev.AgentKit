@@ -1158,7 +1158,7 @@ running assignment passes the identifier it holds, and the skill keeps it in its
 compaction carries it. A value whose identifier is not the caller's, or a caller with none, is never
 read as the caller's, never overwritten and never cleared; the caller is told it is held, and the
 user decides to adopt it or replace it. Nothing stored tells a restarted session from another
-assignment, so no call hands an identifier back except `--set` and, on the user's word, `--adopt`.
+assignment, so no call hands an identifier back except `--set` and, on the user's word, `--adopt`. A session that holds its identifier asks nothing when it resumes; one that restarted and lost it is told `Held`, and the skill asks the user once to adopt or replace the value.
 
 **Run.** One piece of work given to one engine, with at most two attempts, or one for a trial. Its
 folder is `~/.agent-kit-state/local-runs/<run id>/`:
@@ -1233,16 +1233,14 @@ Code version is recorded, and a version with no pass starts no attempt.
    the branch back at the head this attempt started from (the run's base only when nothing was
    committed before), keeps the written files as uncommitted changes and rejects the run.
 7. A subagent on `opus` reads the diff, before the session runs anything from the worktree, and
-   the session records what it read (`--reviewed`, naming the attempt and the snapshot of the
-   diff the reviewer was shown). Then the session runs the project's checks
+   the session records what it read (`--reviewed`, naming the attempt and its snapshot, which holds the attempt's number and start head as well as the content the reviewer was shown). Then the session runs the project's checks
    itself, and the review is finished against the criteria.
 8. On success the session closes the run as accepted, then commits from the worktree and delivers as
    it does today. The pull request carries the engine line. The commit and the pull request are each
    recorded as soon as they exist (`--delivered`); until both are, the run is accepted but not
    delivered. A session that starts again, or one that died between making the commit or the pull
    request and recording it, first reads `--show`, which reports what the branch and the repository's
-   pull requests already hold, and does only what is missing: it never repeats a commit that is
-   there, and never opens a second pull request for the branch.
+   pull requests already hold, and does only what is missing: it never repeats a commit that is there, and never opens a second pull request for the branch. A commit counts as this run's delivery only when it is newer than the last attempt's start head and its tree is the tree the reviewer was shown (`EndTree`), and a pull request only when its head is that commit. A commit that was on the branch before the attempt, a user's for one, is never taken for the delivery: the reviewed edits are then still in the worktree and the session commits them.
 9. On failure the session makes the second attempt with the findings attached, in the same worktree.
    The findings are the failed criteria and the evidence for each, cut to fit the size limit. If
    that fails too, it closes the run as rejected and stops.
@@ -1337,15 +1335,22 @@ left, and a worktree whose files have not changed for five seconds, lets it reco
 free the lane. Quiet is a further refusal, never the proof: a process waiting for a slow engine is
 found by its token, not by its silence. If a process cannot be ended, or files are still changing,
 it refuses with what it found, and uses no attempt. A grandchild whose parent has exited, and whose
-command line holds no token, cannot be found; that is the limit of a guard rail, not a sandbox.
+command line holds no token, cannot be found; that is the limit of a guard rail, not a sandbox. So the guarantee is that no process the launcher can find is left, not that none exists, and the brief, the contract and the slices say the same.
 
 **Preparing is interrupted.** The record says `Preparing` before git is touched. Preparing holds
 `local-runs/prepare.lock`, which names the launcher and its start time as the lane lock does, from
 before the record is written until the run is `Open`. A prepare that finds the lock held by a live
-launcher is refused as `PrepareBusy` and touches nothing. One that takes a free or dead lock and
-finds a `Preparing` record looks at the worktree list: a worktree on the branch at the recorded path
+launcher is refused as `PrepareBusy` and touches nothing. One that takes a free or dead lock and finds a `Preparing` record first settles the dead prepare as it settles an attempt: git runs with `-c agentkit.prepare=<token>` for a random token the record holds, so the launcher lists the machine's processes, ends each that carries the token or descends from one that does, lists again, and goes on only when none is left; one it cannot end is refused as `StopUnconfirmed` and nothing is touched. It then looks at the worktree list: a worktree on the branch at the recorded path
 completes the run, a half-made one is removed and made again, and none at all starts over. Nothing in this uses an
 attempt, and no attempt starts from a run that is not `Open`.
+
+**A worktree changes owner and the launcher dies.** `--again` changes three records, in this order
+under `prepare.lock`: the new run is written first, `Preparing`, naming the worktree and holding
+`Takes`, the earlier run's identifier; the earlier run is then written `Superseded` with no
+worktree; the new run is last written `Open` with `Takes` cleared. While `Takes` is set the new run
+owns the path, whatever the earlier record says, so at no moment is there no owner or two. A
+prepare, a `--show` or a `--remove` that finds a run holding `Takes` completes the two remaining
+writes, which are the same whenever they are repeated, and uses no attempt.
 
 **Credentials outside the environment.** Git's credential helper is cleared for the process, so a
 check cannot push by accident. Code that sets out to use the Windows credential store still can.
