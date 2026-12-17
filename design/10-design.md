@@ -1154,9 +1154,11 @@ the engine on, checked when the engine is qualified, not here.
 config: `agentkit.implementer` for the assignment, and `agentkit.<slice>.implementer` for one
 slice, which wins. Beside the assignment's value sit `agentkit.implementerAssignment`, a random
 identifier made when the choice is first stored, and `agentkit.implementerSetAt`. A call from a
-running assignment passes the identifier it holds. A value whose identifier is not the caller's is
-never read as the caller's, never overwritten and never cleared; the caller is told it is held by
-another assignment, and the user decides to adopt it or replace it.
+running assignment passes the identifier it holds, and the skill keeps it in its task list so that
+compaction carries it. A value whose identifier is not the caller's, or a caller with none, is never
+read as the caller's, never overwritten and never cleared; the caller is told it is held, and the
+user decides to adopt it or replace it. Nothing stored tells a restarted session from another
+assignment, so no call hands an identifier back except `--set` and, on the user's word, `--adopt`.
 
 **Run.** One piece of work given to one engine, with at most two attempts, or one for a trial. Its
 folder is `~/.agent-kit-state/local-runs/<run id>/`:
@@ -1172,8 +1174,10 @@ folder is `~/.agent-kit-state/local-runs/<run id>/`:
 **Task.** The slice or request, its acceptance criteria, the contract sections it names, and the
 check commands. Never the whole `design/` folder. Task and findings together may not exceed the
 engine's `contextTokens` in bytes (about a quarter of the context in tokens, which leaves room for
-Claude Code's own prompt and the answer). A larger input is refused before it starts and uses no
-attempt, and the record keeps the size and a hash of what was delivered.
+Claude Code's own prompt and the answer). Three quarters of that is the task's and the last quarter
+is kept for findings, so a task that was admitted always leaves room for the findings of a second
+attempt. A task over its share, or findings over theirs, is refused before a process starts and
+uses no attempt, and the record keeps the size and a hash of what was delivered.
 
 **Isolation proof.** A short scripted conversation the launcher runs between the installed Claude
 Code and a stand-in engine inside the kit, which tries each forbidden thing once. A passing Claude
@@ -1210,9 +1214,11 @@ Code version is recorded, and a version with no pass starts no attempt.
    Claude Code version and the proof, writes the run record as `Preparing`, makes the worktree on
    the work's branch, and then marks the run `Open`. If the work already has an open run for the
    same engine and the same mode, that run is returned instead. An open run for another engine or
-   another mode is refused, and the answer names it. An accepted run whose delivery is not recorded
-   is returned as `Undelivered`, and the session carries on from step 8. A run left `Preparing`
-   is finished or redone from what git shows, and uses no attempt.
+   another mode is refused, and the answer names it. An accepted run whose delivery is not finished
+   is returned as `Undelivered` to a request for the same engine and mode, and refused to any other
+   as an open run is; the session then carries on from step 8. Preparation holds a short lock for
+   its whole length. A run left `Preparing` by a holder that is gone is finished or redone from what
+   git shows, and uses no attempt; one whose holder is alive is left alone and the call is refused.
 3. The session installs the project's dependencies in the worktree if it needs any, and only while
    `--show` says the session may run code there: before the first attempt, or after the diff of the
    latest attempt has been reviewed (step 7). A resumed run whose attempt has not been reviewed
@@ -1224,14 +1230,19 @@ Code version is recorded, and a version with no pass starts no attempt.
 6. The attempt ends when the process exits or the time limit ends its whole process tree. The
    launcher records the outcome, the refused calls, and the files that differ from the worktree as
    this attempt found it. It then checks the branch's head. If a check moved it, the launcher puts
-   the branch back where it was, keeps the written files as uncommitted changes and rejects the run.
+   the branch back at the head this attempt started from (the run's base only when nothing was
+   committed before), keeps the written files as uncommitted changes and rejects the run.
 7. A subagent on `opus` reads the diff, before the session runs anything from the worktree, and
-   the session records that it did (`--reviewed`). Then the session runs the project's checks
+   the session records what it read (`--reviewed`, naming the attempt and the snapshot of the
+   diff the reviewer was shown). Then the session runs the project's checks
    itself, and the review is finished against the criteria.
-8. On success the session closes the run as accepted, commits from the worktree, and delivers as it
-   does today. The pull request carries the engine line. The run records its commit and pull request
-   when they exist (`--delivered`); until then it is accepted but not delivered, and a session that
-   starts again resumes there.
+8. On success the session closes the run as accepted, then commits from the worktree and delivers as
+   it does today. The pull request carries the engine line. The commit and the pull request are each
+   recorded as soon as they exist (`--delivered`); until both are, the run is accepted but not
+   delivered. A session that starts again, or one that died between making the commit or the pull
+   request and recording it, first reads `--show`, which reports what the branch and the repository's
+   pull requests already hold, and does only what is missing: it never repeats a commit that is
+   there, and never opens a second pull request for the branch.
 9. On failure the session makes the second attempt with the findings attached, in the same worktree.
    The findings are the failed criteria and the evidence for each, cut to fit the size limit. If
    that fails too, it closes the run as rejected and stops.
@@ -1254,7 +1265,7 @@ The two ways to refuse it are under *Alternatives considered*.
 | `/next` resumes and the user has not answered | Stops again with the same question; the launcher refuses a third attempt | Unchanged |
 | "You finish this one" | Writes `session` for that slice, continues from the kept worktree, then returns to the engine for the next slice | Assignment value unchanged |
 | "Finish the rest yourself" | Writes `session` for the assignment | Replaced |
-| "Try it again" | Starts a new run with two new attempts in the kept worktree, with the earlier edits in it. The earlier run is marked `Superseded`. To start from nothing instead, the session removes the worktree with discard first | Unchanged |
+| "Try it again" | Starts a new run with two new attempts in the kept worktree, with the earlier edits in it. The earlier run is marked `Superseded` and gives its worktree to the new run, which alone can remove it. To start from nothing instead, the session removes the worktree with discard first | Unchanged |
 | The assignment ends | Reports, then clears every `agentkit` writer key | Cleared |
 
 It never moves work to the cloud model by itself. It does not go on to later slices either:
@@ -1288,8 +1299,9 @@ the first attempt's edits untouched is `NoChange`.
 
 **The engine sends the key back.** An engine or gateway may echo a key in an error body. Everything
 the launcher writes from the process's output (the log, `Detail`, the refused calls, findings built
-from them) is passed through a scrub that replaces the key, and its URL-encoded and base64 forms,
-with `[key]`, line by line.
+from them) is passed through a scrub that replaces the key, and its URL-encoded, base64 and
+JSON-escaped forms, with `[key]`, line by line. The JSON-escaped form is what a key holding a
+quotation mark or a backslash looks like inside `attempt-<n>.jsonl`, which is JSON lines.
 
 **The address answers a request with a redirect.** The probe refuses one. For the real request the
 kit cannot choose what Claude Code does, so the proof gives the stand-in a redirect on
@@ -1313,18 +1325,26 @@ refuses while such a file is present.
 **A check command needs a variable that was removed.** The check fails in the attempt and may pass
 in the session. The record lists the variables that were passed, so the two can be compared.
 
-**The session dies during an attempt.** The run stays open. The attempt is written to the record,
-with the launcher's identity, before anything starts, and the process's identity as soon as it has
-started, so an attempt that began always counts. The next prepare for the same work returns the
-run. A record that shows an attempt still running is settled before anything else: the launcher
-ends the recorded process tree, waits until no recorded process remains and the worktree has been
-quiet for five seconds, and only then records `Crashed` and frees the lane. If it cannot show that,
-it refuses with the process it found, and uses no attempt. A grandchild that outlived its parent
-is covered only by the quiet check; this is a guard rail, not a sandbox.
+**The session dies during an attempt.** The run stays open. The attempt is written to the record
+before anything starts, with the launcher's identity and a random token that the launcher also puts
+on the process's command line, as an argument of the key helper that the helper ignores. The
+process's own identity is added as soon as it has started, so an attempt that began always counts,
+and one whose identity was never written is still found by its token. The next prepare for the same
+work returns the run. A record that shows an attempt still running is settled before anything else:
+the launcher lists the machine's processes, ends each one that carries the token, is recorded for
+the attempt, or descends from one of those, and lists them again. Only a second listing with none
+left, and a worktree whose files have not changed for five seconds, lets it record `Crashed` and
+free the lane. Quiet is a further refusal, never the proof: a process waiting for a slow engine is
+found by its token, not by its silence. If a process cannot be ended, or files are still changing,
+it refuses with what it found, and uses no attempt. A grandchild whose parent has exited, and whose
+command line holds no token, cannot be found; that is the limit of a guard rail, not a sandbox.
 
-**Preparing is interrupted.** The record says `Preparing` before git is touched. The next prepare
-looks at the worktree list: a worktree on the branch at the recorded path completes the run, a
-half-made one is removed and made again, and none at all starts over. Nothing in this uses an
+**Preparing is interrupted.** The record says `Preparing` before git is touched. Preparing holds
+`local-runs/prepare.lock`, which names the launcher and its start time as the lane lock does, from
+before the record is written until the run is `Open`. A prepare that finds the lock held by a live
+launcher is refused as `PrepareBusy` and touches nothing. One that takes a free or dead lock and
+finds a `Preparing` record looks at the worktree list: a worktree on the branch at the recorded path
+completes the run, a half-made one is removed and made again, and none at all starts over. Nothing in this uses an
 attempt, and no attempt starts from a run that is not `Open`.
 
 **Credentials outside the environment.** Git's credential helper is cleared for the process, so a
@@ -1334,7 +1354,9 @@ check cannot push by accident. Code that sets out to use the Windows credential 
 
 One attempt runs at a time on the machine, held by a lock file that names the launcher and the
 process it started, each with its start time so that a reused process id is not taken for it. A lock
-is taken over only after the settling above shows the process tree is gone. The worktree keeps the
+is taken over only after the settling above has found and ended the process tree. Preparing a run is
+serialised by its own short lock, so two prepares for one work never act on each other's half-made
+worktree, and an attempt in the lane does not hold up a prepare for other work. The worktree keeps the
 attempt apart from the user's checkout and from other sessions. The stored choice belongs to the
 repository, so all its worktrees share it, which lets a restarted session in another worktree find
 it. Two assignments in one repository at once therefore share one value, and the identifier keeps

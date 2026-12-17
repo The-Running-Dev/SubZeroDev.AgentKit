@@ -1044,21 +1044,27 @@ the files the kit writes, this section wins.
 - **No key or token is in the environment, the arguments, the run record, an error text or the
   task, and none is in a file the launcher writes from the process's output**, whatever the engine
   sent back. The key is read from its file by a helper Claude Code calls, and every text from the
-  process is scrubbed of it before it is written. Maintained by `lib/local-launch.ts` and
+  process is scrubbed of it, in each of its forms (literal, URL-encoded, base64 and JSON-escaped),
+  before it is written. Maintained by `lib/local-launch.ts` and
   `lib/local-run.ts`.
 - **Work gets two local attempts, a trial one.** More needs the user's word, passed as `--again`.
   An attempt counts from the moment its record is written, so one that began always counts, even
   if the launcher died. Maintained by `lib/local-run.ts`, whatever the session remembers.
-- **No attempt starts while the previous one cannot be shown to have stopped.** Showing it means the
-  recorded process tree is gone and the worktree has been quiet for five seconds. Maintained by
-  `lib/local-run.ts`.
-- **An attempt leaves no process running, and the branch where it found it.** A commit made by a
-  check is undone by the launcher, which keeps the files as uncommitted changes and rejects the
-  run. Maintained by `invoke-local-implementer.ts`.
+- **No attempt starts while the previous one cannot be shown to have stopped.** Showing it means
+  every process on the machine that carries the attempt's token, is recorded for it, or descends from
+  one of those has been ended and a second listing finds none, and then the worktree has been quiet
+  for five seconds. Quiet alone never shows it. Maintained by `lib/local-run.ts`.
+- **An attempt leaves no process running, and the branch at the head the attempt started from.**
+  A commit made by a check is undone by the launcher, which keeps the files as uncommitted changes
+  and rejects the run. Maintained by `invoke-local-implementer.ts`.
 - **An open run is never given to another engine or run mode, and a run that is not `Open` takes no
   attempt.** Maintained by `lib/local-run.ts`.
 - **A writer's choice is changed or cleared only by the assignment that holds its identifier, or
-  by the user's word.** Maintained by `implementer-choice.ts`.
+  by the user's word, and no call returns a stored identifier except `--adopt` after the user chose
+  to adopt.** Maintained by `implementer-choice.ts`.
+- **A worktree is removed only through the one run that owns it, and a run is accepted only on a
+  diff that was read.** `Superseded` hands the worktree to the new run, and acceptance needs a
+  review of exactly the snapshot the last attempt ended on. Maintained by `lib/local-run.ts`.
 - **Nothing the local process wrote is run by the session before a reviewer has read the diff.**
   Maintained by the skills, which run code in the worktree only while `--show` gives
   `SessionMayRun: true`. This does not cover the checks the local process itself runs during an
@@ -1097,12 +1103,14 @@ export interface ImplementerChoice {
 }
 
 // CLI: node implementer-choice.ts [--repo-root .] [--slice S<n>] [--request local|session|<engine>]
-//        [--assignment <id>] [--set session|local:<engine> [--replace] | --clear]
+//        [--assignment <id>] [--set session|local:<engine> [--replace] | --clear | --adopt]
 // --set writes agentkit.implementer, or agentkit.<slice>.implementer with --slice. With no value
 //   stored it also writes a new identifier and the time, and returns the identifier. With a value
 //   stored under another identifier it writes nothing and gives Held, unless --replace is given.
-// --assignment <id> is the identifier the caller got from --set, or read from the stored value
-//   when the session has lost it. A read with another identifier gives Held and no choice.
+// --assignment <id> is the identifier the caller got from --set, or from --adopt. A caller that
+//   has none, or another, gets Held and no choice; no read hands the stored identifier back.
+// --adopt returns the stored identifier. The skill calls it only after the user has said to adopt
+//   the value held by another assignment.
 // --clear removes every one of those keys, but only when the caller's identifier matches the stored
 //   one; otherwise it removes nothing and gives Held. Writes nothing otherwise.
 // Exit 0; 1 when Unavailable or Held is set; 2 on a bad argument.
@@ -1116,7 +1124,9 @@ export interface LaunchPlan { Command: string; Args: string[]; Env: Record<strin
 export function planLaunch(input: LaunchInput): LaunchPlan;
 /** Throws the first broken rule as a Refusal. Pure: it reads the plan and the run's folders. */
 export function checkLaunch(plan: LaunchPlan, engine: LocalEngine, runFolder: string, inputBytes: number): void;
-/** Replaces the key, and its URL-encoded and base64 forms, with [key], line by line. */
+/** Replaces the key, and its URL-encoded, base64 and JSON-escaped forms, with [key], line by line.
+ *  The JSON-escaped form is the key as JSON.stringify writes it inside a string, which is how a
+ *  key holding a quotation mark, a backslash or a non-ASCII character appears in attempt-<n>.jsonl. */
 export function scrub(text: string, key: string | null): string;
 /** Runs the scripted conversation against this Claude Code version and records a pass. The
  *  conversation includes a redirect answered to POST /v1/messages and a second address that must
@@ -1124,19 +1134,22 @@ export function scrub(text: string, key: string | null): string;
 export function proveIsolation(home: string, claude: string): Promise<{ Version: string; Passed: boolean; Failed: string[] }>;
 
 // lib/local-run.ts (RunRecord is run.json, under Persisted schemas)
-/** Prepared: new, or finished from Preparing. Open: the same engine and mode. Undelivered: accepted,
- *  with no commit or pull request recorded. Throws OpenRunMismatch, AttemptsSpent, WorktreeDirty. */
+/** Prepared: new, or finished from Preparing by a holder that is gone. Open: the same engine and
+ *  mode. Undelivered: accepted and not fully delivered, returned only to a request for the same
+ *  engine and mode; a trial is never Undelivered. Throws OpenRunMismatch, PrepareBusy,
+ *  AttemptsSpent, WorktreeDirty. */
 export function openRun(home: string, record: RunRecord, again: boolean): { State: 'Prepared' | 'Open' | 'Undelivered'; Run: RunRecord };
-/** Ends a recorded process tree and returns once nothing is left and the worktree has been quiet
- *  for five seconds; records Crashed. Throws StopUnconfirmed. */
+/** Lists the machine's processes, ends each that carries the attempt's token, is recorded for it
+ *  or descends from one of those, lists them again, and returns once none is left and the worktree
+ *  has been quiet for five seconds; records Crashed. Throws StopUnconfirmed. */
 export function settleRun(home: string, run: string): Promise<RunRecord>;
 export function markDelivered(home: string, run: string, commit: string, pullRequest: number | null): void;
 export function readRun(home: string, run: string): RunRecord;
 export function saveRun(home: string, run: RunRecord): void;
 export function attemptsLeft(run: RunRecord): number;
 export function engineLine(run: RunRecord): string;
-/** Throws LaneBusy while the holder is alive and StopUnconfirmed when a recorded process cannot be
- *  shown to have stopped. Returns the release. */
+/** The lane covers attempts only. Throws LaneBusy while the holder is alive and StopUnconfirmed when
+ *  a recorded process cannot be shown to have stopped. Returns the release. */
 export function takeLane(home: string, holder?: { Run: string; Attempt: number }): () => void;
 
 // lib/stand-in-engine.ts
@@ -1152,15 +1165,19 @@ export function startStandIn(steps: StandInStep[]): Promise<{
 //   --prepare --engine <name> --request-file <path> [--trial] [--again] [--repo-root .]
 //       → { State: 'Prepared' | 'Open' | 'Undelivered', Run, Worktree, Branch, AttemptsLeft }
 //       --again on a rejected run with its worktree kept makes a new run in that worktree, with
-//       the edits in it, and marks the earlier run Superseded.
+//       the edits in it, marks the earlier run Superseded and gives the worktree to the new run.
 //   --attempt <run> [--findings-file <path>]
 //       → { State: 'Finished' | 'Failed', Outcome, AttemptsLeft, ChangedFiles, Refused, Detail }
-//   --reviewed <run> --reviewer <model>     → { State: 'Reviewed' }
+//   --reviewed <run> --reviewer <model> --snapshot <hash>     → { State: 'Reviewed' }
+//       <hash> is the EndSnapshot the reviewer was shown. A hash that is not the latest attempt's
+//       EndSnapshot is refused as ReviewStale.
 //   --close <run> --result accepted|rejected --reviewer <model> [--findings-file <path>]
 //       → { State: 'Closed', EngineLine }
-//   --delivered <run> --commit <sha> [--pull-request <n>]    → { State: 'Delivered' }
-//   --show <run>                    → the engine record, with SessionMayRun
-//   --remove <run> [--discard]      → { State: 'Removed' }
+//   --delivered <run> [--commit <sha>] [--pull-request <n>]  → { State: 'Pending' | 'Delivered' }
+//       Records what exists, each as soon as it does; Delivered once both are recorded.
+//   --show <run>                    → the engine record, with SessionMayRun and, for an accepted
+//       run, what the branch and the repository's pull requests already hold (Commit, PullRequest)
+//   --remove <run> [--discard]      → { State: 'Removed' }; a Superseded run is refused as NotOwner
 // A refusal prints { State: 'Refused', Code, Message }.
 // Exit 0; 1 for Failed or Refused; 2 on a bad argument.
 ```
@@ -1207,17 +1224,21 @@ SYSTEM or Administrators can read it, or group or others can off Windows.
 
 `run.json` in `~/.agent-kit-state/local-runs/<run id>/`, rewritten whole through a temporary file:
 `Run`, `State` (`Preparing`, `Open`, `Accepted`, `Rejected`, `Superseded`), `Trial`, `Engine`,
-`Address`, `Model`, `ClaudeVersion`, `Repository`, `Work`, `Branch`, `Base`, `Worktree`, `Previous`
-(the run this one continued, or null), `Variables` (names only), `DiffReviewedAt` (cleared when an
-attempt starts), `Review` (`Result`, `Reviewer`, `Findings`, `ClosedAt`), `Delivery` (`None` for a
+`Address`, `Model`, `ClaudeVersion`, `Repository`, `Work`, `Branch`, `Base`, `Worktree` (null on a
+`Superseded` run, whose worktree its successor owns), `PreparePid` and `PrepareStarted` (the
+launcher preparing it, while `Preparing`), `Previous` (the run this one continued, or null),
+`Variables` (names only), `DiffReviewedAt` and `ReviewedSnapshot` (the `EndSnapshot` the reviewer
+was shown; both cleared when an attempt starts), `Review` (`Result`, `Reviewer`, `Findings`, `ClosedAt`), `Delivery` (`None` for a
 trial or a rejected run, `Pending` once accepted, `Delivered`), `Commit`, `PullRequest` and
-`Attempts`. Each attempt has `Number`, `StartedAt`, `LauncherPid`, `LauncherStarted`, `ChildPid`,
-`ChildStarted`, `StartSnapshot`, `EndSnapshot` (a hash of the worktree's tracked and untracked
+`Attempts`. Each attempt has `Number`, `StartedAt`, `Token` (random, put on the process's command
+line), `LauncherPid`, `LauncherStarted`, `ChildPid`, `ChildStarted`, `StartHead` (the branch's head
+when the attempt began), `StartSnapshot`, `EndSnapshot` (a hash of the worktree's tracked and untracked
 content), `InputBytes`, `TaskSha256`, `FindingsSha256`, `Seconds`, `Outcome` (`Running` until it
 ends), `ReportedModel`, `Turns`, `InputTokens`, `OutputTokens`, `ChangedFiles` (against its own
 `StartSnapshot`), `Refused` (tool and input of each refused call, scrubbed) and `Detail` (scrubbed).
-The attempt is written, with the launcher's identity, before the process starts, and the child's
-identity as soon as it has started. `attempt-<n>.jsonl` is written through the same scrub.
+The attempt is written, with the launcher's identity and token, before the process starts, and the
+child's identity as soon as it has started; one whose child identity was never written is found by
+its token. `attempt-<n>.jsonl` is written through the same scrub.
 
 The writer's choice adds `agentkit.implementerAssignment` and `agentkit.implementerSetAt` to the
 git config keys, written and cleared with `agentkit.implementer`.
@@ -1237,7 +1258,7 @@ Attempt outcomes. All but `Finished` are failed attempts, and all count.
 | `Unreachable` | The address did not answer within ten seconds, or answered with a redirect | Second attempt, without findings |
 | `EngineError` | The engine answered with an error or an unreadable reply | Second attempt, with the error (scrubbed) |
 | `TimedOut` | The limit passed and the process tree was ended | Second attempt |
-| `HeadMoved` | The branch's head or the worktree's checked-out branch changed. The launcher resets the head to `Base`, deleting any ref the check made, and keeps the written files as uncommitted changes | Second attempt is refused; the run is rejected |
+| `HeadMoved` | The branch's head or the worktree's checked-out branch changed. The launcher resets the head to the attempt's `StartHead`, deleting any ref the check made, and keeps the written files as uncommitted changes | Second attempt is refused; the run is rejected |
 | `Crashed` | The process died, or the launcher did, and `settleRun` showed nothing of it is left | Second attempt |
 
 Refusals. None uses an attempt.
@@ -1255,19 +1276,23 @@ Refusals. None uses an attempt.
 | `UncleanEnvironment` | The plan has a variable outside the list above | A defect; stop |
 | `CredentialsPresent` | The run's `config/` holds sign-in data, settings, plugins, hooks or MCP servers | Report; stop |
 | `LaneBusy` | Another attempt is running | Wait for it, then retry |
+| `PrepareBusy` | The run is being prepared by a launcher that is alive | Wait for it, then retry |
+| `NotOwner` | `--remove` on a `Superseded` run, or on a run whose worktree another run owns | Remove through the owning run |
+| `ReviewStale` | `--reviewed` names a snapshot that is not the latest attempt's `EndSnapshot` | Read the diff of the latest attempt |
 | `StopUnconfirmed` | A recorded attempt's process tree could not be shown to be gone (names the process) | Report; stop. No attempt is used |
 | `OpenRunMismatch` | The work has an open run for another engine or run mode (names the run) | Continue that run, or remove it, then retry |
 | `NotOpen` | `--attempt` on a run that is `Preparing`, `Accepted`, `Rejected` or `Superseded` | A defect; stop |
-| `InputTooLarge` | Task plus findings exceed the size limit for `contextTokens` (gives both sizes) | Cut the findings to the failed criteria; the first task is the user's to split |
+| `InputTooLarge` | The task exceeds three quarters of the size limit for `contextTokens`, or the findings exceed the last quarter (gives both sizes) | Cut the findings to the failed criteria; a task is the user's to split, so a task that was admitted always leaves room for findings |
 | `Held` | The writer's value belongs to another assignment | Ask the user to adopt or replace it |
-| `ReviewMissing` | `--close accepted` with no `--reviewed` since the last attempt | Review the diff first |
+| `ReviewMissing` | `--close accepted` with no `--reviewed` for the latest attempt's `EndSnapshot` | Review the diff first |
 | `AttemptsSpent` | Two attempts made, or one for a trial, without `--again` | Stop; the user decides |
 | `WorktreeDirty` | `--remove` without `--discard` and uncommitted changes exist | Ask before discarding |
 
 **Attempts and `--again`.** `--again` on a run whose attempts are spent and whose worktree is kept
 opens a new run in that worktree, with two new attempts and `Previous` naming the earlier run; the
 earlier run becomes `Superseded`. The branch is then owned by the new run's worktree, so no second
-worktree is made. If the worktree was removed with `--discard`, the new run starts from `Base`.
+worktree is made, and the earlier run's `Worktree` becomes null so that only the new run can remove
+it. If the worktree was removed with `--discard`, the new run starts from `Base`.
 
 ### Changes to earlier sections
 
