@@ -125,6 +125,11 @@ export async function attempt(deps: Deps, runId: string) {
   const self = selfIdentity(api);
   const holder = { Run: record.Run, Attempt: number, LauncherPid: self.Pid, LauncherStarted: self.Started, ChildPid: null, ChildStarted: null };
   takeLane(home, holder, api);
+  const latest = readRun(home, runId);
+  if (!latest || latest.State !== 'Open' || latest.Attempts.length !== record.Attempts.length) {
+    releaseLane(home, holder);
+    throw new Refusal('LaneBusy', `Run ${runId} changed while this attempt waited for the lane; read it again.`);
+  }
   const startedMs = Date.now();
   const startHead = headOf(record.Worktree);
   const startFiles = snapshotFiles(record.Worktree);
@@ -168,10 +173,14 @@ export async function attempt(deps: Deps, runId: string) {
     const end = (code: number | null) => { if (ended) return; ended = true; clearTimeout(timer); done({ Code: code }); };
     const stop = () => {
       if (killing) return; killing = true;
-      const procs = api.List();
-      const roots = procs.filter(p => p.Pid === child.pid || p.Command.includes(attemptToken));
-      for (const p of tokenCarriers(procs, roots)) api.Kill(p.Pid);
+      try {
+        const procs = api.List();
+        const roots = procs.filter(p => p.Pid === child.pid || p.Command.includes(attemptToken));
+        for (const p of tokenCarriers(procs, roots)) api.Kill(p.Pid);
+      } catch { /* the listing failed; the client is still ended below */ }
       try { child.kill('SIGKILL'); } catch { /* gone */ }
+      // A grandchild that holds the pipes open would keep close from firing; give up on them after a short wait.
+      setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); end(null); }, 3000).unref();
     };
     const timer = setTimeout(() => { timedOut = true; stop(); }, deps.LimitMs ?? Engine.TimeLimitMinutes * 60000);
     const handle = (line: string) => {
@@ -198,7 +207,7 @@ export async function attempt(deps: Deps, runId: string) {
     child.stdin.end(taskText);
     if (child.pid) {
       entry.ChildPid = child.pid;
-      entry.ChildStarted = api.List().find(p => p.Pid === child.pid)?.Started ?? null;
+      try { entry.ChildStarted = api.List().find(p => p.Pid === child.pid)?.Started ?? null; } catch { entry.ChildStarted = null; }
       saveRun(home, record);
       updateLane(home, { ChildPid: entry.ChildPid, ChildStarted: entry.ChildStarted });
     }
@@ -216,7 +225,7 @@ export async function attempt(deps: Deps, runId: string) {
   entry.InputTokens = typeof res?.usage?.input_tokens === 'number' ? res.usage.input_tokens : null;
   entry.OutputTokens = typeof res?.usage?.output_tokens === 'number' ? res.usage.output_tokens : null;
   entry.Refused = [...refused];
-  const tail = scrub(clip(stderr.trim()), key);
+  const tail = clip(scrub(stderr.trim(), key));
   if (timedOut) return finish('TimedOut', `The attempt reached its limit of ${Math.round((deps.LimitMs ?? Engine.TimeLimitMinutes * 60000) / 1000)} seconds and the client was ended.`);
   const r = retry as { status: number | null; error: string } | null;
   if (r) {
@@ -226,7 +235,7 @@ export async function attempt(deps: Deps, runId: string) {
   }
   if (!res) return finish('EngineError', `The client ended without a result (exit ${outcome.Code}).${tail ? ` ${tail}` : ''}`);
   if (res.is_error || (outcome.Code !== 0 && outcome.Code !== null)) {
-    return finish('EngineError', `The client reported an error${res.api_error_status ? ` (HTTP ${res.api_error_status})` : ''}: ${clip(String(res.result ?? tail))}`);
+    return finish('EngineError', `The client reported an error${res.api_error_status ? ` (HTTP ${res.api_error_status})` : ''}: ${clip(scrub(String(res.result ?? tail), key))}`);
   }
   return finish('Finished', '');
 }
@@ -252,7 +261,7 @@ export async function cli(args: string[], env = process.env): Promise<{ Output: 
     return { Output: result, Code: result.State === 'Finished' ? 0 : 1 };
   } catch (error) {
     if (error instanceof Refusal) return { Output: { State: 'Refused', Code: error.Code, Message: error.message }, Code: 1 };
-    throw error;
+    return { Output: { State: 'Error', Message: (error as Error).message }, Code: 1 };
   }
 }
 
