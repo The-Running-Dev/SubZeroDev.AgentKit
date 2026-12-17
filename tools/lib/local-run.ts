@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { run } from './process.ts';
 import { removePath, renamePath } from './held-files.ts';
 import type { Runner } from './process.ts';
+import { createGh } from './github.ts';
 import { Refusal } from './local-launch.ts';
 import { stateDir } from './local-engines.ts';
 import type { LocalEngine } from './local-engines.ts';
@@ -357,6 +358,14 @@ function branchOwner(repository: string, branch: string, runner?: Runner): strin
 function ensureWorktree(record: RunRecord, runner?: Runner): void {
   if (worktreeMatches(record)) return;
   const w = wt(record);
+  if (existsSync(w)) {
+    // Edits are never thrown away to make a worktree again: a populated one is refused, and so is one whose state cannot be read
+    // when a transfer is carrying the earlier run's edits.
+    const status = gitIn(w, ['status', '--porcelain', '--untracked-files=all'], runner);
+    if ((status.code === 0 && status.stdout.trim()) || (status.code !== 0 && record.Takes !== null)) {
+      throw new Refusal('NotOwner', `The worktree ${w} is not on branch '${record.Branch}' and holds ${status.code === 0 ? 'uncommitted changes' : 'a state git cannot read'}; it was not replaced.`);
+    }
+  }
   gitIn(record.Repository, ['worktree', 'remove', '--force', w], runner);
   removePath(w, { Recursive: true, Force: true });
   gitIn(record.Repository, ['worktree', 'prune'], runner);
@@ -459,6 +468,9 @@ export function openRun(home: string, repoRoot: string, request: Request, engine
       if (w !== null && existsSync(w) && !worktreeMatches(earlier)) {
         throw new Refusal('NotOwner', `The worktree ${w} is not on branch '${earlier.Branch}'; it was not taken over.`);
       }
+      if (request.Branch !== earlier.Branch) {
+        throw new Refusal('OpenRunMismatch', `Run ${earlier.Run} is on branch '${earlier.Branch}' and --again continues it there; this request names '${request.Branch}'.`);
+      }
       const owner = branchOwner(earlier.Repository, request.Branch, deps.Runner);
       if (owner && (w === null || pathKey(owner) !== pathKey(w))) {
         throw new Refusal('NotOwner', `Branch '${request.Branch}' is checked out in ${owner}, which is not this run's worktree; it was not taken over.`);
@@ -472,7 +484,9 @@ export function openRun(home: string, repoRoot: string, request: Request, engine
       writeFileSync(join(folder, 'task.md'), request.Task);
       deps.OnStep?.('Taking');
       finishTransfer(home, record, deps, api);
-      return { State: 'Prepared', Run: readRun(home, record.Run) as RunRecord };
+      const made = readRun(home, record.Run) as RunRecord;
+      if (made.State !== 'Open') throw new Refusal('PrepareBusy', `Run ${earlier.Run} could not be handed over (the new run ${made.Run} is ${made.State}); it still owns its worktree.`);
+      return { State: 'Prepared', Run: made };
     }
     const record = stuck ?? blankRun(repoRoot, request, engine, trial);
     if (stuck) endPrepareProcesses(stuck, api);
@@ -593,9 +607,8 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run): { Commi
   }
   let pullRequest = record.PullRequest;
   if (!pullRequest && commit) {
-    const listed = runner('gh', ['pr', 'list', '--head', record.Branch, '--state', 'all', '--json', 'number,headRefOid', '--limit', '100'], { cwd: record.Repository });
-    let prs: { number: number; headRefOid: string }[] = [];
-    try { prs = listed.code === 0 ? JSON.parse(listed.stdout || '[]') : []; } catch { prs = []; }
+    const listed = createGh(runner).json<{ number: number; headRefOid: string }[]>(['pr', 'list', '--head', record.Branch, '--state', 'all', '--json', 'number,headRefOid', '--limit', '100'], { Cwd: record.Repository });
+    const prs = listed.Ok && Array.isArray(listed.Data) ? listed.Data : [];
     for (const pr of prs.sort((a, b) => a.number - b.number)) {
       const ok = pr.headRefOid === commit || gitIn(record.Repository, ['merge-base', '--is-ancestor', commit, pr.headRefOid], runner).code === 0;
       if (ok) { pullRequest = String(pr.number); break; }
@@ -639,6 +652,9 @@ export function removeRun(home: string, id: string, discard: boolean, deps: Open
     const w = record.Worktree;
     if (existsSync(w)) {
       const status = gitIn(w, ['status', '--porcelain', '--untracked-files=all']);
+      if (status.code !== 0 && !discard) {
+        throw new Refusal('WorktreeDirty', `git could not read the worktree ${w} (${(status.stderr.trim() || status.stdout.trim()).split('\n')[0]}), so it cannot be shown clean; --discard throws it away.`);
+      }
       if (status.code === 0 && status.stdout.trim() && !discard) {
         throw new Refusal('WorktreeDirty', `The worktree ${w} has uncommitted changes (${status.stdout.trim().split('\n')[0].trim()}); --discard throws them away.`);
       }

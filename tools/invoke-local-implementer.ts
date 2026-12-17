@@ -13,7 +13,7 @@ import type { Claude, Proof } from './lib/local-launch.ts';
 import {
   attemptsLeft, endAttempt, gitIn, headOf, isAlive, logFile, openRun, readRun, refsOf, runFolderOf, saveRun, selfIdentity,
   settleRun, sha256, snapshotFiles, snapshotHash, systemProcesses, takeLane, token, tokenCarriers, updateLane, writeStartFiles,
-  releaseLane, wt, closeRun, recordDelivery, removeRun, reviewRun, showRun, engineLineOf,
+  releaseLane, wt, closeRun, recordDelivery, removeRun, reviewRun, showRun, engineLineOf, listRuns, sameRepository,
 } from './lib/local-run.ts';
 import type { Attempt, Outcome, ProcessApi, Request, RunRecord } from './lib/local-run.ts';
 import type { Runner } from './lib/process.ts';
@@ -65,6 +65,17 @@ export function readRequest(path: string): Request {
   const checks = parsed.Checks;
   if (!Array.isArray(checks) || checks.some(c => typeof c !== 'string')) throw new Error("The request file needs 'Checks' as a list of command lines.");
   return { Work: text('Work'), Branch: text('Branch'), Base: text('Base'), Task: text('Task'), Checks: checks as string[] };
+}
+
+/** `--prepare`: ends and records any attempt a killed launcher left running for this work, then prepares. */
+export async function prepareSettled(deps: Deps, repoRoot: string, engineName: string, request: Request, trial: boolean, again = false) {
+  const api = deps.Api ?? systemProcesses;
+  for (const r of listRuns(deps.Home)) {
+    if (sameRepository(r.Repository, repoRoot) && r.Work === request.Work && (r.State === 'Open' || r.State === 'Rejected') && r.Attempts.some(a => a.Outcome === 'Running')) {
+      await settleRun(deps.Home, r, { Api: api, QuietMs: deps.QuietMs, Sleep: deps.Sleep });
+    }
+  }
+  return prepare(deps, repoRoot, engineName, request, trial, again);
 }
 
 export function prepare(deps: Deps, repoRoot: string, engineName: string, request: Request, trial: boolean, again = false) {
@@ -332,7 +343,7 @@ export async function cli(args: string[], env = process.env): Promise<{ Output: 
         let request: Request;
         try { request = readRequest(resolve(need('request-file'))); }
         catch (error) { return bad((error as Error).message); }
-        return { Output: prepare(deps, resolve(values['repo-root'] ?? '.'), need('engine'), request, !!values.trial, !!values.again), Code: 0 };
+        return { Output: await prepareSettled(deps, resolve(values['repo-root'] ?? '.'), need('engine'), request, !!values.trial, !!values.again), Code: 0 };
       }
       case 'attempt': {
         const result = await attempt(deps, named!, values['findings-file'] === undefined ? null : resolve(need('findings-file')));

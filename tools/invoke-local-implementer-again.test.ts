@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { attempt, close, prepare, remove, show } from './invoke-local-implementer.ts';
+import { attempt, close, prepare, prepareSettled, remove, show } from './invoke-local-implementer.ts';
 import { claude, filesUnder, recordOf, rig } from './lib/local-rig.ts';
 import type { Rig } from './lib/local-rig.ts';
 import { removePath } from './lib/held-files.ts';
@@ -193,6 +193,61 @@ test('S62.2a --again while the branch is owned by another worktree is NotOwner a
     assert.deepEqual(recordFiles(r).map(f => readFileSync(f, 'utf8')), before);
     assert.equal(recordOf(r, p.Run).State, 'Open');
   } finally { await r.Done(); }
+});
+
+test('S62.8 --again with a different branch is OpenRunMismatch and takes nothing: the earlier run stays Open with its edits', async () => {
+  const r = await rig();
+  try {
+    const p = spent(r);
+    const before = recordFiles(r).map(f => readFileSync(f, 'utf8'));
+    await refused(() => prepare(r.Deps, r.Repo, 'local1', { ...r.Request, Branch: 'work/other' }, false, true), 'OpenRunMismatch');
+    assert.deepEqual(recordFiles(r).map(f => readFileSync(f, 'utf8')), before);
+    assert.equal(recordOf(r, p.Run).State, 'Open'); assert.ok(existsSync(join(p.Worktree, 'b.txt')));
+  } finally { await r.Done(); }
+});
+
+test('S62.8a a worktree that holds edits and is not on the run branch is never replaced to make the worktree again', async () => {
+  const r = await rig();
+  try {
+    const p = spent(r);
+    git(p.Worktree, 'checkout', '-q', '-b', 'detour');
+    await refused(() => again(r), 'NotOwner');
+    assert.ok(existsSync(join(p.Worktree, 'b.txt')));
+    assert.equal(recordOf(r, p.Run).State, 'Open');
+  } finally { await r.Done(); }
+});
+
+test('S62.8b --remove of a worktree git cannot read is WorktreeDirty without --discard and removes nothing', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    makeFile(p.Worktree, 'b.txt');
+    // The repository forgets the worktree, so git run inside it fails.
+    removePath(join(r.Repo, '.git', 'worktrees'), { Recursive: true, Force: true });
+    await refused(() => remove(r.Deps, p.Run, false), 'WorktreeDirty');
+    assert.ok(existsSync(join(p.Worktree, 'b.txt')));
+  } finally { await r.Done(); }
+});
+
+test('S62.8c --prepare settles an attempt a killed launcher left running before it decides: the attempt is Crashed and counted, and --prepare --again hands over', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    running(r, p.Run);
+    const out = await prepareSettled(settle(r, procsOf([])), r.Repo, 'local1', r.Request, false, false);
+    assert.equal(out.State, 'Open'); assert.equal(out.AttemptsLeft, 1);
+    assert.equal(recordOf(r, p.Run).Attempts[0].Outcome, 'Crashed');
+  } finally { await r.Done(); }
+  const s = await rig();
+  try {
+    const p = first(s);
+    makeFile(p.Worktree, 'b.txt');
+    fake(s, p.Run); running(s, p.Run);
+    const out = await prepareSettled(settle(s, procsOf([])), s.Repo, 'local1', s.Request, false, true);
+    assert.equal(out.State, 'Prepared');
+    assert.equal(recordOf(s, p.Run).State, 'Superseded'); assert.equal(recordOf(s, p.Run).Attempts[1].Outcome, 'Crashed');
+    assert.equal(recordOf(s, out.Run).State, 'Open');
+  } finally { await s.Done(); }
 });
 
 // ---- S62.2c, 2d, 2e the three writes --------------------------------------------------------------------
