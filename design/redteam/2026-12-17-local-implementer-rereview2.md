@@ -24,7 +24,7 @@ Coverage: complete
 
 ## M1
 Severity: STRUCTURAL
-Status: unadjudicated
+Status: defect
 Claim: Delivery reconciliation has no specified identity check for the commit it discovers on the branch.
 Where: 10-design.md § Control flow step 8; 20-contract.md § Public surface (`--show`, `--delivered`) and § Persisted schemas; S62.6a–S62.6b
 Breaks when: A user commit B already exists on the retained branch before the last attempt. The model leaves additional uncommitted changes, the reviewer accepts the result, and the session dies before making the delivery commit. `--show` is told to report what the branch already holds, which is B. The correction specifies no check that B contains the accepted changes or represents this run's delivery.
@@ -34,7 +34,7 @@ Recommended: defect — The correction introduces a recovery decision based on a
 
 ## M2
 Severity: STRUCTURAL
-Status: unadjudicated
+Status: defect
 Claim: The new lost-identifier rule requires a user decision in a restart case that the plan still promises to resume without asking.
 Where: 00-brief.md § Done when; 10-design.md § Data model (Choice); 20-contract.md § Public surface (`--assignment`, `--adopt`); S64.1a, S64.3, S64.6
 Breaks when: A session restarts without its assignment ID and the original writer choice is still stored. The corrected CLI must give `Held` and no choice, and the skill can adopt only on the user's instruction. S64.3 still says the resumed run asks nothing with a stored value, and S64.6 allows only the initial writer question.
@@ -44,10 +44,25 @@ Recommended: defect — The corrected lost-ID behavior and the retained restart 
 
 ## M3
 Severity: BLOCKING
-Status: unadjudicated
+Status: defect
 Claim: A crash during worktree transfer can leave the retained branch without a durable owning run.
 Where: 20-contract.md § Persisted schemas and § Attempts and `--again`; 10-design.md § Failure modes (Preparing is interrupted); S62.2a–S62.2b
 Breaks when: Run A is durably marked `Superseded` and its worktree path cleared, then the launcher dies before saving the successor's ownership of the path. The spec only describes atomic replacement of an individual `run.json`. Its recovery clause covers `Preparing` records and provides no transition or reconciliation for an interrupted transfer. Writing the new owner first instead leaves both records claiming the path until the second write succeeds.
 Consequence: After the first ordering fails, the dirty worktree still holds the branch in Git, the earlier run refuses removal, and the successor has no durable grant of ownership. The documented `--again` and removal paths can no longer account for the retained edits.
 Cost: Cheap while the ownership rules and on-disk records are still being specified.
 Recommended: defect — The correction requires one owner while making the transition depend on separate durable writes with no defined recovery across them.
+
+## Adjudication of re-review 2
+
+Adjudicated 2026-12-17 against commit 7629d77 and the re-review at 861c859; every ruling below was confirmed by the user. The `Status:` line of M1 to M3 holds its ruling. F3, N3 and N5 keep their earlier ruling (`defect`) and are recorded here as not resolved by the correction. F4, F5 and N2 were fixed but each introduced a new defect (M1, M2, M3). F8, N1, N4, N6 and N7 were found resolved and are not re-ruled. Review budget: spent, with the one further review the user authorized. A sustained `BLOCKING` defect leaves the work `BLOCKED`.
+
+| ID | Original ruling | Re-review verdict | Ruling now | Clause | Breaks when |
+|---|---|---|---|---|---|
+| F3 | defect | NOT RESOLVED | defect | `10-design.md` Failure modes (a tokenless grandchild whose parent has exited "cannot be found") against the contract Invariant "No attempt starts while the previous one cannot be shown to have stopped" and the brief; S61.11c, S62.4b | A grandchild with no token on its command line outlives its parent: settling sees two empty listings and five quiet seconds, frees the lane, and attempt two starts beside it. The plan's own text promises a stop it says it cannot show. |
+| N3 | defect | NOT RESOLVED | defect | `10-design.md` Failure modes "Preparing is interrupted"; contract `PreparePid`/`PrepareStarted`; S61.1 | Prepare A is killed while its `git worktree add` subprocess still runs: B sees A's pid gone, takes over, and removes or remakes the worktree while Git populates it. |
+| N5 | defect | NOT RESOLVED | defect | `10-design.md` step 7; contract `--reviewed --snapshot` against `EndSnapshot`; S62.6, S63.5a | File X is committed by the user between attempts and attempt two restores X's old content: both attempts end with the same content hash although the second diff differs, so a late acknowledgment of the first hash passes. |
+| M1 | | | defect | `10-design.md` step 8; contract `--show`, `--delivered`; S62.6a, S62.6b | A user commit already on the branch before the last attempt is reported by `--show` as the delivery commit and recorded while the reviewed edits are still uncommitted. |
+| M2 | | | defect | `00-brief.md` Done when; contract `--assignment`/`--adopt`; S64.1a against S64.3, S64.6 | A session restarts without its assignment identifier: the corrected CLI returns `Held` and the user must be asked, while S64.3 and S64.6 promise a resumed run asks nothing. |
+| M3 | | | defect | Contract Persisted schemas and "Attempts and `--again`"; S62.2a, S62.2b | The launcher dies after run A is `Superseded` with its worktree cleared and before the successor records the path: the dirty worktree has no durable owner and `--remove` refuses A. Severity `BLOCKING`. |
+
+End state: `BLOCKED`. Sustained `BLOCKING`: M3 (F3 and N5 carry their earlier `BLOCKING` rulings). Sustained `STRUCTURAL`: N3, M1, M2. No ruling is `accepted risk`. The plan correction and any further review wait for a separate instruction.
