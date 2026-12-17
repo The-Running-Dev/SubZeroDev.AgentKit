@@ -263,7 +263,9 @@ for (const step of ['Taking', 'Superseded'] as const) {
         const records = listRuns(r.Home);
         const taker = records.find(x => x.Takes === p.Run) as RunRecord;
         assert.equal(taker.State, 'Preparing'); assert.equal(taker.Worktree, p.Worktree);
-        assert.equal(records.filter(x => x.Worktree === p.Worktree && x.State !== 'Superseded').length, 2 - (step === 'Superseded' ? 1 : 0) - (step === 'Superseded' ? 0 : 0) + (step === 'Superseded' ? 0 : 0) || 1);
+        // The taker holds Takes from the first write; the earlier run still names the worktree only until it is Superseded.
+        assert.equal(taker.Takes, p.Run);
+        assert.equal(recordOf(r, p.Run).Worktree !== null, step === 'Taking');
         if (how === 'prepare') assert.equal(first(r).State, 'Prepared');
         if (how === 'show') assert.equal(show(r.Deps, taker.Run).State, 'Open');
         if (how === 'remove') {
