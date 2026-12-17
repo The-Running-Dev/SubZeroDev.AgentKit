@@ -815,7 +815,7 @@ Acceptance:
 Out of scope: starting a model; writing an entry for the user.
 
 ## S61 — One confined attempt by a local engine, with a record
-Status: todo
+Status: done
 Delivers: A user can have a named engine write one change in a worktree of its own, knowing it could
 reach nothing but that engine, and read a record of what it did.
 Touches: `invoke-local-implementer.ts` (new), `lib/local-launch.ts` (new), `lib/local-run.ts` (new),
