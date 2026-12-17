@@ -916,6 +916,10 @@ Acceptance:
     `prepare.lock` write nothing and give `Preparing` or `PrepareBusy`. After a takeover has
     completed the transfer and an attempt is recorded in the new run, the original `--again`'s late
     final write is refused by its re-read and the attempt record is unchanged.
+  - S62.2e An uninterrupted `--again` reads the earlier run `Superseded` before its last write and
+    still writes the new run `Open` with `Takes` cleared; a `--again` killed between the second and
+    last writes is finished by the next call with that same last write. Each write has a test that
+    it is refused from any state but its own, and none changes a run that has an attempt.
   - S62.3 `--prepare` for work that has an open run for the same engine and mode returns
     `State: 'Open'` with that run, its engine, its mode and its attempts left, and makes nothing.
   - S62.3a `--prepare` for work with an open run for another engine, or with `--trial` against a
@@ -929,6 +933,10 @@ Acceptance:
     `Crashed`. A process that cannot be ended gives `StopUnconfirmed` naming it and uses no
     attempt. A lock naming a pid that is now another program, shown by a different start time, is
     not taken for the attempt's process.
+    - S62.4a2 A launcher killed, no process found, and an editor still writing to the worktree
+    through the five-second observation: `StopUnconfirmed` says none was found and names the path
+    that changed, the attempt stays `Running`, the lane stays closed and no attempt is used; once
+    the files have been quiet for five seconds the next call records `Crashed`.
   - S62.4b A launcher killed after the attempt record is written and before `ChildPid` is: the
     child it had started is found by its token and ended, and the lane is freed only then. A
     grandchild that stays silent for longer than five seconds and descends from the child is also
@@ -957,7 +965,10 @@ Acceptance:
     repository already hold, the commit only when it is reachable from the head, not from the latest attempt's
     `StartHead`, and has its `EndTree`; the pull request only when its head is that commit or
     descends from it. Where the user commits D after the delivery commit C and before `--show`, it
-    still reports C, and the session records it and commits nothing. A user commit on the
+    still reports C, and the session records it and commits nothing. Where a pull request is at C,
+    a later commit E restores the same tree and the branch head is beyond E, it reports C (the
+    oldest with that tree) and that pull request, records both, and makes no commit and no second
+    pull request. A user commit on the
     branch before the last attempt, with the reviewed edits uncommitted, gives `Commit: null`: the
     session commits the edits, records that commit, and the earlier one is never recorded. Recording them and finishing the delivery makes no second commit and
     opens no second pull request, and each interruption point is covered by a test.

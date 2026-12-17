@@ -1143,14 +1143,15 @@ export function proveIsolation(home: string, claude: string): Promise<{ Version:
  *  engine and mode; a trial is never Undelivered. With again it writes the new run first (naming the
  *  worktree, Takes set), then marks the earlier run Superseded, then clears Takes; a call that finds
  *  Takes set takes prepare.lock without waiting and completes the remaining writes only when it is
- *  free or its holder is gone; each write re-reads both records and writes only if they are as the
- *  writer expects. A dead prepare is settled by its token before its
+ *  free or its holder is gone; each write re-reads both records under the lock and is made only
+ *  from the state named for it under Attempts and --again, and writes nothing from any other. A dead prepare is settled by its token before its
  *  worktree is touched. Throws OpenRunMismatch, PrepareBusy,
  *  AttemptsSpent, WorktreeDirty. */
 export function openRun(home: string, record: RunRecord, again: boolean): { State: 'Prepared' | 'Open' | 'Undelivered'; Run: RunRecord };
 /** Lists the machine's processes, ends each that carries the attempt's token, is recorded for it
  *  or descends from one of those, lists them again, and returns once none is left and the worktree
- *  has been quiet for five seconds; records Crashed. Throws StopUnconfirmed. */
+ *  has been quiet for five seconds; records Crashed. Throws StopUnconfirmed for a process that could not be ended, or, with none found, for files
+ *  still changing. */
 export function settleRun(home: string, run: string): Promise<RunRecord>;
 export function markDelivered(home: string, run: string, commit: string, pullRequest: number | null): void;
 export function readRun(home: string, run: string): RunRecord;
@@ -1189,9 +1190,10 @@ export function startStandIn(steps: StandInStep[]): Promise<{
 //       run, what the branch and the repository's pull requests already hold (Commit, PullRequest). A
 //       run holding Takes whose prepare.lock has a live holder is reported Preparing and nothing is
 //       written. Commit
-//       is the first commit reachable from the branch's head and not from the latest attempt's
-//       StartHead whose tree is that attempt's EndTree, else null, so a later commit does not hide
-//       it; PullRequest only when its head is that commit or descends from it
+//       is the oldest commit reachable from the branch's head and not from the latest attempt's
+//       StartHead whose tree is that attempt's EndTree, else null, so neither a later commit nor a
+//       later one that restores the tree replaces it; PullRequest only when it is for this branch and
+//       its head is that commit or descends from it (the lowest number if several)
 //   --remove <run> [--discard]      → { State: 'Removed' }; a Superseded run is refused as NotOwner
 // A refusal prints { State: 'Refused', Code, Message }.
 // Exit 0; 1 for Failed or Refused; 2 on a bad argument.
@@ -1293,7 +1295,7 @@ Refusals. None uses an attempt.
 | `PrepareBusy` | The run is being prepared by a launcher that is alive | Wait for it, then retry |
 | `NotOwner` | `--remove` on a `Superseded` run, or on a run whose worktree another run owns | Remove through the owning run |
 | `ReviewStale` | `--reviewed` names a snapshot that is not the latest attempt's `EndSnapshot` | Read the diff of the latest attempt |
-| `StopUnconfirmed` | A process of a recorded attempt that the launcher found could not be ended (names the process) | Report; stop. No attempt is used |
+| `StopUnconfirmed` | A process of a recorded attempt that the launcher found could not be ended (names the process), or no process was found and the worktree's files were still changing after the five-second observation (says none was found and names the path that changed) | Report; stop. The attempt stays `Running`, the lane stays closed and no attempt is used; the next call settles it again |
 | `OpenRunMismatch` | The work has an open run for another engine or run mode (names the run) | Continue that run, or remove it, then retry |
 | `NotOpen` | `--attempt` on a run that is `Preparing`, `Accepted`, `Rejected` or `Superseded` | A defect; stop |
 | `InputTooLarge` | The task exceeds three quarters of the size limit for `contextTokens`, or the findings exceed the last quarter (gives both sizes) | Cut the findings to the failed criteria; a task is the user's to split, so a task that was admitted always leaves room for findings |
@@ -1309,7 +1311,7 @@ worktree is made, and the earlier run's `Worktree` becomes null so that only the
 it. The transfer is three writes in a fixed order: the new run first, `Preparing`, naming the path and
 holding `Takes`; then the earlier run, `Superseded` with no worktree; then the new run `Open` with
 `Takes` cleared. While `Takes` is set the new run owns the path, and `--remove` through any other run
-is `NotOwner`; a call that finds `Takes` set takes `prepare.lock` without waiting and completes the remaining writes only when it is free or its holder is gone; with a live holder it writes nothing and reports the run `Preparing` (`--prepare` and `--remove` give `PrepareBusy`). Each write re-reads both records and writes only if they are as that writer expects, so a late write never replaces a record that has moved on. If the worktree was removed with `--discard`, the new run starts from `Base`.
+is `NotOwner`; a call that finds `Takes` set takes `prepare.lock` without waiting and completes the remaining writes only when it is free or its holder is gone; with a live holder it writes nothing and reports the run `Preparing` (`--prepare` and `--remove` give `PrepareBusy`). Each write re-reads both records under the lock and is made only from the state named for it. The earlier run is marked `Superseded` when the new run is `Preparing` holding `Takes` and the earlier run is `Open` (one already `Superseded` is skipped); the new run is written `Open` with `Takes` cleared when it is `Preparing` holding the same `Takes` and the earlier run is `Superseded`, the state the write before it has just made, so an uninterrupted transfer and one finished after a crash take the same last step. From any other state a writer writes nothing, so a late write never replaces a record that has moved on. If the worktree was removed with `--discard`, the new run starts from `Base`.
 
 ### Changes to earlier sections
 
