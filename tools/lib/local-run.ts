@@ -189,11 +189,32 @@ export const refsOf = (worktree: string): Record<string, string> => {
   return out;
 };
 
+/** Branches that belong to a checkout other than this worktree: another run's work, or the user's own. A check's cleanup never touches them. */
+export function otherCheckouts(worktree: string): Set<string> {
+  const out = new Set<string>();
+  const r = gitIn(worktree, ['worktree', 'list', '--porcelain']);
+  if (r.code !== 0) return out;
+  const here = resolve(worktree).toLowerCase();
+  for (const block of r.stdout.split(/\r?\n\r?\n/)) {
+    const path = /^worktree (.+)$/m.exec(block)?.[1], branch = /^branch (.+)$/m.exec(block)?.[1];
+    if (path && branch && resolve(path.trim()).toLowerCase() !== here) out.add(branch.trim());
+  }
+  return out;
+}
+/** The refs a check in the worktree could have made or moved: local branches and tags, less the other checkouts' branches. */
+const ownedRefs = (worktree: string): Record<string, string> => {
+  const skip = otherCheckouts(worktree), out: Record<string, string> = {};
+  for (const [name, id] of Object.entries(refsOf(worktree))) {
+    if ((name.startsWith('refs/heads/') || name.startsWith('refs/tags/')) && !skip.has(name)) out[name] = id;
+  }
+  return out;
+};
+
 /** Puts the run's branch back at the attempt's start head and removes any ref a check made. The written files stay as changes. */
 export function restoreHead(run_: RunRecord, attempt: Attempt, refsBefore: Record<string, string>): void {
   const w = run_.Worktree;
   gitIn(w, ['symbolic-ref', 'HEAD', `refs/heads/${run_.Branch}`]);
-  for (const [name, id] of Object.entries(refsOf(w))) {
+  for (const [name, id] of Object.entries(ownedRefs(w))) {
     if (!(name in refsBefore)) gitIn(w, ['update-ref', '-d', name]);
     else if (refsBefore[name] !== id) gitIn(w, ['update-ref', name, refsBefore[name]]);
   }
@@ -221,7 +242,7 @@ export function endAttempt(home: string, record: RunRecord, attempt: Attempt, ou
     if (result === 'Finished' || result === 'NoChange') result = 'HeadMoved';
     if (result === 'HeadMoved') detail = detail || 'A command left the branch at another commit; the branch was put back and the written files kept as changes.';
   } else {
-    const after = refsOf(record.Worktree);
+    const after = ownedRefs(record.Worktree);
     for (const [name, id] of Object.entries(after)) {
       if (!(name in refsBefore) && result === 'Finished') { result = 'HeadMoved'; detail = `A command made the ref ${name} (${id}); it was removed.`; }
       if (!(name in refsBefore)) gitIn(record.Worktree, ['update-ref', '-d', name]);

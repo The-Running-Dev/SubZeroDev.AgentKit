@@ -1,0 +1,52 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { otherCheckouts, refsOf, restoreHead } from './local-run.ts';
+import type { Attempt, RunRecord } from './local-run.ts';
+
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd, encoding: 'utf8' }).trim();
+
+function repo() {
+  const base = mkdtempSync(join(tmpdir(), 'agentkit-run-'));
+  const main = join(base, 'main');
+  execFileSync('git', ['init', '-q', '-b', 'main', main]);
+  writeFileSync(join(main, 'a.txt'), 'a\n');
+  git(main, 'add', 'a.txt');
+  git(main, 'commit', '-q', '-m', 'first');
+  const worktree = join(base, 'run');
+  git(main, 'worktree', 'add', '-q', '-b', 'work/w1', worktree);
+  return { base, main, worktree, start: git(worktree, 'rev-parse', 'HEAD') };
+}
+
+test('S61.11a undoing a moved head leaves another checkout\'s branch, the user\'s branch and remote refs alone, and removes what a check made', () => {
+  const { base, main, worktree, start } = repo();
+  const before = refsOf(worktree);
+  // Made while the attempt runs, by someone else: another work's worktree and branch, and a remote ref.
+  git(main, 'worktree', 'add', '-q', '-b', 'work/w2', join(base, 'w2'));
+  git(main, 'update-ref', 'refs/remotes/origin/main', start);
+  // Made by the check: a commit on the run's branch and a tag.
+  writeFileSync(join(worktree, 'b.txt'), 'b\n');
+  git(worktree, 'add', 'b.txt');
+  git(worktree, 'commit', '-q', '-m', 'by a check');
+  git(worktree, 'tag', 'made-by-check');
+  // The user commits to main in the main checkout meanwhile.
+  writeFileSync(join(main, 'u.txt'), 'u\n');
+  git(main, 'add', 'u.txt');
+  git(main, 'commit', '-q', '-m', 'user');
+  const mainHead = git(main, 'rev-parse', 'main');
+
+  const record = { Worktree: worktree, Branch: 'work/w1' } as RunRecord;
+  restoreHead(record, { StartHead: start } as Attempt, before);
+
+  const after = refsOf(worktree);
+  assert.equal(after['refs/heads/work/w1'], start);
+  assert.equal(after['refs/heads/main'], mainHead, 'the user\'s commit to main stays');
+  assert.ok(after['refs/heads/work/w2'], 'the other work\'s branch stays');
+  assert.ok(after['refs/remotes/origin/main'], 'a remote ref stays');
+  assert.equal(after['refs/tags/made-by-check'], undefined, 'a tag a check made is removed');
+  assert.deepEqual([...otherCheckouts(worktree)].sort(), ['refs/heads/main', 'refs/heads/work/w2']);
+});
