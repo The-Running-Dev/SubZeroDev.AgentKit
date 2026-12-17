@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { attempt, prepare } from './invoke-local-implementer.ts';
 import { claude, filesUnder, KEY, quiet, recordOf, rig } from './lib/local-rig.ts';
+import { removePath } from './lib/held-files.ts';
 import type { Rig } from './lib/local-rig.ts';
 import { startStandIn } from './lib/stand-in-engine.ts';
 import { planLaunch, proveIsolation, Refusal, runClient } from './lib/local-launch.ts';
@@ -99,12 +100,12 @@ test('S61.1 a second prepare for the same work is PrepareBusy while the first is
     writeFileSync(lock, JSON.stringify({ Work: 'w1', Pid: process.pid, Started: me().Started }));
     await refused(() => prepare({ ...r.Deps, Api: systemProcesses }, r.Repo, 'local1', r.Request, false), 'PrepareBusy');
     assert.equal(recordFiles(r).length, 0);
-    rmSync(lock, { force: true });
+    removePath(lock, { Force: true });
     const laneLock = join(runsOf(r), 'lock');
     writeFileSync(laneLock, JSON.stringify({ Run: 'other', Attempt: 1, LauncherPid: process.pid, LauncherStarted: me().Started, ChildPid: null, ChildStarted: null }));
     const other = prepare({ ...r.Deps, Api: systemProcesses }, r.Repo, 'local1', { ...r.Request, Work: 'w2', Branch: 'work/w2' }, false);
     assert.equal(other.State, 'Prepared');
-    rmSync(laneLock, { force: true });
+    removePath(laneLock, { Force: true });
     writeFileSync(lock, JSON.stringify({ Work: 'w1', Pid: 4_000_000, Started: 'long ago' }));
     assert.equal(prepare({ ...r.Deps, Api: systemProcesses }, r.Repo, 'local1', r.Request, false).State, 'Prepared');
   } finally { await r.Done(); }

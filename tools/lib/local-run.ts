@@ -1,8 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { run } from './process.ts';
+import { removePath, renamePath } from './held-files.ts';
 import type { Runner } from './process.ts';
 import { Refusal } from './local-launch.ts';
 import { stateDir } from './local-engines.ts';
@@ -41,7 +42,7 @@ export function saveRun(home: string, record: RunRecord): void {
   mkdirSync(folder, { recursive: true });
   const target = join(folder, 'run.json'), temp = join(folder, `run.json.${process.pid}.tmp`);
   writeFileSync(temp, `${JSON.stringify(record, null, 2)}\n`);
-  renameSync(temp, target);
+  renamePath(temp, target);
 }
 export function readRun(home: string, id: string): RunRecord | null {
   try { return JSON.parse(readFileSync(join(runFolderOf(home, id), 'run.json'), 'utf8')) as RunRecord; } catch { return null; }
@@ -117,7 +118,7 @@ export function takeLane(home: string, holder: LaneHolder, api: ProcessApi = sys
         throw new Refusal('LaneBusy', `Attempt ${current.Attempt} of run ${current.Run} holds the lane (launcher ${current.LauncherPid}${current.ChildPid ? `, child ${current.ChildPid}` : ''}).`);
       }
     }
-    rmSync(file, { force: true });
+    removePath(file, { Force: true });
   }
   throw new Refusal('LaneBusy', 'The lane was taken by another attempt while this one was starting.');
 }
@@ -127,7 +128,7 @@ export function updateLane(home: string, patch: Partial<LaneHolder>): void {
 }
 export function releaseLane(home: string, holder: LaneHolder): void {
   const current = readLane(home);
-  if (current && current.Run === holder.Run && current.Attempt === holder.Attempt && current.LauncherPid === holder.LauncherPid) rmSync(laneFile(home), { force: true });
+  if (current && current.Run === holder.Run && current.Attempt === holder.Attempt && current.LauncherPid === holder.LauncherPid) removePath(laneFile(home), { Force: true });
 }
 
 // ---- Git helpers ------------------------------------------------------------------------------
@@ -170,7 +171,7 @@ export function treeOf(worktree: string): string | null {
     if (gitIn(worktree, ['add', '-A'], run, env).code !== 0) return null;
     const r = gitIn(worktree, ['write-tree'], run, env);
     return r.code === 0 ? r.stdout.trim() : null;
-  } finally { rmSync(index, { force: true }); }
+  } finally { removePath(index, { Force: true }); }
 }
 
 /** Size and time of every file but .git's, as the worktree is right now. */
@@ -292,7 +293,7 @@ export async function settleRun(home: string, record: RunRecord, deps: SettleDep
   }
   endAttempt(home, record, attempt, 'Crashed', 'The launcher ended before it recorded how the attempt finished.', refsOf(record.Worktree), Date.parse(attempt.StartedAt));
   const lane = readLane(home);
-  if (lane && lane.Run === record.Run && lane.Attempt === attempt.Number) rmSync(laneFile(home), { force: true });
+  if (lane && lane.Run === record.Run && lane.Attempt === attempt.Number) removePath(laneFile(home), { Force: true });
   saveRun(home, record);
   return record;
 }
@@ -306,14 +307,14 @@ function takePrepareLock(home: string, work: string, api: ProcessApi): () => voi
   const file = prepareLockFile(home);
   const mine: PrepareHolder = { Work: work, ...(() => { const s = selfIdentity(api); return { Pid: s.Pid, Started: s.Started }; })() };
   for (let tries = 0; tries < 3; tries++) {
-    try { writeFileSync(file, JSON.stringify(mine), { flag: 'wx' }); return () => { rmSync(file, { force: true }); }; }
+    try { writeFileSync(file, JSON.stringify(mine), { flag: 'wx' }); return () => { removePath(file, { Force: true }); }; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
     let current: PrepareHolder | null = null;
     try { current = JSON.parse(readFileSync(file, 'utf8')) as PrepareHolder; } catch { /* unreadable: stale */ }
     if (current && isAlive(api.List(), current.Pid, current.Started)) {
       throw new Refusal('PrepareBusy', `A prepare for '${current.Work}' is running (process ${current.Pid}).`);
     }
-    rmSync(file, { force: true });
+    removePath(file, { Force: true });
   }
   throw new Refusal('PrepareBusy', 'Another prepare took the lock while this one was starting.');
 }
@@ -361,7 +362,7 @@ export function openRun(home: string, repoRoot: string, request: Request, engine
     writeFileSync(join(folder, 'task.md'), request.Task);
     if (!worktreeMatches(record)) {
       gitIn(record.Repository, ['worktree', 'remove', '--force', record.Worktree], deps.Runner);
-      rmSync(record.Worktree, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      removePath(record.Worktree, { Recursive: true, Force: true });
       gitIn(record.Repository, ['worktree', 'prune'], deps.Runner);
       const hasBranch = gitIn(record.Repository, ['show-ref', '--verify', '--quiet', `refs/heads/${record.Branch}`], deps.Runner).code === 0;
       const prefix = ['-c', `agentkit.prepare=${record.PrepareToken}`, 'worktree', 'add'];

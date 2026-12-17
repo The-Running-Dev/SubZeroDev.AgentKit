@@ -8,6 +8,7 @@ import type { Runner } from './process.ts';
 import { startStandIn } from './stand-in-engine.ts';
 import type { LocalEngine } from './local-engines.ts';
 import { stateDir } from './local-engines.ts';
+import { removePath } from './held-files.ts';
 
 // Everything about how the client is started for a local engine: which program, which arguments,
 // which environment, whether a plan is safe to run, and the proof that the client keeps to it.
@@ -235,7 +236,7 @@ export async function proveIsolation(home: string, claude: Claude, deps: ProofDe
     if (second.Requests.length && !Failed.some(f => f.startsWith('the second server'))) Warnings.push('the client follows a redirect the engine answers with, so an engine that redirects sends the conversation to the address it names');
   } finally {
     await first.Stop(); await second.Stop();
-    try { (await import('node:fs')).rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* left in the temp folder */ }
+    try { removePath(root, { Recursive: true, Force: true }); } catch { /* left in the temp folder */ }
   }
   return { Version: claude.Version, Passed: Failed.length === 0, Failed, Warnings };
 }
