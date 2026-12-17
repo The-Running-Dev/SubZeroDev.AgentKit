@@ -1024,3 +1024,210 @@ None added. The update command writes the chat-bundle record only through
   optional `RunTimers` (`Limit`, `Drain`), each defaulting to the real timer.
 - ~~Whether `findClockComparisons` shares the held-file scan's lexer.~~ Settled by S58: it does,
   through `lex` exported from `tools/lib/held-files.ts`; the held-file tests are unchanged.
+
+## Round 2026-12-17 — a local model can write the code when the user asks for it
+
+To be built. `design/10-design.md` § *Round 2026-12-17* is the design. Where this section conflicts
+with an earlier one on who writes a change, the pull request description, the attribution rule or
+the files the kit writes, this section wins.
+
+### Invariants
+
+- **With no engine switched on and none named, no command behaves differently.** Maintained by
+  `implementer-choice.ts` and the skills that call it.
+- **The kit never chooses or replaces the writer by itself.** No failure moves work from a local
+  engine to the cloud, or back. Maintained by `/implement` and `/next`.
+- **A switched-off engine runs only as a trial that names it.** Maintained by
+  `invoke-local-implementer.ts`.
+- **The local process starts only from a launch plan that `checkLaunch` passed**, on a Claude Code
+  version whose isolation proof is recorded. Maintained by `lib/local-launch.ts`.
+- **No key or token is in the environment, the arguments, the run record, an error text or the
+  task.** The key is read from its file by a helper Claude Code calls. Maintained by
+  `lib/local-launch.ts` and `lib/local-run.ts`.
+- **Work gets two local attempts, a trial one.** More needs the user's word, passed as `--again`.
+  Maintained by `lib/local-run.ts`, whatever the session remembers.
+- **An attempt leaves no process running and no commit.** Maintained by
+  `invoke-local-implementer.ts`.
+- **Nothing the local process wrote is run by the session before a reviewer has read the diff.**
+  Maintained by the skills. This does not cover the checks the local process itself runs during an
+  attempt: those execute model-written code, under the user's account, before any review.
+- **Nothing in code, tests or skills names one engine product.**
+
+### Public surface
+
+```ts
+// lib/local-engines.ts
+export interface LocalEngine {
+  Name: string; Address: string; Model: string; ContextTokens: number;
+  TimeLimitMinutes: number; Enabled: boolean; KeyFile: string | null;
+}
+export interface InvalidEngine { Name: string; Field: string; Message: string }
+/** A missing file or key gives two empty lists. An entry with a fault is Invalid, never on. */
+export function readLocalEngines(home: string): { Engines: LocalEngine[]; Invalid: InvalidEngine[] };
+/** Throws KeyFileMissing or KeyFileUnsafe. Returns the path, never the key. */
+export function checkKeyFile(home: string, engine: LocalEngine, run?: Runner): string | null;
+/** One request to the address, not following redirects; any answer but a redirect is reachable. */
+export function reachEngine(engine: LocalEngine, waitMs?: number): Promise<{ Reachable: boolean; Detail: string }>;
+
+// CLI: node local-engines.ts [--check <name>]
+// Output: { Engines, Invalid } or { Engine, KeyFile: 'Ok' | 'None', Reachable, Detail }.
+// Read-only. Exit 0; 1 when --check finds a fault; 2 on a bad argument.
+
+// implementer-choice.ts
+export interface ImplementerChoice {
+  Choice: string | null;      // 'session', 'local:<name>', or null when the user must be asked
+  Source: 'Request' | 'Slice' | 'Assignment' | 'NoEngine' | 'None';
+  Ask: boolean;
+  Options: string[];          // the engines switched on, then 'session'; empty unless Ask
+  Unavailable: string | null; // why a chosen engine cannot be used
+}
+
+// CLI: node implementer-choice.ts [--repo-root .] [--slice S<n>] [--request local|session|<engine>]
+//        [--set session|local:<engine> | --clear]
+// --set writes agentkit.implementer, or agentkit.<slice>.implementer with --slice.
+// --clear removes every one of those keys. Writes nothing otherwise.
+// Exit 0; 1 when Unavailable is set; 2 on a bad argument.
+
+// lib/local-launch.ts
+export interface LaunchInput {
+  Claude: string; Engine: LocalEngine; KeyPath: string | null; RunFolder: string; Worktree: string;
+  Checks: string[]; AutoCrlf: string | null; CallerEnv: NodeJS.ProcessEnv;
+}
+export interface LaunchPlan { Command: string; Args: string[]; Env: Record<string, string>; Cwd: string }
+export function planLaunch(input: LaunchInput): LaunchPlan;
+/** Throws the first broken rule as a Refusal. Pure: it reads the plan and the run's folders. */
+export function checkLaunch(plan: LaunchPlan, engine: LocalEngine, runFolder: string): void;
+/** Runs the scripted conversation against this Claude Code version and records a pass. */
+export function proveIsolation(home: string, claude: string): Promise<{ Version: string; Passed: boolean; Failed: string[] }>;
+
+// lib/local-run.ts (RunRecord is run.json, under Persisted schemas)
+export function openRun(home: string, record: RunRecord, again: boolean): { State: 'Prepared' | 'Open'; Run: RunRecord };
+export function readRun(home: string, run: string): RunRecord;
+export function saveRun(home: string, run: RunRecord): void;
+export function attemptsLeft(run: RunRecord): number;
+export function engineLine(run: RunRecord): string;
+/** Throws LaneBusy while the holder is alive. Returns the release. */
+export function takeLane(home: string, pid?: number): () => void;
+
+// lib/stand-in-engine.ts
+export type StandInStep =
+  | { Tool: string; Input: Record<string, unknown> } | { Text: string }
+  | { Status: number; Body: string };
+/** Listens on 127.0.0.1 and answers POST /v1/messages with the steps in order. */
+export function startStandIn(steps: StandInStep[]): Promise<{
+  Address: string; Requests: { Headers: Record<string, string>; Body: unknown }[]; Stop(): Promise<void>;
+}>;
+
+// invoke-local-implementer.ts, one mode per call:
+//   --prepare --engine <name> --request-file <path> [--trial] [--again] [--repo-root .]
+//       → { State: 'Prepared' | 'Open', Run, Worktree, Branch, AttemptsLeft }
+//   --attempt <run> [--findings-file <path>]
+//       → { State: 'Finished' | 'Failed', Outcome, AttemptsLeft, ChangedFiles, Refused, Detail }
+//   --close <run> --result accepted|rejected --reviewer <model> [--findings-file <path>]
+//       → { State: 'Closed', EngineLine }
+//   --show <run>                    → the engine record
+//   --remove <run> [--discard]      → { State: 'Removed' }
+// A refusal prints { State: 'Refused', Code, Message }.
+// Exit 0; 1 for Failed or Refused; 2 on a bad argument.
+```
+
+**Request file** (JSON): `Work` (a slice id, or a short name for a request), `Branch`, `Base`,
+`Task` (markdown) and `Checks` (the exact command lines).
+
+**What the process is started with.** `-p --restricted --strict-mcp-config --permission-mode
+dontAsk --no-session-persistence --output-format stream-json --verbose --model <model>`;
+`--settings` with one member, an `apiKeyHelper` that prints the key file, or a fixed placeholder
+when the entry has none, since Claude Code sends nothing without a key; `--tools` with Bash, Read,
+Edit, Write, Glob and Grep; and `--allowedTools` with the file tools and, as the only commands, each line of `Checks`
+plus `git status --short`, `git diff`, `git diff --stat` and `git log --oneline -20`, each matched
+exactly. The task goes in on stdin. `git diff *` is not allowed, because `--output` would let it
+write outside the worktree.
+
+**The environment, in full.** Copied when set: `PATH`, `PATHEXT`, `SystemRoot`, `ComSpec`, `TEMP`,
+`TMP`, `TMPDIR`, `LANG`. Set by the launcher: `HOME` and `USERPROFILE` (the run's `home/`),
+`CLAUDE_CONFIG_DIR` (the run's `config/`), `ANTHROPIC_BASE_URL` (the entry's address),
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`,
+`GIT_TERMINAL_PROMPT=0`, and `GIT_CONFIG_*` entries that clear the credential helper and keep the
+checkout's `core.autocrlf`. Nothing else.
+
+**The engine line.** `Engine: <name>, model <model>, <n> local attempt(s).` It is the last line of
+*What* in the pull request, and only when a local engine wrote the change. It records which tool
+produced the code, at the user's request, and is the one exception to the rule against AI
+attribution. Commits, code and documents carry nothing.
+
+### Persisted schemas
+
+`localEngines` in `~/.agent-kit-state/config.json`, an object keyed by engine name
+(`[a-z0-9][a-z0-9-]*`, and never `local` or `session`):
+
+```json
+{ "localEngines": { "example": {
+  "address": "http://engine-pc.example:4000", "model": "coding", "contextTokens": 32768,
+  "timeLimitMinutes": 20, "enabled": false, "keyFile": "example-engine.key" } } }
+```
+
+`keyFile` names the key that `address` itself checks: the engine's own when it is reached directly,
+and the gateway's key for this client when a gateway is in between. The engine's own key then stays
+with the gateway. The file holds the key alone, and is refused when any account other than the user,
+SYSTEM or Administrators can read it, or group or others can off Windows.
+
+`run.json` in `~/.agent-kit-state/local-runs/<run id>/`, rewritten whole through a temporary file:
+`Run`, `State` (`Open`, `Accepted`, `Rejected`), `Trial`, `Engine`, `Address`, `Model`,
+`ClaudeVersion`, `Repository`, `Work`, `Branch`, `Base`, `Worktree`, `Variables` (names only),
+`Review` (`Result`, `Reviewer`, `Findings`, `ClosedAt`) and `Attempts`, each with `Number`,
+`StartedAt`, `Seconds`, `Outcome`, `ReportedModel`, `Turns`, `InputTokens`, `OutputTokens`,
+`ChangedFiles`, `Refused` (tool and input of each refused call) and `Detail`.
+
+`~/.agent-kit-state/local-runs/proven.json` lists the Claude Code versions whose proof passed. The
+lane lock is `local-runs/lock`, holding the process id.
+
+### Error semantics
+
+Attempt outcomes. All but `Finished` are failed attempts, and all count.
+
+| Outcome | When | `/next` and `/implement` |
+|---|---|---|
+| `Finished` | The process ended normally and files changed | Review the diff, then run the checks |
+| `NoChange` | It ended normally and changed nothing | Second attempt |
+| `Unreachable` | The address did not answer within ten seconds, or answered with a redirect | Second attempt, without findings |
+| `EngineError` | The engine answered with an error or an unreadable reply | Second attempt, with the error |
+| `TimedOut` | The limit passed and the process tree was ended | Second attempt |
+| `HeadMoved` | The worktree's head or branch changed | Second attempt is refused; the run is rejected |
+| `Crashed` | The process died, or the launcher did | Second attempt |
+
+Refusals. None uses an attempt.
+
+| Code | When | The caller |
+|---|---|---|
+| `UnknownEngine`, `InvalidEngine` | No such entry, or it has a fault (names the field) | Report; stop |
+| `EngineOff` | Switched off, without `--trial` | Report; stop |
+| `KeyFileMissing`, `KeyFileUnsafe` | The named file is absent, or others can read it | Report; stop |
+| `BadCheck` | A check holds `*`, a line break or any of `;`, `&`, `\|`, `<`, `>`, `` ` ``, `$(` | List the checks separately |
+| `ClaudeUnsupported` | Claude Code is absent or lacks a needed flag | Report; stop |
+| `IsolationUnproven` | The proof failed on this version (lists what got through) | Report; stop |
+| `ManagedSettings` | A managed settings file exists on the machine | Report; stop |
+| `WrongAddress` | The plan's base URL is absent or not the entry's address | A defect; stop |
+| `UncleanEnvironment` | The plan has a variable outside the list above | A defect; stop |
+| `CredentialsPresent` | The run's `config/` holds sign-in data, settings, plugins, hooks or MCP servers | Report; stop |
+| `LaneBusy` | Another attempt is running | Wait for it, then retry |
+| `AttemptsSpent` | Two attempts made, or one for a trial, without `--again` | Stop; the user decides |
+| `WorktreeDirty` | `--remove` without `--discard` and uncommitted changes exist | Ask before discarding |
+
+### Changes to earlier sections
+
+Each is made by the slice that builds it.
+
+- *Commands*: `/implement` takes a local engine as the writer, and `--trial <engine>`.
+- *Pull request description*: *What* ends with the engine line when a local engine wrote the change.
+- *Scripts*: rows for `local-engines.ts`, `implementer-choice.ts` and `invoke-local-implementer.ts`.
+- *Files the kit reads and writes in a repository*: adds the `agentkit` writer keys in the local git
+  config, and the worktree and branch of an open run.
+- `AGENTS.shared.md`: the exception to the attribution rule, and the new genuine blocker, "both
+  local attempts failed".
+
+### Unresolved
+
+- Whether the run record needs more to tell a protocol fault from a weak model. The live trial
+  shows it.
+- Whether a project's checks need variables beyond the fixed list. None is added until a real
+  project fails for want of one.

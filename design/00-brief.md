@@ -322,3 +322,59 @@ only when it changed, without waiting.
 4. The combined command updates this machine's installed kit to the default branch's latest commit,
    uploads the bundle only when its contents changed, and never pushes, tags or changes any
    repository.
+
+## Round 2026-12-17 — a local model can write the code when the user asks for it
+
+The user approved a design for this on 2026-12-17, outside this repository. This round plans its
+first step, the choice in AgentKit. Qualifying and installing an engine are later steps and are not
+planned here.
+
+**Problem.** Every change AgentKit makes is written by a cloud model. The user has a PC on the home
+network that can run a model, and wants to send chosen work to it while the cloud model keeps
+writing the brief and reviewing the result. AgentKit has no such route: its model policy knows
+exactly two providers, and a Claude Code session has one base URL, so a session cannot hand work to
+a local model in a subagent.
+
+**Goal.** The user says who writes a change: a named local engine, or the session as today. A local
+engine runs as a separate, confined Claude Code process that can write only in its own worktree.
+The session then reviews the change and delivers it through the normal gates. Nothing is specific to
+one engine: an engine is an address that answers Anthropic's `POST /v1/messages`.
+
+**Done when**
+
+- On a PC with no engine switched on, every command behaves as it does today and asks nothing new.
+- With an engine switched on, `/implement` takes the writer from the request, or asks once with no
+  default. `/next` does the same once, at the start of the assignment, for all slices or named
+  ones, and the answer survives compaction and restart without ever being committed.
+- The local process reaches only the engine's address, holds no Anthropic, GitHub or other token,
+  loads no plugin, hook, MCP server or project setting, and is refused anything but edits in its
+  worktree, the listed check commands and four read-only git commands.
+- An attempt ends at its time limit with nothing left running. Work gets at most two attempts, the
+  second with findings attached. After that the run stops and the user picks who finishes.
+- The pull request names the engine and model that wrote the change.
+- A trial names a switched-off engine, makes one attempt, is reviewed, and opens no pull request.
+- Automated tests with a temporary home folder and a stand-in engine cover the question, the
+  choice, launching, every refusal, the time limit, the retry and the engine's name in the pull
+  request text.
+- One live trial against a real engine ran every stage, from launch to review, and each was logged.
+
+**Non-goals**
+
+- Installing, tuning or qualifying an engine, and the two gates that decide when one is switched on.
+- More than one local attempt at a time.
+- Keeping work private from Anthropic: the brief and the finished diff still go to the cloud model.
+  Only the writing of the code stays local.
+- A sandbox. The limits are a guard rail; see premise 5.
+- Choosing a local engine from Codex or Copilot, and choosing Codex as the writer from Claude Code.
+- A third provider in `policy/model-profiles.json`.
+- A default writer, or any automatic move from a local engine to the cloud or back.
+
+**Premises agreed 2026-12-17** (5 was an assumption of the approved design; approving this plan
+settles it)
+
+1. The user chooses per request. The kit never chooses a local engine, or replaces one, itself.
+2. One lane: one local attempt at a time on this machine.
+3. The kit comes first, the engine second. Every engine starts switched off.
+4. The cloud model writes the brief and reviews afterwards.
+5. The check commands run code the model wrote, under the user's own account. The local process
+   runs them during its attempt, before anyone has read the code. That is acceptable.

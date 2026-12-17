@@ -1114,3 +1114,207 @@ left, since its PID may be reused (#574) (90-decisions, 2026-12-11, S57).
 - ~~Whether more tests than `test-shared-contract` read design files by built-up paths.~~ As built by
   S56, `FOLDER_TESTS`' `design/` entry lists `test-shared-contract` alone.
 - ~~How many lines the first scan reports.~~ Settled by S58: twelve, each fixed or marked.
+
+## Round 2026-12-17 — a local model can write the code when the user asks for it
+
+`00-brief.md` § *Round 2026-12-17* is the brief. The approach is a launcher in the kit that runs a
+separate, confined Claude Code process against the engine's address (`90-decisions.md`,
+2026-12-17).
+
+### Data model
+
+**Engine entry.** One member of `localEngines` in `~/.agent-kit-state/config.json`, beside
+`modelProfiles`, keyed by the engine's name.
+
+| Field | Meaning |
+|---|---|
+| `address` | The base URL; `/v1/messages` is found under it. `http` or `https`, with an optional path, and no user name, query or fragment |
+| `model` | The model name this address expects |
+| `contextTokens` | The context size the engine serves |
+| `timeLimitMinutes` | Per attempt, 1 to 120; 20 when absent |
+| `enabled` | Offered to the user only when `true`; off when absent |
+| `keyFile` | A bare file name in `~/.agent-kit-state/`; absent when the address needs no key |
+
+**The address and key when a gateway is in between.** An entry describes the address the launcher
+calls, and nothing behind it. `keyFile` always holds the key that *that address* checks.
+
+| | Engine reached directly | Engine behind a gateway |
+|---|---|---|
+| `address` | The engine's own | The gateway's, with a path if it needs one |
+| `model` | The engine's model name | The name the gateway gives that route |
+| `keyFile` | The engine's key, or absent | The gateway's key for this client, never its master key |
+| The engine's own key | The same key | Held by the gateway; never on this PC |
+
+The launcher behaves the same in both cases. Moving an engine behind a gateway changes these three
+fields and no code. What the launcher cannot see is where a gateway sends a request, so the route an
+entry names must serve a local model and have no cloud fallback. That is a condition for switching
+the engine on, checked when the engine is qualified, not here.
+
+**Choice.** `session`, or `local:<engine name>`. `/next` keeps it in the repository's local git
+config: `agentkit.implementer` for the assignment, and `agentkit.<slice>.implementer` for one
+slice, which wins.
+
+**Run.** One piece of work given to one engine, with at most two attempts, or one for a trial. Its
+folder is `~/.agent-kit-state/local-runs/<run id>/`:
+
+| Path | Holds |
+|---|---|
+| `run.json` | The engine record: engine, address, models, versions, work, branch, every attempt, the review |
+| `task.md` | What the model was given |
+| `attempt-<n>.jsonl` | The process's own output |
+| `worktree/` | The only folder the model may write to |
+| `home/`, `config/` | An empty home and Claude Code configuration folder, made for the run |
+
+**Task.** The slice or request, its acceptance criteria, the contract sections it names, and the
+check commands. Never the whole `design/` folder.
+
+**Isolation proof.** A short scripted conversation the launcher runs between the installed Claude
+Code and a stand-in engine inside the kit, which tries each forbidden thing once. A passing Claude
+Code version is recorded, and a version with no pass starts no attempt.
+
+### Module boundaries
+
+```
+/implement, /next
+  └─ implementer-choice.ts          who writes, and whether to ask
+  └─ invoke-local-implementer.ts    prepare · attempt · close · remove
+       ├─ lib/local-engines.ts      entries, key file, reachability
+       ├─ lib/local-launch.ts       the environment, the arguments, the refusals
+       ├─ lib/local-run.ts          run.json, the attempt count, the lane lock
+       ├─ lib/stand-in-engine.ts    the scripted server, for the proof and the tests
+       └─ claude -p ──POST /v1/messages──▶ the engine's address
+```
+
+- `lib/local-engines.ts` owns reading and checking entries. Nothing else reads `localEngines`.
+- `lib/local-launch.ts` owns what the process is given. It builds a launch plan, and a separate
+  check refuses any plan that breaks a rule. Nothing starts a plan the check has not passed.
+- `lib/local-run.ts` owns the engine record. The attempt limit is enforced here, not by the skill.
+- `implementer-choice.ts` owns the git config keys and the decision to ask. The skill only words the
+  question.
+- The session owns everything outside the attempt: writing the task, installing dependencies in the
+  worktree, reviewing, running the checks itself, committing, pushing and the pull request.
+
+### Control flow
+
+1. The session asks `implementer-choice.ts` who writes. With no engine switched on and none named,
+   the answer is `session` and nothing else in this round runs. When the request names a writer,
+   that is the answer. Otherwise the session asks the user once, with no default.
+2. The session writes the task and prepares a run. The launcher checks the entry, the key file, the
+   Claude Code version and the proof, then makes the run folder and a worktree on the work's branch.
+   If the work already has an open run, that run is returned instead.
+3. The session installs the project's dependencies in the worktree if it needs any. The local
+   process could not: it has no command for it.
+4. The session starts the attempt in the background, since an attempt can outlast a foreground
+   command. The launcher checks that the address answers, builds the launch plan, checks it, and
+   starts Claude Code in the worktree.
+5. The model edits files and runs the listed checks. Anything else is refused without asking.
+6. The attempt ends when the process exits or the time limit ends its whole process tree. The
+   launcher records the outcome, the refused calls and the changed files, and checks that the
+   branch's head did not move.
+7. A subagent on `opus` reads the diff, before the session runs anything from the worktree. Then the
+   session runs the project's checks itself, and the review is finished against the criteria.
+8. On success the session closes the run as accepted, commits from the worktree, and delivers as it
+   does today. The pull request carries the engine line.
+9. On failure the session makes the second attempt with the findings attached, in the same worktree.
+   If that fails too, it closes the run as rejected and stops.
+
+**What reading first protects.** Step 7 protects only the checks the session runs. In step 5 the
+local process has already run the listed checks, which execute code the model has just written, under
+the user's account, before any person or cloud model has seen it. The clean environment takes tokens
+out of the variables that code sees. It does not stop that code from reading files the account can
+read, including Claude Code's own sign-in and the key file, or from using the network. The approved
+design assumed this is acceptable and left it as an open question; approving this plan answers it.
+The two ways to refuse it are under *Alternatives considered*.
+
+**When a local attempt fails during `/next`.**
+
+| Situation | What `/next` does | The stored choice |
+|---|---|---|
+| First attempt fails, unless it moved the branch's head, which rejects the run at once | Makes the second attempt with the findings | Unchanged |
+| Second attempt fails | Stops. The slice stays `todo` and its branch, worktree and record are kept. The report asks who finishes | Unchanged |
+| The stored engine is now missing, invalid or switched off | Stops without using an attempt, and says which | Unchanged |
+| `/next` resumes and the user has not answered | Stops again with the same question; the launcher refuses a third attempt | Unchanged |
+| "You finish this one" | Writes `session` for that slice, continues from the kept worktree, then returns to the engine for the next slice | Assignment value unchanged |
+| "Finish the rest yourself" | Writes `session` for the assignment | Replaced |
+| "Try it again" | Starts a new run with two new attempts | Unchanged |
+| The assignment ends | Reports, then clears every `agentkit` writer key | Cleared |
+
+It never moves work to the cloud model by itself. It does not go on to later slices either:
+`get-next-slice.ts` would return the same unfinished slice, and an engine that is down would fail
+them all. Stopping this way is one more genuine blocker, not a question in the middle of a run. A
+stop is not the end of the assignment, so it does not clear the choice.
+
+**A trial.** `/implement --trial <engine>` follows the same steps with one attempt, and works on an
+engine that is switched off. It ends after the review with no commit and no pull request. No command
+offers it.
+
+### Distribution
+
+The scripts and skills ship with the kit as usual. A new `docs/local-engines.md` covers adding an
+entry, with and without a gateway. No entry is ever written by setup. `policy/model-profiles.json`
+is unchanged, and so is every other reader and writer of `config.json`: each already keeps keys it
+does not know.
+
+### Failure modes
+
+**The engine does not answer.** The attempt ends as `Unreachable` within ten seconds and counts.
+
+**The engine answers wrongly.** A refused key, an unknown model or a malformed reply is
+`EngineError`, kept apart from `NoChange` and failed checks, so that a protocol fault is never read
+as a weak model.
+
+**The time limit passes.** The whole process tree is ended and the outcome is `TimedOut`. Partial
+edits stay in the worktree for the second attempt.
+
+**A project's settings try to redirect the process.** Observed on 2026-12-17 with Claude Code
+2.1.322: a project `settings.json` naming another base URL took all seven requests of an ordinary
+run. With `--restricted` the same project took none and the engine received all eight. Every launch
+uses `--restricted`, and the proof repeats this test.
+
+**Claude Code updates itself and a limit stops holding.** The new version has no recorded proof, so
+the proof runs before the next attempt, and a failure refuses the launch.
+
+**Managed settings exist on the machine.** `--restricted` still applies them, so the launcher
+refuses while such a file is present.
+
+**A check command needs a variable that was removed.** The check fails in the attempt and may pass
+in the session. The record lists the variables that were passed, so the two can be compared.
+
+**The session dies during an attempt.** The run stays open. The next prepare for the same work
+returns it, and an attempt whose process is gone is recorded as `Crashed` and counts.
+
+**Credentials outside the environment.** Git's credential helper is cleared for the process, so a
+check cannot push by accident. Code that sets out to use the Windows credential store still can.
+
+### Concurrency and ordering
+
+One attempt runs at a time on the machine, held by a lock file naming the process; a lock whose
+process is gone is taken over. The worktree keeps the attempt apart from the user's checkout and
+from other sessions. The stored choice belongs to the repository, so all its worktrees share it, and
+two assignments in one repository at once would share one choice. That is acceptable with one lane.
+
+### Alternatives considered
+
+- **Start the engine's session by hand and bring the result back.** Rejected: it moves the isolation,
+  the time limit and the record onto the user each time.
+- **An MCP tool the session calls to get code from the model.** Rejected: the model would write
+  without being able to read the project or run a check, or the tool would have to become an agent.
+- **A third provider in `policy/model-profiles.json`.** Rejected: every profile requires exactly the
+  two providers there, and the file is committed while an engine belongs to one person's machine.
+- **Give the local process no command at all, so nothing it wrote runs before the review.** Rejected
+  for now: the model could not see a failing test, which is most of what an attempt is for. It
+  is the cheap answer if the user refuses premise 5: one entry in the tool list.
+- **Run the local process under a separate Windows account.** Rejected for now: it keeps the checks
+  and protects the user's files, but needs an account, folder rights and tool access set up on each
+  PC. It is the thorough answer if the user refuses premise 5.
+- **Let `/next` finish a failed slice with the cloud model.** Rejected: it overrides the user's
+  choice without telling them until the end.
+- **`--bare` or `--safe-mode` instead of `--restricted`.** Rejected: neither confines the file tools
+  to the worktree.
+
+### Open questions
+
+- Whether an engine keeps to `contextTokens`. `CLAUDE_CODE_MAX_CONTEXT_TOKENS` changed the size
+  Claude Code reports, but no long conversation has been tried.
+- Whether the user's gateway answers `POST /v1/messages` for its local routes. The live trial, or
+  the engine's qualification, settles it.
