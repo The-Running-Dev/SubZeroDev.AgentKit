@@ -345,13 +345,22 @@ one engine: an engine is an address that answers Anthropic's `POST /v1/messages`
 - On a PC with no engine switched on, every command behaves as it does today and asks nothing new.
 - With an engine switched on, `/implement` takes the writer from the request, or asks once with no
   default. `/next` does the same once, at the start of the assignment, for all slices or named
-  ones, and the answer survives compaction and restart without ever being committed.
+  ones, and the answer survives compaction and restart without ever being committed. A second
+  assignment in the same repository never changes or clears the first one's answer without the
+  user saying so. Work that already has an open run is never given to another writer or run mode.
 - The local process reaches only the engine's address, holds no Anthropic, GitHub or other token,
   loads no plugin, hook, MCP server or project setting, and is refused anything but edits in its
-  worktree, the listed check commands and four read-only git commands.
+  worktree, the listed check commands and four read-only git commands. A redirect answered to its
+  requests is not followed. The engine's key appears in no file the kit writes, whatever the
+  engine sends back.
 - An attempt ends at its time limit with nothing left running. Work gets at most two attempts, the
-  second with findings attached. After that the run stops and the user picks who finishes.
-- The pull request names the engine and model that wrote the change.
+  second with findings attached, and an attempt that was started counts even if the launcher died.
+  An attempt that cannot be shown to have stopped blocks the next one. After that the run stops and
+  the user picks who finishes, and "try it again" keeps what was written. An attempt never leaves
+  the branch moved.
+- The pull request names the engine and model that wrote the change. A run is not finished until
+  its commit and pull request are in its record, so a session that stops half way resumes delivery
+  instead of starting over.
 - A trial names a switched-off engine, makes one attempt, is reviewed, and opens no pull request.
 - Automated tests with a temporary home folder and a stand-in engine cover the question, the
   choice, launching, every refusal, the time limit, the retry and the engine's name in the pull

@@ -1152,21 +1152,28 @@ the engine on, checked when the engine is qualified, not here.
 
 **Choice.** `session`, or `local:<engine name>`. `/next` keeps it in the repository's local git
 config: `agentkit.implementer` for the assignment, and `agentkit.<slice>.implementer` for one
-slice, which wins.
+slice, which wins. Beside the assignment's value sit `agentkit.implementerAssignment`, a random
+identifier made when the choice is first stored, and `agentkit.implementerSetAt`. A call from a
+running assignment passes the identifier it holds. A value whose identifier is not the caller's is
+never read as the caller's, never overwritten and never cleared; the caller is told it is held by
+another assignment, and the user decides to adopt it or replace it.
 
 **Run.** One piece of work given to one engine, with at most two attempts, or one for a trial. Its
 folder is `~/.agent-kit-state/local-runs/<run id>/`:
 
 | Path | Holds |
 |---|---|
-| `run.json` | The engine record: engine, address, models, versions, work, branch, every attempt, the review |
+| `run.json` | The engine record: engine, address, models, versions, work, branch, every attempt with the process it started and a snapshot of the worktree before and after, the review, and the delivery |
 | `task.md` | What the model was given |
 | `attempt-<n>.jsonl` | The process's own output |
 | `worktree/` | The only folder the model may write to |
 | `home/`, `config/` | An empty home and Claude Code configuration folder, made for the run |
 
 **Task.** The slice or request, its acceptance criteria, the contract sections it names, and the
-check commands. Never the whole `design/` folder.
+check commands. Never the whole `design/` folder. Task and findings together may not exceed the
+engine's `contextTokens` in bytes (about a quarter of the context in tokens, which leaves room for
+Claude Code's own prompt and the answer). A larger input is refused before it starts and uses no
+attempt, and the record keeps the size and a hash of what was delivered.
 
 **Isolation proof.** A short scripted conversation the launcher runs between the installed Claude
 Code and a stand-in engine inside the kit, which tries each forbidden thing once. A passing Claude
@@ -1200,23 +1207,34 @@ Code version is recorded, and a version with no pass starts no attempt.
    the answer is `session` and nothing else in this round runs. When the request names a writer,
    that is the answer. Otherwise the session asks the user once, with no default.
 2. The session writes the task and prepares a run. The launcher checks the entry, the key file, the
-   Claude Code version and the proof, then makes the run folder and a worktree on the work's branch.
-   If the work already has an open run, that run is returned instead.
-3. The session installs the project's dependencies in the worktree if it needs any. The local
-   process could not: it has no command for it.
+   Claude Code version and the proof, writes the run record as `Preparing`, makes the worktree on
+   the work's branch, and then marks the run `Open`. If the work already has an open run for the
+   same engine and the same mode, that run is returned instead. An open run for another engine or
+   another mode is refused, and the answer names it. An accepted run whose delivery is not recorded
+   is returned as `Undelivered`, and the session carries on from step 8. A run left `Preparing`
+   is finished or redone from what git shows, and uses no attempt.
+3. The session installs the project's dependencies in the worktree if it needs any, and only while
+   `--show` says the session may run code there: before the first attempt, or after the diff of the
+   latest attempt has been reviewed (step 7). A resumed run whose attempt has not been reviewed
+   installs nothing. The local process could not install: it has no command for it.
 4. The session starts the attempt in the background, since an attempt can outlast a foreground
    command. The launcher checks that the address answers, builds the launch plan, checks it, and
    starts Claude Code in the worktree.
 5. The model edits files and runs the listed checks. Anything else is refused without asking.
 6. The attempt ends when the process exits or the time limit ends its whole process tree. The
-   launcher records the outcome, the refused calls and the changed files, and checks that the
-   branch's head did not move.
-7. A subagent on `opus` reads the diff, before the session runs anything from the worktree. Then the
-   session runs the project's checks itself, and the review is finished against the criteria.
+   launcher records the outcome, the refused calls, and the files that differ from the worktree as
+   this attempt found it. It then checks the branch's head. If a check moved it, the launcher puts
+   the branch back where it was, keeps the written files as uncommitted changes and rejects the run.
+7. A subagent on `opus` reads the diff, before the session runs anything from the worktree, and
+   the session records that it did (`--reviewed`). Then the session runs the project's checks
+   itself, and the review is finished against the criteria.
 8. On success the session closes the run as accepted, commits from the worktree, and delivers as it
-   does today. The pull request carries the engine line.
+   does today. The pull request carries the engine line. The run records its commit and pull request
+   when they exist (`--delivered`); until then it is accepted but not delivered, and a session that
+   starts again resumes there.
 9. On failure the session makes the second attempt with the findings attached, in the same worktree.
-   If that fails too, it closes the run as rejected and stops.
+   The findings are the failed criteria and the evidence for each, cut to fit the size limit. If
+   that fails too, it closes the run as rejected and stops.
 
 **What reading first protects.** Step 7 protects only the checks the session runs. In step 5 the
 local process has already run the listed checks, which execute code the model has just written, under
@@ -1236,7 +1254,7 @@ The two ways to refuse it are under *Alternatives considered*.
 | `/next` resumes and the user has not answered | Stops again with the same question; the launcher refuses a third attempt | Unchanged |
 | "You finish this one" | Writes `session` for that slice, continues from the kept worktree, then returns to the engine for the next slice | Assignment value unchanged |
 | "Finish the rest yourself" | Writes `session` for the assignment | Replaced |
-| "Try it again" | Starts a new run with two new attempts | Unchanged |
+| "Try it again" | Starts a new run with two new attempts in the kept worktree, with the earlier edits in it. The earlier run is marked `Superseded`. To start from nothing instead, the session removes the worktree with discard first | Unchanged |
 | The assignment ends | Reports, then clears every `agentkit` writer key | Cleared |
 
 It never moves work to the cloud model by itself. It does not go on to later slices either:
@@ -1264,7 +1282,22 @@ does not know.
 as a weak model.
 
 **The time limit passes.** The whole process tree is ended and the outcome is `TimedOut`. Partial
-edits stay in the worktree for the second attempt.
+edits stay in the worktree for the second attempt. Whether a later attempt did anything is measured
+against the worktree as that attempt found it, never against the branch base, so a retry that leaves
+the first attempt's edits untouched is `NoChange`.
+
+**The engine sends the key back.** An engine or gateway may echo a key in an error body. Everything
+the launcher writes from the process's output (the log, `Detail`, the refused calls, findings built
+from them) is passed through a scrub that replaces the key, and its URL-encoded and base64 forms,
+with `[key]`, line by line.
+
+**The address answers a request with a redirect.** The probe refuses one. For the real request the
+kit cannot choose what Claude Code does, so the proof gives the stand-in a redirect on
+`POST /v1/messages` and refuses a version that goes to the second address.
+
+**The input does not fit.** Task plus findings over the size limit is refused before a process
+starts and uses no attempt. A first task that is too large is the user's to split; for the second
+attempt the session cuts the findings to the criteria that failed.
 
 **A project's settings try to redirect the process.** Observed on 2026-12-17 with Claude Code
 2.1.322: a project `settings.json` naming another base URL took all seven requests of an ordinary
@@ -1280,18 +1313,33 @@ refuses while such a file is present.
 **A check command needs a variable that was removed.** The check fails in the attempt and may pass
 in the session. The record lists the variables that were passed, so the two can be compared.
 
-**The session dies during an attempt.** The run stays open. The next prepare for the same work
-returns it, and an attempt whose process is gone is recorded as `Crashed` and counts.
+**The session dies during an attempt.** The run stays open. The attempt is written to the record,
+with the launcher's identity, before anything starts, and the process's identity as soon as it has
+started, so an attempt that began always counts. The next prepare for the same work returns the
+run. A record that shows an attempt still running is settled before anything else: the launcher
+ends the recorded process tree, waits until no recorded process remains and the worktree has been
+quiet for five seconds, and only then records `Crashed` and frees the lane. If it cannot show that,
+it refuses with the process it found, and uses no attempt. A grandchild that outlived its parent
+is covered only by the quiet check; this is a guard rail, not a sandbox.
+
+**Preparing is interrupted.** The record says `Preparing` before git is touched. The next prepare
+looks at the worktree list: a worktree on the branch at the recorded path completes the run, a
+half-made one is removed and made again, and none at all starts over. Nothing in this uses an
+attempt, and no attempt starts from a run that is not `Open`.
 
 **Credentials outside the environment.** Git's credential helper is cleared for the process, so a
 check cannot push by accident. Code that sets out to use the Windows credential store still can.
 
 ### Concurrency and ordering
 
-One attempt runs at a time on the machine, held by a lock file naming the process; a lock whose
-process is gone is taken over. The worktree keeps the attempt apart from the user's checkout and
-from other sessions. The stored choice belongs to the repository, so all its worktrees share it, and
-two assignments in one repository at once would share one choice. That is acceptable with one lane.
+One attempt runs at a time on the machine, held by a lock file that names the launcher and the
+process it started, each with its start time so that a reused process id is not taken for it. A lock
+is taken over only after the settling above shows the process tree is gone. The worktree keeps the
+attempt apart from the user's checkout and from other sessions. The stored choice belongs to the
+repository, so all its worktrees share it, which lets a restarted session in another worktree find
+it. Two assignments in one repository at once therefore share one value, and the identifier keeps
+that from happening unseen: the second is refused its own value until the user adopts the first
+or replaces it, and only the assignment that holds the identifier clears it.
 
 ### Alternatives considered
 

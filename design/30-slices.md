@@ -822,14 +822,21 @@ Touches: `invoke-local-implementer.ts` (new), `lib/local-launch.ts` (new), `lib/
 `lib/stand-in-engine.ts` (new), their tests, the Scripts table.
 Depends on: S60
 Acceptance:
-  - S61.1 `--prepare` makes the run folder and a worktree on the request's branch from its base, and
-    leaves the calling checkout's branch, index and files as they were.
+  - S61.1 `--prepare` writes the run record as `Preparing`, makes the worktree on the request's
+    branch from its base, marks the run `Open`, and leaves the calling checkout's branch, index and
+    files as they were. Interrupted after the record and before the worktree, and again after the
+    worktree and before `Open`, the next `--prepare` finishes or redoes it, leaves one worktree and
+    one run, and uses no attempt. `--attempt` on a run that is `Preparing` gives `NotOpen`.
   - S61.2 An attempt against the stand-in engine, scripted to edit a file and run a listed check,
     ends `Finished`, lists the file, and the record holds every field the contract names.
   - S61.3 With `GH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` and `SECRET_X` set in the
     caller, a check that prints its variable names shows none of them, and no key.
   - S61.4 The stand-in receives the entry's key, and the key is in no argument, variable, record,
     log or error. An entry with no `keyFile` also completes an attempt.
+  - S61.4a A stand-in that echoes the key in its 401 body, in a reply, and in a tool call it asks
+    for leaves no file under the run folder, including `attempt-<n>.jsonl`, `Detail` and
+    `Refused`, holding the key, its URL-encoded form or its base64 form; they read `[key]`. The
+    findings the launcher builds from them hold none either.
   - S61.5 The stand-in asks for an unlisted command, `git commit`, `git push`, a write and a read
     outside the worktree. Each is refused without a prompt and listed in `Refused`.
   - S61.6 In a project whose `.claude/settings.json` names a second server and a hook, and whose
@@ -841,11 +848,23 @@ Acceptance:
     test that gets its code and shows that no process was started.
   - S61.9 The proof runs once for a Claude Code version and is recorded. A version not recorded runs
     it again, and a failed proof gives `IsolationUnproven` naming what got through.
+  - S61.9a The proof's scripted conversation has the stand-in answer `POST /v1/messages` with a
+    redirect to a second server. The second server receives nothing on the passing version. A
+    stand-in version whose client follows the redirect makes the proof fail with
+    `IsolationUnproven`, and `reachEngine` shows the same refusal for the probe.
   - S61.10 An attempt whose process starts a child and never ends is `TimedOut` when the injected
     limit fires, and neither process is running afterwards.
   - S61.11 The stand-in answering 401, 500 and invalid JSON gives `EngineError`; nothing listening
-    gives `Unreachable`; a normal end with no edit gives `NoChange`; a commit made by a listed check
-    gives `HeadMoved`.
+    gives `Unreachable`; a normal end with no edit gives `NoChange`.
+  - S61.11a A commit made by a listed check gives `HeadMoved`. Afterwards the branch's head is
+    `Base` again, no ref made by the check remains, the written files are present as uncommitted
+    changes, and the run is `Rejected`. A check that checks out another branch also gives
+    `HeadMoved` and leaves the worktree on the run's branch.
+  - S61.11b `ChangedFiles` and the `NoChange` decision are measured against the worktree as that
+    attempt found it (`StartSnapshot`), so a later attempt over kept edits that changes nothing is
+    `NoChange` and one that changes a file lists only that file.
+  - S61.11c The attempt record, with the launcher's pid and start time, is on disk before the
+    stand-in is first called, and the child's pid and start time as soon as it exists.
   - S61.12 A switched-off engine is refused with `EngineOff`, and runs with `--trial`.
   - S61.13 Tests that need the real Claude Code say they were skipped where it is not installed. The
     pull request quotes their result from this machine.
@@ -860,16 +879,40 @@ Depends on: S61
 Acceptance:
   - S62.1 After a failed attempt, `--attempt <run> --findings-file f` starts a second one in the same
     worktree with the earlier edits present, and the stand-in receives the text of `f`.
+  - S62.1a Task plus findings over the size limit for `contextTokens` is refused with
+    `InputTooLarge` giving both sizes, starts no process and uses no attempt. A second attempt whose
+    findings are cut to the failed criteria fits and runs, and its record holds the size and hash
+    of what the stand-in received.
   - S62.2 A third attempt is refused with `AttemptsSpent`, and so is a second one for a trial. A new
-    `--prepare` for the same repository and work is refused the same way until `--again` is given.
-  - S62.3 `--prepare` for work that has an open run returns `State: 'Open'` with that run and its
-    attempts left, and makes nothing.
-  - S62.4 A run left open by a launcher that was killed records that attempt as `Crashed`, counts
-    it, and allows the one that remains.
-  - S62.5 A second attempt started while one runs is refused with `LaneBusy`. A lock whose process
-    is gone is taken over.
+    `--prepare` for the same repository, work, engine and mode is refused the same way until
+    `--again` is given.
+  - S62.2a `--prepare --again` on a rejected run whose worktree is kept makes a new run in that
+    same worktree with the earlier edits present and two attempts, marks the earlier run
+    `Superseded`, and makes no second worktree or branch. After `--remove --discard` it starts from
+    `Base`. A `--prepare --again` while the branch is owned by another worktree is refused, not
+    stolen.
+  - S62.3 `--prepare` for work that has an open run for the same engine and mode returns
+    `State: 'Open'` with that run, its engine, its mode and its attempts left, and makes nothing.
+  - S62.3a `--prepare` for work with an open run for another engine, or with `--trial` against a
+    non-trial run or the reverse, is refused with `OpenRunMismatch` naming that run, and makes
+    nothing and returns nothing from the other run.
+  - S62.4 A run left open by a launcher that was killed has its attempt recorded as `Crashed`,
+    counted, and the one that remains is allowed, but only after `settleRun` has shown that the
+    recorded process tree is gone and the worktree has been quiet for five seconds.
+  - S62.4a A launcher killed while its child and a grandchild keep running and keep writing: the
+    next `--prepare` or `--attempt` ends them, waits until they are gone, then records `Crashed`. A
+    process that cannot be ended gives `StopUnconfirmed` naming it and uses no attempt. A lock
+    naming a pid that is now another program, shown by a different start time, is not taken for
+    the attempt's process.
+  - S62.5 A second attempt started while one runs is refused with `LaneBusy`. A lock whose launcher
+    and child are both gone is taken over; one whose child is still there is not.
   - S62.6 `--close` records the result, the reviewer and the findings, and returns the engine line
-    exactly as the contract words it. A closed run takes no further attempt.
+    exactly as the contract words it. A closed run takes no further attempt. `--close accepted`
+    without `--reviewed` since the last attempt is refused with `ReviewMissing`.
+  - S62.6a An accepted run is `Delivery: 'Pending'` until `--delivered <run> --commit <sha>` records
+    its commit and pull request. A new `--prepare` for that work returns `State: 'Undelivered'`
+    with the run and makes nothing; after `--delivered` it is `Delivered` and a new `--prepare`
+    starts a new run.
   - S62.7 `--remove` on a worktree with uncommitted changes is refused with `WorktreeDirty` and
     removes nothing. With `--discard` the worktree goes, and the record and logs stay.
 Out of scope: deciding who finishes failed work.
@@ -895,6 +938,10 @@ Acceptance:
   - S63.5 The skill runs the attempt in the background, has a subagent on `opus` read the diff before
     the session runs anything from the worktree, then runs the project's checks itself. It states
     that the checks inside an attempt ran before that review.
+  - S63.5a The skill installs dependencies in the worktree only when `--show` gives
+    `SessionMayRun: true`: before the first attempt, or after `--reviewed` for the latest attempt.
+    Given a resumed run with an attempt and no review, the skill goes straight to the review and
+    runs nothing, and a text check on the skill shows the install step is conditioned this way.
   - S63.6 The pull request text for a change by a local engine ends *What* with the engine line. One
     written by the session has no such line. The rule against AI attribution names this one
     exception, and the commit check still rejects attribution in a commit.
@@ -915,19 +962,25 @@ blocker), `test-shared-contract.test.ts`, `design/20-contract.md` (files the kit
 Depends on: S63
 Acceptance:
   - S64.1 `--set local:a` is read back by a new process and from another worktree of the repository,
-    and `git status` shows no change.
+    and `git status` shows no change. The call returns an assignment identifier and the stored
+    value carries it.
+  - S64.1a A second `--set` or `--clear` with another identifier, or with none, from another
+    worktree changes and removes nothing and gives `Held`; with `--replace` it replaces the value
+    and the identifier. A read with another identifier gives `Held` and no choice. The first
+    assignment's own `--clear` removes its keys and no one else's.
   - S64.2 `--set session --slice S7` wins for S7 and leaves S8 on the assignment's value.
   - S64.3 With a value stored, the script never gives `Ask: true`, so a resumed run asks nothing.
   - S64.4 A stored engine that is now off, missing or invalid gives `Unavailable` and leaves the
     stored value as it was.
-  - S64.5 `--clear` removes the assignment's and every slice's key and no other git config. With
-    nothing stored it succeeds.
+  - S64.5 `--clear` with the matching identifier removes the assignment's, the identifier's and
+    every slice's key and no other git config. With nothing stored it succeeds.
   - S64.6 The skill asks at most once, before the first slice. After two failed attempts it stops,
     leaves the slice `todo`, keeps the stored value and asks who finishes. It names the three
     answers, "you finish this one", "finish the rest yourself" and "try it again", and what each
     stores.
-  - S64.7 The skill clears the choice when the plan is finished, when the assigned slice limit is
-    reached and when the user ends the assignment. It does not clear it at a blocker.
+  - S64.7 The skill clears the choice, with the identifier it holds, when the plan is finished,
+    when the assigned slice limit is reached and when the user ends the assignment. It does not clear
+    it at a blocker, and does not clear a value another assignment holds.
   - S64.8 The existing assertions on the skill's text still pass: it continues in the same session,
     never stashes, and never asks in the middle of a run.
   - S64.9 In a scratch repository with two slices and a stand-in that fails the first slice twice,

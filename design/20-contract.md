@@ -1042,14 +1042,26 @@ the files the kit writes, this section wins.
 - **The local process starts only from a launch plan that `checkLaunch` passed**, on a Claude Code
   version whose isolation proof is recorded. Maintained by `lib/local-launch.ts`.
 - **No key or token is in the environment, the arguments, the run record, an error text or the
-  task.** The key is read from its file by a helper Claude Code calls. Maintained by
-  `lib/local-launch.ts` and `lib/local-run.ts`.
+  task, and none is in a file the launcher writes from the process's output**, whatever the engine
+  sent back. The key is read from its file by a helper Claude Code calls, and every text from the
+  process is scrubbed of it before it is written. Maintained by `lib/local-launch.ts` and
+  `lib/local-run.ts`.
 - **Work gets two local attempts, a trial one.** More needs the user's word, passed as `--again`.
-  Maintained by `lib/local-run.ts`, whatever the session remembers.
-- **An attempt leaves no process running and no commit.** Maintained by
-  `invoke-local-implementer.ts`.
+  An attempt counts from the moment its record is written, so one that began always counts, even
+  if the launcher died. Maintained by `lib/local-run.ts`, whatever the session remembers.
+- **No attempt starts while the previous one cannot be shown to have stopped.** Showing it means the
+  recorded process tree is gone and the worktree has been quiet for five seconds. Maintained by
+  `lib/local-run.ts`.
+- **An attempt leaves no process running, and the branch where it found it.** A commit made by a
+  check is undone by the launcher, which keeps the files as uncommitted changes and rejects the
+  run. Maintained by `invoke-local-implementer.ts`.
+- **An open run is never given to another engine or run mode, and a run that is not `Open` takes no
+  attempt.** Maintained by `lib/local-run.ts`.
+- **A writer's choice is changed or cleared only by the assignment that holds its identifier, or
+  by the user's word.** Maintained by `implementer-choice.ts`.
 - **Nothing the local process wrote is run by the session before a reviewer has read the diff.**
-  Maintained by the skills. This does not cover the checks the local process itself runs during an
+  Maintained by the skills, which run code in the worktree only while `--show` gives
+  `SessionMayRun: true`. This does not cover the checks the local process itself runs during an
   attempt: those execute model-written code, under the user's account, before any review.
 - **Nothing in code, tests or skills names one engine product.**
 
@@ -1080,13 +1092,20 @@ export interface ImplementerChoice {
   Ask: boolean;
   Options: string[];          // the engines switched on, then 'session'; empty unless Ask
   Unavailable: string | null; // why a chosen engine cannot be used
+  Assignment: string | null;  // the identifier stored with the value
+  Held: boolean;              // a value is stored under an identifier other than the caller's
 }
 
 // CLI: node implementer-choice.ts [--repo-root .] [--slice S<n>] [--request local|session|<engine>]
-//        [--set session|local:<engine> | --clear]
-// --set writes agentkit.implementer, or agentkit.<slice>.implementer with --slice.
-// --clear removes every one of those keys. Writes nothing otherwise.
-// Exit 0; 1 when Unavailable is set; 2 on a bad argument.
+//        [--assignment <id>] [--set session|local:<engine> [--replace] | --clear]
+// --set writes agentkit.implementer, or agentkit.<slice>.implementer with --slice. With no value
+//   stored it also writes a new identifier and the time, and returns the identifier. With a value
+//   stored under another identifier it writes nothing and gives Held, unless --replace is given.
+// --assignment <id> is the identifier the caller got from --set, or read from the stored value
+//   when the session has lost it. A read with another identifier gives Held and no choice.
+// --clear removes every one of those keys, but only when the caller's identifier matches the stored
+//   one; otherwise it removes nothing and gives Held. Writes nothing otherwise.
+// Exit 0; 1 when Unavailable or Held is set; 2 on a bad argument.
 
 // lib/local-launch.ts
 export interface LaunchInput {
@@ -1096,23 +1115,34 @@ export interface LaunchInput {
 export interface LaunchPlan { Command: string; Args: string[]; Env: Record<string, string>; Cwd: string }
 export function planLaunch(input: LaunchInput): LaunchPlan;
 /** Throws the first broken rule as a Refusal. Pure: it reads the plan and the run's folders. */
-export function checkLaunch(plan: LaunchPlan, engine: LocalEngine, runFolder: string): void;
-/** Runs the scripted conversation against this Claude Code version and records a pass. */
+export function checkLaunch(plan: LaunchPlan, engine: LocalEngine, runFolder: string, inputBytes: number): void;
+/** Replaces the key, and its URL-encoded and base64 forms, with [key], line by line. */
+export function scrub(text: string, key: string | null): string;
+/** Runs the scripted conversation against this Claude Code version and records a pass. The
+ *  conversation includes a redirect answered to POST /v1/messages and a second address that must
+ *  receive nothing. */
 export function proveIsolation(home: string, claude: string): Promise<{ Version: string; Passed: boolean; Failed: string[] }>;
 
 // lib/local-run.ts (RunRecord is run.json, under Persisted schemas)
-export function openRun(home: string, record: RunRecord, again: boolean): { State: 'Prepared' | 'Open'; Run: RunRecord };
+/** Prepared: new, or finished from Preparing. Open: the same engine and mode. Undelivered: accepted,
+ *  with no commit or pull request recorded. Throws OpenRunMismatch, AttemptsSpent, WorktreeDirty. */
+export function openRun(home: string, record: RunRecord, again: boolean): { State: 'Prepared' | 'Open' | 'Undelivered'; Run: RunRecord };
+/** Ends a recorded process tree and returns once nothing is left and the worktree has been quiet
+ *  for five seconds; records Crashed. Throws StopUnconfirmed. */
+export function settleRun(home: string, run: string): Promise<RunRecord>;
+export function markDelivered(home: string, run: string, commit: string, pullRequest: number | null): void;
 export function readRun(home: string, run: string): RunRecord;
 export function saveRun(home: string, run: RunRecord): void;
 export function attemptsLeft(run: RunRecord): number;
 export function engineLine(run: RunRecord): string;
-/** Throws LaneBusy while the holder is alive. Returns the release. */
-export function takeLane(home: string, pid?: number): () => void;
+/** Throws LaneBusy while the holder is alive and StopUnconfirmed when a recorded process cannot be
+ *  shown to have stopped. Returns the release. */
+export function takeLane(home: string, holder?: { Run: string; Attempt: number }): () => void;
 
 // lib/stand-in-engine.ts
 export type StandInStep =
   | { Tool: string; Input: Record<string, unknown> } | { Text: string }
-  | { Status: number; Body: string };
+  | { Status: number; Body: string; Location?: string };
 /** Listens on 127.0.0.1 and answers POST /v1/messages with the steps in order. */
 export function startStandIn(steps: StandInStep[]): Promise<{
   Address: string; Requests: { Headers: Record<string, string>; Body: unknown }[]; Stop(): Promise<void>;
@@ -1120,12 +1150,16 @@ export function startStandIn(steps: StandInStep[]): Promise<{
 
 // invoke-local-implementer.ts, one mode per call:
 //   --prepare --engine <name> --request-file <path> [--trial] [--again] [--repo-root .]
-//       → { State: 'Prepared' | 'Open', Run, Worktree, Branch, AttemptsLeft }
+//       → { State: 'Prepared' | 'Open' | 'Undelivered', Run, Worktree, Branch, AttemptsLeft }
+//       --again on a rejected run with its worktree kept makes a new run in that worktree, with
+//       the edits in it, and marks the earlier run Superseded.
 //   --attempt <run> [--findings-file <path>]
 //       → { State: 'Finished' | 'Failed', Outcome, AttemptsLeft, ChangedFiles, Refused, Detail }
+//   --reviewed <run> --reviewer <model>     → { State: 'Reviewed' }
 //   --close <run> --result accepted|rejected --reviewer <model> [--findings-file <path>]
 //       → { State: 'Closed', EngineLine }
-//   --show <run>                    → the engine record
+//   --delivered <run> --commit <sha> [--pull-request <n>]    → { State: 'Delivered' }
+//   --show <run>                    → the engine record, with SessionMayRun
 //   --remove <run> [--discard]      → { State: 'Removed' }
 // A refusal prints { State: 'Refused', Code, Message }.
 // Exit 0; 1 for Failed or Refused; 2 on a bad argument.
@@ -1172,14 +1206,25 @@ with the gateway. The file holds the key alone, and is refused when any account 
 SYSTEM or Administrators can read it, or group or others can off Windows.
 
 `run.json` in `~/.agent-kit-state/local-runs/<run id>/`, rewritten whole through a temporary file:
-`Run`, `State` (`Open`, `Accepted`, `Rejected`), `Trial`, `Engine`, `Address`, `Model`,
-`ClaudeVersion`, `Repository`, `Work`, `Branch`, `Base`, `Worktree`, `Variables` (names only),
-`Review` (`Result`, `Reviewer`, `Findings`, `ClosedAt`) and `Attempts`, each with `Number`,
-`StartedAt`, `Seconds`, `Outcome`, `ReportedModel`, `Turns`, `InputTokens`, `OutputTokens`,
-`ChangedFiles`, `Refused` (tool and input of each refused call) and `Detail`.
+`Run`, `State` (`Preparing`, `Open`, `Accepted`, `Rejected`, `Superseded`), `Trial`, `Engine`,
+`Address`, `Model`, `ClaudeVersion`, `Repository`, `Work`, `Branch`, `Base`, `Worktree`, `Previous`
+(the run this one continued, or null), `Variables` (names only), `DiffReviewedAt` (cleared when an
+attempt starts), `Review` (`Result`, `Reviewer`, `Findings`, `ClosedAt`), `Delivery` (`None` for a
+trial or a rejected run, `Pending` once accepted, `Delivered`), `Commit`, `PullRequest` and
+`Attempts`. Each attempt has `Number`, `StartedAt`, `LauncherPid`, `LauncherStarted`, `ChildPid`,
+`ChildStarted`, `StartSnapshot`, `EndSnapshot` (a hash of the worktree's tracked and untracked
+content), `InputBytes`, `TaskSha256`, `FindingsSha256`, `Seconds`, `Outcome` (`Running` until it
+ends), `ReportedModel`, `Turns`, `InputTokens`, `OutputTokens`, `ChangedFiles` (against its own
+`StartSnapshot`), `Refused` (tool and input of each refused call, scrubbed) and `Detail` (scrubbed).
+The attempt is written, with the launcher's identity, before the process starts, and the child's
+identity as soon as it has started. `attempt-<n>.jsonl` is written through the same scrub.
+
+The writer's choice adds `agentkit.implementerAssignment` and `agentkit.implementerSetAt` to the
+git config keys, written and cleared with `agentkit.implementer`.
 
 `~/.agent-kit-state/local-runs/proven.json` lists the Claude Code versions whose proof passed. The
-lane lock is `local-runs/lock`, holding the process id.
+lane lock is `local-runs/lock`, holding JSON: the run, the attempt, and the launcher's and the
+child's process id and start time.
 
 ### Error semantics
 
@@ -1188,12 +1233,12 @@ Attempt outcomes. All but `Finished` are failed attempts, and all count.
 | Outcome | When | `/next` and `/implement` |
 |---|---|---|
 | `Finished` | The process ended normally and files changed | Review the diff, then run the checks |
-| `NoChange` | It ended normally and changed nothing | Second attempt |
+| `NoChange` | It ended normally and the worktree's content equals that attempt's `StartSnapshot`. Edits kept from the earlier attempt are part of the snapshot, so they do not count as a change | Second attempt |
 | `Unreachable` | The address did not answer within ten seconds, or answered with a redirect | Second attempt, without findings |
-| `EngineError` | The engine answered with an error or an unreadable reply | Second attempt, with the error |
+| `EngineError` | The engine answered with an error or an unreadable reply | Second attempt, with the error (scrubbed) |
 | `TimedOut` | The limit passed and the process tree was ended | Second attempt |
-| `HeadMoved` | The worktree's head or branch changed | Second attempt is refused; the run is rejected |
-| `Crashed` | The process died, or the launcher did | Second attempt |
+| `HeadMoved` | The branch's head or the worktree's checked-out branch changed. The launcher resets the head to `Base`, deleting any ref the check made, and keeps the written files as uncommitted changes | Second attempt is refused; the run is rejected |
+| `Crashed` | The process died, or the launcher did, and `settleRun` showed nothing of it is left | Second attempt |
 
 Refusals. None uses an attempt.
 
@@ -1210,8 +1255,19 @@ Refusals. None uses an attempt.
 | `UncleanEnvironment` | The plan has a variable outside the list above | A defect; stop |
 | `CredentialsPresent` | The run's `config/` holds sign-in data, settings, plugins, hooks or MCP servers | Report; stop |
 | `LaneBusy` | Another attempt is running | Wait for it, then retry |
+| `StopUnconfirmed` | A recorded attempt's process tree could not be shown to be gone (names the process) | Report; stop. No attempt is used |
+| `OpenRunMismatch` | The work has an open run for another engine or run mode (names the run) | Continue that run, or remove it, then retry |
+| `NotOpen` | `--attempt` on a run that is `Preparing`, `Accepted`, `Rejected` or `Superseded` | A defect; stop |
+| `InputTooLarge` | Task plus findings exceed the size limit for `contextTokens` (gives both sizes) | Cut the findings to the failed criteria; the first task is the user's to split |
+| `Held` | The writer's value belongs to another assignment | Ask the user to adopt or replace it |
+| `ReviewMissing` | `--close accepted` with no `--reviewed` since the last attempt | Review the diff first |
 | `AttemptsSpent` | Two attempts made, or one for a trial, without `--again` | Stop; the user decides |
 | `WorktreeDirty` | `--remove` without `--discard` and uncommitted changes exist | Ask before discarding |
+
+**Attempts and `--again`.** `--again` on a run whose attempts are spent and whose worktree is kept
+opens a new run in that worktree, with two new attempts and `Previous` naming the earlier run; the
+earlier run becomes `Superseded`. The branch is then owned by the new run's worktree, so no second
+worktree is made. If the worktree was removed with `--discard`, the new run starts from `Base`.
 
 ### Changes to earlier sections
 
