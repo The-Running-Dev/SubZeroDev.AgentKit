@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { run } from './process.ts';
@@ -196,10 +196,12 @@ export function otherCheckouts(worktree: string): Set<string> {
   const out = new Set<string>();
   const r = gitIn(worktree, ['worktree', 'list', '--porcelain']);
   if (r.code !== 0) return out;
-  const here = resolve(worktree).toLowerCase();
+  // Git names a path its own way (a short Windows name, /private/var for /var), so both sides are read through the file system first.
+  const real = (p: string) => { try { return realpathSync.native(p).toLowerCase(); } catch { return resolve(p).toLowerCase(); } };
+  const here = real(worktree);
   for (const block of r.stdout.split(/\r?\n\r?\n/)) {
     const path = /^worktree (.+)$/m.exec(block)?.[1], branch = /^branch (.+)$/m.exec(block)?.[1];
-    if (path && branch && resolve(path.trim()).toLowerCase() !== here) out.add(branch.trim());
+    if (path && branch && real(path.trim()) !== here) out.add(branch.trim());
   }
   return out;
 }
