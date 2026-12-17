@@ -788,7 +788,7 @@ Out of scope: changing `setup.ts`, `publish-chat-bundle.ts`'s default wait or th
 record's shape; uploading to claude.ai.
 
 ## S60 — A user lists a local engine and the kit says whether it is usable
-Status: todo
+Status: done
 Delivers: A user describes an engine on their own network in their personal kit settings, and one
 command says whether the entry is sound, its key file is private and its address answers.
 Touches: `local-engines.ts` (new), `lib/local-engines.ts` (new), their tests,
