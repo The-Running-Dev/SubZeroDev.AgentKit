@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { listProcesses, otherCheckouts, refsOf, restoreHead } from './local-run.ts';
+import { changedBetween, ignoredFiles, listProcesses, otherCheckouts, refsOf, restoreHead, snapshotFiles } from './local-run.ts';
 import type { Attempt, RunRecord } from './local-run.ts';
 
 const git = (cwd: string, ...args: string[]) =>
@@ -61,4 +61,18 @@ test('S61.1 the process list on Linux and macOS reads pid, parent, start and com
   const list = listProcesses((command, args) => { seen.push([command, ...args]); return { code: 0, stdout: ps, stderr: '', found: true }; }, 'linux');
   assert.deepEqual(list.map(p => [p.Pid, p.Ppid, p.Command]), [[101, 1, '/usr/bin/node a.js agentkit.prepare=abc'], [103, 101, 'git worktree add x']]);
   assert.deepEqual(seen[0].slice(0, 2), ['ps', '-eo']);
+});
+
+test('a change under an ignored path shows as ignored:<path> although the snapshot skips ignored paths', () => {
+  const { worktree } = repo();
+  writeFileSync(join(worktree, '.gitignore'), 'node_modules/\n');
+  mkdirSync(join(worktree, 'node_modules'));
+  writeFileSync(join(worktree, 'node_modules', 'dep.js'), 'one\n');
+  const before = { ...snapshotFiles(worktree), ...ignoredFiles(worktree) };
+  assert.ok('ignored:node_modules/dep.js' in before);
+  assert.ok(!('node_modules/dep.js' in snapshotFiles(worktree)));
+  assert.deepEqual(changedBetween(before, { ...snapshotFiles(worktree), ...ignoredFiles(worktree) }), []);
+  writeFileSync(join(worktree, 'node_modules', 'dep.js'), 'changed text\n');
+  writeFileSync(join(worktree, 'node_modules', 'new.js'), 'x\n');
+  assert.deepEqual(changedBetween(before, { ...snapshotFiles(worktree), ...ignoredFiles(worktree) }), ['ignored:node_modules/dep.js', 'ignored:node_modules/new.js']);
 });

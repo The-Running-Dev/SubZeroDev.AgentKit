@@ -1256,7 +1256,7 @@ line), `LauncherPid`, `LauncherStarted`, `ChildPid`, `ChildStarted`, `StartHead`
 when the attempt began), `StartSnapshot`, `EndSnapshot` (a hash of the attempt's `Number`, its `StartHead`, and the worktree's tracked and
 untracked content), `EndTree` (the git tree of that content), `InputBytes`, `InputSha256` (of the combined text the engine received), `TaskSha256`, `FindingsSha256`, `Seconds`, `Outcome` (`Running` until it
 ends), `ReportedModel`, `Turns`, `InputTokens`, `OutputTokens`, `ChangedFiles` (against its own
-`StartSnapshot`), `Refused` (tool and input of each refused call, scrubbed) and `Detail` (scrubbed).
+`StartSnapshot`, and including each change under an ignored path as `ignored:<path>`), `Refused` (tool and input of each refused call, scrubbed) and `Detail` (scrubbed).
 The attempt is written, with the launcher's identity and token, before the process starts, and the
 child's identity as soon as it has started; one whose child identity was never written is found by
 its token. `attempt-<n>.jsonl` is written through the same scrub.

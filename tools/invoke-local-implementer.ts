@@ -12,7 +12,7 @@ import {
 import type { Claude, Proof } from './lib/local-launch.ts';
 import {
   attemptsLeft, endAttempt, gitIn, headOf, isAlive, logFile, openRun, readRun, refsOf, runFolderOf, saveRun, selfIdentity,
-  settleRun, sha256, snapshotFiles, snapshotHash, systemProcesses, takeLane, token, tokenCarriers, updateLane, writeStartFiles,
+  ignoredFiles, settleRun, sha256, snapshotFiles, snapshotHash, systemProcesses, takeLane, token, tokenCarriers, updateLane, writeStartFiles,
   releaseLane, wt, closeRun, recordDelivery, removeRun, reviewRun, showRun, engineLineOf, listRuns, sameRepository,
 } from './lib/local-run.ts';
 import type { Attempt, Outcome, ProcessApi, Request, RunRecord } from './lib/local-run.ts';
@@ -178,7 +178,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
   record.ClaudeVersion = claude.Version;
   record.Variables = Object.keys(plan.Env);
   record.Attempts.push(entry);
-  writeStartFiles(home, record, number, startFiles);
+  writeStartFiles(home, record, number, { ...startFiles, ...ignoredFiles(wt(record)) });
   saveRun(home, record);
 
   const finish = (outcome: Outcome, detail: string) => {
