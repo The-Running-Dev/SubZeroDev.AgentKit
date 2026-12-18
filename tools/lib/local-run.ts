@@ -16,7 +16,7 @@ export type Outcome = 'Running' | 'Finished' | 'NoChange' | 'Unreachable' | 'Eng
 export interface Attempt {
   Number: number; StartedAt: string; Token: string; LauncherPid: number; LauncherStarted: string;
   ChildPid: number | null; ChildStarted: string | null; StartHead: string; StartSnapshot: string;
-  EndSnapshot: string | null; EndTree: string | null; InputBytes: number; TaskSha256: string; FindingsSha256: string | null;
+  EndSnapshot: string | null; EndTree: string | null; InputBytes: number; InputSha256: string; TaskSha256: string; FindingsSha256: string | null;
   Seconds: number | null; Outcome: Outcome; ReportedModel: string | null; Turns: number | null;
   InputTokens: number | null; OutputTokens: number | null; ChangedFiles: string[]; Refused: string[]; Detail: string;
 }
