@@ -773,3 +773,22 @@ test('S62 entry point: --prepare, --show, --reviewed, --close, --delivered, --pr
     }
   } finally { await r.Done(); }
 });
+
+test('S62.2a a rejected run is not offered once a later run of the same work was accepted', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    makeFile(p.Worktree, 'b.txt');
+    fake(r, p.Run);
+    closeRun(r.Home, p.Run, 'rejected', 'm', 'no');
+    await refused(() => first(r), 'AttemptsSpent');
+    const rejected = recordOf(r, p.Run);
+    saveRun(r.Home, {
+      ...rejected, Run: 'run0123456789abcdef', State: 'Accepted', Delivery: 'Delivered', Worktree: null,
+      Attempts: rejected.Attempts.map(a => ({ ...a, StartedAt: new Date(1_900_000_000_000).toISOString() })),
+    });
+    try { first(r); } catch (error) {
+      assert.ok(!(error instanceof Refusal && error.Code === 'AttemptsSpent'), `the old rejected run was still offered: ${String(error)}`);
+    }
+  } finally { await r.Done(); }
+});

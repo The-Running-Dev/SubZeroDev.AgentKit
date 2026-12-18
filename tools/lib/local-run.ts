@@ -459,7 +459,8 @@ export function openRun(home: string, repoRoot: string, request: Request, engine
       return { State: 'Open', Run: open };
     }
     if (!open && pending[0]) return { State: 'Undelivered', Run: pending[0] };
-    const rejected = mine.filter(r => r.State === 'Rejected' && r.Engine === engine.Name && r.Trial === trial).sort((a, b) => lastStart(b).localeCompare(lastStart(a)))[0];
+    const latestRejected = mine.filter(r => r.State === 'Rejected' && r.Engine === engine.Name && r.Trial === trial).sort((a, b) => lastStart(b).localeCompare(lastStart(a)))[0];
+    const rejected = latestRejected && !mine.some(r => r.State === 'Accepted' && lastStart(r).localeCompare(lastStart(latestRejected)) > 0) ? latestRejected : undefined;
     const earlier = open ?? rejected;
     if (!open && rejected && !deps.Again) {
       throw new Refusal('AttemptsSpent', `Run ${rejected.Run} for '${request.Work}' was rejected after ${rejected.Attempts.length} attempt${rejected.Attempts.length === 1 ? '' : 's'}; --again continues it in its worktree.`);
