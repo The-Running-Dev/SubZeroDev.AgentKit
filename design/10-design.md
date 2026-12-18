@@ -1302,8 +1302,10 @@ JSON-escaped forms, with `[key]`, line by line. The JSON-escaped form is what a 
 quotation mark or a backslash looks like inside `attempt-<n>.jsonl`, which is JSON lines.
 
 **The address answers a request with a redirect.** The probe refuses one. For the real request the
-kit cannot choose what Claude Code does, so the proof gives the stand-in a redirect on
-`POST /v1/messages` and refuses a version that goes to the second address.
+kit cannot choose what Claude Code does, and Claude Code 2.1.322 follows a redirect on
+`POST /v1/messages`, so the proof gives the stand-in a redirect and records a followed one as a
+warning stored with the version, not a failure (`90-decisions.md`, 2026-12-17, S61: an attempt ends
+at the client's first retry, and a redirect the client follows is recorded, not refused).
 
 **The input does not fit.** Task plus findings over the size limit is refused before a process
 starts and uses no attempt. A first task that is too large is the user's to split; for the second
