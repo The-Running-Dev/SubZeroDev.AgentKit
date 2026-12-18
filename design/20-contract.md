@@ -30,7 +30,7 @@ Under Claude Code each is typed `/agentkit:<name>`; Codex and Copilot use the ba
 | `conversation` | Forks, attaches and returns a conversation branch, bridges it to supported native chats, and proposes reviewed branch memories | the private Notes archive the user names; selected memories through MemoryKit; nothing in the repository |
 | `model-fit` | Recommends the task profile, model and effort for a piece of work without doing it | nothing |
 | `small-edit` | Makes a small, contained edit and verifies it | code, tests |
-| `implement` | Implements a scoped change with tests that is not a plan slice | code, tests |
+| `implement` | Implements a scoped change with tests that is not a plan slice, written by the session or, when the user picks one, by their local engine (`--trial <engine>` checks an engine without delivering anything) | code, tests |
 | `asset-craft` | Prepares a generation-ready prompt and asset specification, and renders it where an image tool is available | the asset and its specification |
 | `visual-check` | Checks rendered output against a reference or a stated expectation | nothing; the differences go in the conversation |
 | `deep-debug` | Root-causes a failure that resisted ordinary debugging, on the expensive profile | the diagnosis, and a fix where one is in scope |
@@ -67,11 +67,12 @@ rebuilt; `Depends on:` pointing at one is satisfied. A `## Landed` section runs 
 heading that is not a slice heading, so a slice heading under it is history and `## Outstanding`
 after it is not.
 
-## Pull request description (`/next`, `/fix`)
+## Pull request description (`/next`, `/fix`, `/implement`)
 
 Sections `What`, `Criteria` (per criterion id: met, with the test or check), `Differs from
 design` (omitted when empty), `Verified` (each gate: passed, failed with output, or not run and
-why). No AI attribution anywhere.
+why). No AI attribution anywhere, with one exception: when a local engine wrote the change, *What*
+ends with the engine line, `Engine: <name>, model <model>, <n> local attempt(s).`
 
 ## Scripts (`tools/`)
 
@@ -107,6 +108,7 @@ surface is `git show v2026.09.24:design/20-contract.md`.
 | `model-profile.ts` | `[--profile --provider --model --effort --list --set-override --clear-override --verify-active]` | Resolves a task profile from `policy/model-profiles.json` and the user's overrides to a model and effort per provider, and checks it against what the host would use (Claude Code's user and managed model settings, the Codex model cache): `Validation` verified / unverified / refused; never substitutes a fallback. `--list`, `--set-override`, `--clear-override` and `--verify-active` (the executing transcript's active model against the request — the subagent's own when one is running it) are mutually exclusive; exit 1 when any provider is refused |
 | `local-engines.ts` | `[--check <name>]` | Lists the engines in `localEngines` of `~/.agent-kit-state/config.json` as `Engines` and `Invalid` (an entry with a fault is `Invalid`, never on); `--check` says whether one engine's key file is private (`KeyFile`: `Ok`, `None`, `KeyFileMissing`, `KeyFileUnsafe`) and whether its address answers (`Reachable`, a redirect is not). Read-only; never prints a key. Exit 0; 1 when `--check` finds a fault; 2 on a bad argument |
 | `invoke-local-implementer.ts` | `--prepare --engine <name> --request-file <path> [--trial] [--again] [--repo-root]`, `--attempt <run> [--findings-file <path>]`, `--reviewed <run> --reviewer <name> --snapshot <hash>`, `--close <run> --result <accepted or rejected> --reviewer <name> [--findings-file <path>]`, `--delivered <run> [--commit <sha>] [--pull-request <n>]`, `--show <run>` or `--remove <run> [--discard]` | `--prepare` writes the run record and makes its worktree (`Prepared`, with the `Run`), returns an open run (`Open`) or an accepted run not yet delivered (`Undelivered`), and with `--again` moves a spent or rejected run's worktree to a new run; `--attempt` runs the client once against the engine in that worktree, with a scrubbed environment, a scoped home and only the listed commands, adding the findings after the task, and prints `State` (`Finished` or `Failed`), `Outcome`, `AttemptsLeft`, `ChangedFiles`, `Refused` and `Detail`; `--reviewed`, `--close`, `--delivered`, `--show` and `--remove` record the review, close the run with the engine line, record the delivery, report the run and take away its worktree. A refusal is `{State:"Refused", Code}` and starts no process; it never prints a key. Exit 0; 1 for a `Failed` attempt or a refusal; 2 on a bad argument |
+| `implementer-choice.ts` | `[--repo-root] [--slice S<n>] [--request local, session or <engine>]` | Decides who writes a change from the engines in `localEngines` and the request: `Choice` (`session` or `local:<engine>`, null when the user must be asked), `Source` (`Request`, `NoEngine` or `None`), `Ask` with `Options` (the engines switched on, then `session`, no default), `Unavailable` (why a named engine cannot be used; the caller reports it and never falls back to the session), `Assignment` (null) and `Held` (false). With no engine on and none named the answer is `session`. Reads only; starts nothing. Exit 0; 1 when `Unavailable` is set; 2 on a bad argument |
 | `conversation.ts` | `--archive-root`, `--request-file` | Fork / attach / return of a conversation branch in a private Notes archive: `State` Forked / Attached / Returned with `BranchId`, `Revision`, `Manifest`, `Note`, `Sources`, `Packet`, `Persistence` |
 | `conversation-host.ts` | `--archive-root`, `--request-file`; see the script | Prepares, dispatches, reconciles and records a native-chat operation for a branch, keeping its receipts in the archive (`90-decisions.md`, 2026-10-27) |
 | `conversation-memory.ts` | `--archive-root`, `--request-file`, `[--project --namespace]` | `propose` writes a review of a branch's attributed statements beside the archive (`State` Proposed); `store` submits the selected ones through MemoryKit as candidates (`State` Stored / Failed / NotConfigured); exit 0 / 1 (Failed) / 2 (NotConfigured) |

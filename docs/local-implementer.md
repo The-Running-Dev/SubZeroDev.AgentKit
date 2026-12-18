@@ -1,6 +1,6 @@
 # A local engine writing one change
 
-This page covers `tools/invoke-local-implementer.ts`: one confined attempt by a [local engine](local-engines.md) at a task, in a worktree of its own, with a record. Nothing calls it yet; a skill that does comes in a later slice. An engine must be switched on first (`enabled: true`), unless the run is a `--trial`.
+This page covers `tools/invoke-local-implementer.ts`: one confined attempt by a [local engine](local-engines.md) at a task, in a worktree of its own, with a record. `/implement` calls it when a local engine writes a change. An engine must be switched on first (`enabled: true`), unless the run is a `--trial`.
 
 ## Two steps
 

@@ -978,7 +978,7 @@ Acceptance:
 Out of scope: deciding who finishes failed work.
 
 ## S63 — The user picks a local engine for one request
-Status: todo
+Status: done
 Delivers: A user says "use local", or answers one question, and gets the change written by their own
 engine, reviewed by the cloud model and delivered as usual, with the engine named in the pull
 request.

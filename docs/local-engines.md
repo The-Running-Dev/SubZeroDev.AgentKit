@@ -63,6 +63,10 @@ The address is the gateway's address with the route for this engine, and the key
 
 A key file holds the key alone, in `~/.agent-kit-state/`. It is refused when any account other than you, SYSTEM or Administrators can read it (Windows), or when group or others can (elsewhere: `chmod 600`). The kit looks at the file's name and who can read it. It never prints the key.
 
+## Using an engine
+
+`/implement` asks `node tools/implementer-choice.ts` who writes a change. With no engine switched on and none named, the session writes it and nothing changes. Say "use local" (or name an engine) in the request and that engine writes it; otherwise, with an engine on, you are asked once and there is no default. An engine that is off, unknown or unusable is reported and the session does not take over. The cloud model reads the diff before anything from the worktree runs, the session runs the checks itself, and the pull request ends *What* with `Engine: <name>, model <model>, <n> local attempt(s).` See [the launcher](local-implementer.md) for the steps behind it.
+
 ## Checking an engine
 
 ```powershell
