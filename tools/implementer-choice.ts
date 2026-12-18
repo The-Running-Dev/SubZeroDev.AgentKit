@@ -166,6 +166,11 @@ export function clearChoice(root: string, caller: string | undefined): Implement
 /** The one call that hands the stored identifier to a caller that lost its own, on the user's word. */
 export function adoptChoice(root: string): ImplementerChoice { return answer({ Assignment: readStored(root).Assignment }); }
 
+/** When an unexpected error occurs, return an Unavailable choice with the error message */
+export function failedChoice(error: unknown): ImplementerChoice {
+  return answer({ Unavailable: `The choice could not be read: ${error instanceof Error ? error.message : String(error)}` });
+}
+
 if (isMain(import.meta.url)) {
   const refuse = (message: string): never => { process.stderr.write(`${message}\n`); process.exit(2); };
   try { requireNode(); } catch (error) { refuse((error as Error).message); }
@@ -191,5 +196,5 @@ if (isMain(import.meta.url)) {
       : chooseImplementer(Engines, Invalid, v.request, { Stored: readStored(root), Caller: caller, Slice: v.slice });
     writeJson(result);
     if (result.Unavailable !== null || result.Held) process.exitCode = 1;
-  } catch (error) { process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`); process.exitCode = 1; }
+  } catch (error) { writeJson(failedChoice(error)); process.exitCode = 1; }
 }
