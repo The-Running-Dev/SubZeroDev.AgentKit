@@ -78,7 +78,11 @@ export function chooseImplementer(engines: LocalEngine[], invalid: InvalidEngine
   }
   let assignment: string | null = null;
   if (reading && reading.Stored.Assignment !== null) {
-    if (reading.Caller !== reading.Stored.Assignment) return answer({ Held: true });
+    if (reading.Caller !== reading.Stored.Assignment) {
+      // Not this caller's value. With no engine on there is nothing to ask, so a plain read still answers the session (S63.1); otherwise the options are given so a caller that is not a `/next` run (`/implement`) can ask its own question.
+      if (on.length === 0) return answer({ Choice: 'session', Source: 'NoEngine' });
+      return answer({ Held: true, Options: [...on.map(local), 'session'] });
+    }
     assignment = reading.Stored.Assignment;
     const slice = reading.Slice !== undefined ? reading.Stored.Slices[reading.Slice] : undefined;
     if (slice !== undefined) return resolve(slice, 'Slice', engines, invalid, assignment);

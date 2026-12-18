@@ -116,3 +116,4 @@ test('S64.8 next builds a local engine slice by the implement skill and links no
   assert.match(next, /by the steps of `skills\/implement\/SKILL\.md` under \*A local engine writes it\*/);
   assert.doesNotMatch(next, /\]\(\.\.?\//);
 });
+test('S64 implement handles Held by asking once with the options and touching nothing stored', () => assert.match(implement, /\*\*`Held` is set\*\* \(exit 1\)[^\n]*Touch nothing stored\. Ask once, as one card with `Options`/));

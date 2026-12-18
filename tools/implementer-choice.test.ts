@@ -348,3 +348,16 @@ test('S64.9 two slices, an engine that fails the first twice: the run stops ther
     console.log(`S64.9 two slices: S1 failed twice (NoChange, NoChange) and stopped with nothing committed; the choice stayed ${set.json.Choice}; "you finish this one" stored session for S1 only; S2 read ${next.json.Choice} and the engine finished it (${done.json.ChangedFiles}); the assignment's own clear removed the keys.`);
   } finally { await r.Done(); }
 });
+
+test('S63.1 S63.2 a value stored by another assignment leaves an un-named read answerable: no engine on is the session, an engine on is Held with the options to ask', async () => {
+  const { main, other, home } = kept();
+  try {
+    assert.equal((await say(['--set', 'local:a'], home, main)).code, 0);
+    const asked = await say([], home, main);
+    assert.equal(asked.code, 1); assert.equal(asked.json.Held, true); assert.equal(asked.json.Choice, null); assert.equal(asked.json.Ask, false); assert.deepEqual(asked.json.Options, ['local:a', 'session']); assert.equal(asked.json.Assignment, null);
+    const named = await say(['--request', 'session'], home, main);
+    assert.equal(named.code, 0); assert.equal(named.json.Choice, 'session'); assert.equal(named.json.Held, false);
+    const nothing = await say([], homeWith({}), main);
+    assert.equal(nothing.code, 0, nothing.stderr); assert.equal(nothing.json.Choice, 'session'); assert.equal(nothing.json.Source, 'NoEngine'); assert.equal(nothing.json.Held, false); assert.equal(nothing.json.Ask, false);
+  } finally { removeTree(main); removeTree(other); removeTree(home); }
+});
