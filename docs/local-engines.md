@@ -63,7 +63,36 @@ The address is the gateway's address with the route for this engine, and the key
 
 A key file holds the key alone, in `~/.agent-kit-state/`. It is refused when any account other than you, SYSTEM or Administrators can read it (Windows), or when group or others can (elsewhere: `chmod 600`). The kit looks at the file's name and who can read it. It never prints the key.
 
-## Using an engine
+## Serving an engine with Ollama
+
+Ollama loads a model with a 4096-token context unless told otherwise, and drops the front of any longer prompt without an error. Claude Code's own prompt is longer than that, so the model never sees the task: the attempt ends `NoChange` with an empty `Detail`, and the engine's event log shows a reply that has nothing to do with the request. Start the server with a context at least as large as the entry's `contextTokens`, listening on the network address the entry names:
+
+```powershell
+$env:OLLAMA_HOST = "0.0.0.0:11434"
+$env:OLLAMA_CONTEXT_LENGTH = "32768"
+ollama serve
+```
+
+While a model is loaded, `GET /api/ps` on the server shows the context it was loaded with (`context_length`); check it matches before an attempt. A model that runs partly on the CPU reads Claude Code's prompt slowly (the first request alone took minutes), so set `timeLimitMinutes` for the machine you have, not the default of 20.
+
+## The first trial
+
+One real engine was tried once with `/implement --trial`, on a two-file scratch repository (a `greet` function and its test), asking for a `shout` function and a test for it. The engine record, without its address:
+
+| | |
+|---|---|
+| Reached | Directly, by its own server; no gateway |
+| Server | Ollama, on another machine on the local network |
+| Model | `qwen3-coder-next` (about 80B parameters, 3B active, Q4_K_M, 52 GB), mostly on the CPU |
+| Entry | `contextTokens` 32768; `timeLimitMinutes` raised from 20 to 60; no key file; `enabled: false` throughout |
+| Attempt 1 | `NoChange` after 347 s: the server was loading a 4096-token context and truncated the prompt |
+| Attempt 2 | `TimedOut` at the 20-minute limit, after the engine had added `shout` to `greet.js` |
+| Attempt 3 | `Finished` in 1107 s, 10 turns, 13269 input and 583 output tokens; it saw `shout` already present and added the test |
+| Review | `opus`, no defects against the criteria |
+| Checks | `node --test` run by the session in the worktree: 2 of 2 pass |
+| Close | `accepted`; a trial delivers nothing, so there is no commit or pull request |
+
+Three things the trial showed. The engine's own client refused its Bash calls and two reads of paths it had invented under `/home/user`; the launcher recorded each under `Refused`, as designed (the client runs with `--permission-mode dontAsk`), so a model that cannot run its tests inside the attempt is normal here and the session's checks are the ones that count. Each `--prepare --again` kept the same worktree, so the edit made in attempt 2 was still there for attempt 3. And no fault in the launcher, the run record or the choice script came out of the run, so there is no regression test to add for it.
 
 `/implement` asks `node tools/implementer-choice.ts` who writes a change. With no engine switched on and none named, the session writes it and nothing changes. Say "use local" (or name an engine) in the request and that engine writes it; otherwise, with an engine on, you are asked once and there is no default. An engine that is off, unknown or unusable is reported and the session does not take over. The cloud model reads the diff before anything from the worktree runs, the session runs the checks itself, and the pull request ends *What* with `Engine: <name>, model <model>, <n> local attempt(s).` See [the launcher](local-implementer.md) for the steps behind it.
 
