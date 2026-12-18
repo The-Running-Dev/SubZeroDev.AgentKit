@@ -1122,7 +1122,7 @@ export interface ImplementerChoice {
 //   the value held by another assignment.
 // --clear removes every one of those keys, but only when the caller's identifier matches the stored
 //   one; otherwise it removes nothing and gives Held. Writes nothing otherwise.
-// Exit 0; 1 when Unavailable or Held is set; 2 on a bad argument.
+// Exit 0; 1 when Unavailable or Held is set, which includes an unexpected read error (Unavailable then says why); 2 on a bad argument.
 
 // lib/local-launch.ts
 export interface LaunchInput {

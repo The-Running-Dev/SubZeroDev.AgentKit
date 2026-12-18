@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chooseImplementer } from './implementer-choice.ts';
+import { chooseImplementer, failedChoice } from './implementer-choice.ts';
 import { readLocalEngines } from './lib/local-engines.ts';
 import { put, removeTree, temp } from './lib/fixtures.ts';
 
@@ -313,7 +313,7 @@ test('S64 a directory that is not a repository reads as nothing stored, and a wr
     assert.equal(read.code, 0, read.stderr); assert.equal(read.json.Ask, true);
     assert.equal((await say(['--clear'], home, plain)).code, 0);
     const set = await say(['--set', 'session'], home, plain);
-    assert.equal(set.code, 1); assert.match(set.stderr, /git config/);
+    assert.equal(set.code, 1); assert.match(String(set.json.Unavailable), /git config/);
   } finally { removeTree(plain); removeTree(home); }
 });
 
@@ -386,4 +386,11 @@ test('S64.1a S64.3a a /next read that names a slice is Held even with no engine 
     const plain = await say([], off, main);
     assert.equal(plain.code, 0); assert.equal(plain.json.Choice, 'session'); assert.equal(plain.json.Source, 'NoEngine');
   } finally { removeTree(main); removeTree(other); removeTree(home); }
+});
+
+test('an unexpected read error becomes an Unavailable answer with its reason', () => {
+  const fromError = failedChoice(new Error('boom'));
+  assert.equal(fromError.Unavailable, 'The choice could not be read: boom');
+  assert.equal(fromError.Choice, null); assert.equal(fromError.Held, false);
+  assert.equal(failedChoice('plain text').Unavailable, 'The choice could not be read: plain text');
 });
