@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { attributionPattern } from './test-no-attribution.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (path: string) => readFileSync(join(root, path), 'utf8');
@@ -60,4 +61,38 @@ test('S53.7 next triages a fold-in ahead of non-blocking and checks its scope be
   assert.match(next, /Before the push, run `node tools\/check-fold-scope\.ts --repo-root \. --reviewed <reviewed sha> --fold <fold commit>`/);
   assert.match(next, /`Outside` \(exit 1\)[^\n]*move those findings to the follow-up issue/);
   assert.match(fix, /is a fold-in[^\n]*`node tools\/check-fold-scope\.ts/);
+});
+const implement = read('skills/implement/SKILL.md');
+test('S63.1 implement asks implementer-choice.ts first and makes no other call from the round when the answer is the session', () => {
+  assert.match(implement, /`node tools\/implementer-choice\.ts --repo-root \.`/);
+  assert.match(implement, /\*\*`Choice` is `session` and `Ask` is false\*\*: [^\n]*Make no other call from this section/);
+});
+test('S63.4 implement reports an unavailable engine and never falls back to the session', () => assert.match(implement, /\*\*`Unavailable` is set\*\* \(exit 1\): report it in full and stop\. Never fall back to the session\./));
+test('S63.5 implement runs the attempt in the background, has opus read the diff before anything runs, then checks itself and says the attempt\'s own checks ran earlier', () => {
+  assert.match(implement, /Run `--attempt <run>` in the background/);
+  assert.match(implement, /Start a subagent on `opus`, read-only[^\n]*it runs nothing\. Then record it: `--reviewed <run> --reviewer opus --snapshot <EndSnapshot>`/);
+  assert.match(implement, /run the project's checks[^\n]*The checks the attempt ran inside the engine ran before the review and prove nothing about it; say so in the report/);
+});
+test('S63.5b the reviewer is shown the engine\'s new files as well as the diff, and a trial closes with the reviewer named', () => {
+  assert.match(implement, /`git diff --no-ext-diff --no-textconv HEAD`\) and the full content of every file the engine added[^\n]*`git ls-files --others --exclude-standard`/);
+  assert.match(implement, /run `--close <run> --result accepted --reviewer opus` \(or `--result rejected`/);
+});
+test('S63.5c an Undelivered run skips the close and takes the engine line from --show', () => assert.match(implement, /for an `Undelivered` run the close is already done, so skip it and take `EngineLine` from `--show <run>`/));
+test('S63.5a implement installs dependencies only while --show gives SessionMayRun true, and reviews a resumed unreviewed attempt without running anything', () => {
+  assert.match(implement, /`--show <run>` prints `SessionMayRun`\. Install dependencies in the worktree, and run nothing else from it, only while it is `true`: before the first attempt, or after `--reviewed` for the latest attempt's `EndSnapshot`\./);
+  assert.match(implement, /When it is `false`[^\n]*install nothing and go straight to step 4\./);
+  assert.ok(implement.indexOf('**Install only when allowed.**') < implement.indexOf('**Attempt.**') && implement.indexOf('**Attempt.**') < implement.indexOf('**Review before running.**'));
+});
+test('S63.6 the engine line is the one exception to the attribution rule, in pull request text only, and the commit check still rejects attribution', () => {
+  assert.match(shared, /\*\*The one exception:\*\* when a local engine wrote a change, the last line of \*What\* in its pull request is the engine line, `Engine: <name>, model <model>, <n> local attempt\(s\)\.`\. Commits, code and documents carry nothing/);
+  assert.match(implement, /with the `EngineLine` as the last line of \*What\*, and nothing about the engine in the commit message, the code or any document/);
+  assert.match(read('design/20-contract.md'), /\*What\*\nends with the engine line, `Engine: <name>, model <model>, <n> local attempt\(s\)\.`/);
+  assert.match('Co-Authored-By: Claude <noreply@anthropic.com>', attributionPattern);
+  assert.doesNotMatch('Engine: workshop, model coding, 1 local attempt.', attributionPattern);
+});
+test('S63.7 implement stops after two failed attempts, reports branch, worktree and findings, asks who finishes and opens no pull request', () => assert.match(implement, /After the second failure run `--close <run> --result rejected[^\n]*Report the branch, the worktree and the findings, ask who finishes[^\n]*open no pull request/));
+test('S63.8 a trial ends after the review, commits nothing, is never Undelivered, and no skill text offers it', () => {
+  assert.match(implement, /\*\*A trial ends at step 4\.\*\*[^\n]*A trial never reaches step 6: it commits nothing, opens no pull request, records no delivery, and is never `Undelivered`\./);
+  for (const s of skills.filter(s => s.name !== 'implement')) assert.doesNotMatch(s.text, /--trial/, s.name);
+  assert.match(implement, /This command never offers a trial/);
 });
