@@ -1254,7 +1254,7 @@ trial or a rejected run, `Pending` once accepted, `Delivered`), `Commit`, `PullR
 `Attempts`. Each attempt has `Number`, `StartedAt`, `Token` (random, put on the process's command
 line), `LauncherPid`, `LauncherStarted`, `ChildPid`, `ChildStarted`, `StartHead` (the branch's head
 when the attempt began), `StartSnapshot`, `EndSnapshot` (a hash of the attempt's `Number`, its `StartHead`, and the worktree's tracked and
-untracked content), `EndTree` (the git tree of that content), `InputBytes`, `TaskSha256`, `FindingsSha256`, `Seconds`, `Outcome` (`Running` until it
+untracked content), `EndTree` (the git tree of that content), `InputBytes`, `InputSha256` (of the combined text the engine received), `TaskSha256`, `FindingsSha256`, `Seconds`, `Outcome` (`Running` until it
 ends), `ReportedModel`, `Turns`, `InputTokens`, `OutputTokens`, `ChangedFiles` (against its own
 `StartSnapshot`), `Refused` (tool and input of each refused call, scrubbed) and `Detail` (scrubbed).
 The attempt is written, with the launcher's identity and token, before the process starts, and the

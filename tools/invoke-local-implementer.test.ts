@@ -159,7 +159,7 @@ test('S61.2 an attempt against the stand-in edits a file, runs a listed check an
     assert.deepEqual(out.ChangedFiles, ['b.txt']); assert.equal(out.AttemptsLeft, 1);
     const rec = recordOf(r, p.Run), a = rec.Attempts[0];
     assert.equal(rec.State, 'Open'); assert.equal(rec.ClaudeVersion, claude!.Version);
-    for (const field of ['Number', 'StartedAt', 'Token', 'LauncherPid', 'LauncherStarted', 'ChildPid', 'ChildStarted', 'StartHead', 'StartSnapshot', 'EndSnapshot', 'EndTree', 'InputBytes', 'TaskSha256', 'Seconds', 'ReportedModel', 'Turns', 'InputTokens', 'OutputTokens'] as const) {
+    for (const field of ['Number', 'StartedAt', 'Token', 'LauncherPid', 'LauncherStarted', 'ChildPid', 'ChildStarted', 'StartHead', 'StartSnapshot', 'EndSnapshot', 'EndTree', 'InputBytes', 'InputSha256', 'TaskSha256', 'Seconds', 'ReportedModel', 'Turns', 'InputTokens', 'OutputTokens'] as const) {
       assert.ok(a[field] !== null && a[field] !== undefined && a[field] !== '', `${field} is empty: ${JSON.stringify(a)}`);
     }
     assert.equal(a.Outcome, 'Finished'); assert.equal(rec.Work, 'w1'); assert.equal(rec.Engine, 'local1'); assert.ok(rec.Variables.length > 0);

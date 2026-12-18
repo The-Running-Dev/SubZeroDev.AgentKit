@@ -170,7 +170,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
   const entry: Attempt = {
     Number: number, StartedAt: new Date(startedMs).toISOString(), Token: attemptToken, LauncherPid: self.Pid, LauncherStarted: self.Started,
     ChildPid: null, ChildStarted: null, StartHead: startHead, StartSnapshot: snapshotHash(number, startHead, startFiles),
-    EndSnapshot: null, EndTree: null, InputBytes: inputBytes, TaskSha256: sha256(taskText), FindingsSha256: findings === null ? null : sha256(findings),
+    EndSnapshot: null, EndTree: null, InputBytes: inputBytes, InputSha256: sha256(input), TaskSha256: sha256(taskText), FindingsSha256: findings === null ? null : sha256(findings),
     Seconds: null, Outcome: 'Running', ReportedModel: null, Turns: null, InputTokens: null, OutputTokens: null,
     ChangedFiles: [], Refused: [], Detail: '',
   };

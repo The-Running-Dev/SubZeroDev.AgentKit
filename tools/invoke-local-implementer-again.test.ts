@@ -43,7 +43,7 @@ function fake(r: Rig, id: string, over: Partial<Attempt> = {}): Attempt {
   const entry: Attempt = {
     Number: n, StartedAt: new Date(1_800_000_000_000 + n * 1000).toISOString(), Token: `tok${n}`, LauncherPid: 4_000_000, LauncherStarted: 'long ago',
     ChildPid: null, ChildStarted: null, StartHead: head, StartSnapshot: 's', EndSnapshot: snapshotHash(n, head, snapshotFiles(w)), EndTree: treeOf(w),
-    InputBytes: 1, TaskSha256: 't', FindingsSha256: null, Seconds: 1, Outcome: 'Finished', ReportedModel: null, Turns: null, InputTokens: null,
+    InputBytes: 1, InputSha256: 'i', TaskSha256: 't', FindingsSha256: null, Seconds: 1, Outcome: 'Finished', ReportedModel: null, Turns: null, InputTokens: null,
     OutputTokens: null, ChangedFiles: [], Refused: [], Detail: '', ...over,
   };
   record.Attempts.push(entry); saveRun(r.Home, record);
@@ -79,6 +79,8 @@ test('S62.1 a second attempt with findings runs in the same worktree over the ea
     const record = recordOf(r, p.Run);
     assert.equal(record.Attempts[0].FindingsSha256, null);
     assert.equal(record.Attempts[1].FindingsSha256, sha256(text));
+    assert.equal(record.Attempts[0].InputSha256, record.Attempts[0].TaskSha256, 'with no findings the input is the task text');
+    assert.notEqual(record.Attempts[1].InputSha256, record.Attempts[0].InputSha256, 'the findings change the text the engine received');
     assert.ok(record.Attempts[1].InputBytes > record.Attempts[0].InputBytes + Buffer.byteLength(text) - 1);
     assert.equal(record.ReviewedSnapshot, null);
   } finally { await r.Done(); }
