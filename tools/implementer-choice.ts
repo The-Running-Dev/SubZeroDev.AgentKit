@@ -1,12 +1,22 @@
+import { randomUUID } from 'node:crypto';
 import { isMain, requireNode, writeJson } from './lib/runtime.ts';
 import { parseOptions } from './lib/options.ts';
+import { run } from './lib/process.ts';
 import { defaultHome, readLocalEngines } from './lib/local-engines.ts';
 import type { InvalidEngine, LocalEngine } from './lib/local-engines.ts';
 
 // Decides who writes a change: the session, or one of the user's local engines. It owns the
-// decision and whether to ask; the skill only words the question (design/10-design.md, round
-// 2026-12-17). This slice decides from the request alone. It reads the engines and starts nothing.
-// Exit 0; 1 when `Unavailable` is set; 2 on a bad argument.
+// decision, the repository's stored choice and whether to ask; the skill only words the question
+// (design/10-design.md, round 2026-12-17). It reads the engines and starts nothing.
+//
+// The stored choice lives in the repository's local git config, which every worktree of the
+// repository shares and `git status` never shows: `agentkit.implementer` for the assignment,
+// `agentkit.<slice>.implementer` for one slice (which wins), and beside the assignment's value
+// `agentkit.implementerAssignment`, a random identifier made when the choice is first stored, and
+// `agentkit.implementerSetAt`. A value whose identifier is not the caller's is never read as the
+// caller's, never overwritten and never cleared: the caller is told `Held`. No call returns the
+// stored identifier except `--set` (which made it) and `--adopt` (on the user's word).
+// Exit 0; 1 when `Unavailable` or `Held` is set; 2 on a bad argument.
 export interface ImplementerChoice {
   Choice: string | null;
   Source: 'Request' | 'Slice' | 'Assignment' | 'NoEngine' | 'None';
@@ -21,13 +31,36 @@ export const options = {
   'repo-root': { type: 'string' },
   slice: { type: 'string' },
   request: { type: 'string' },
+  assignment: { type: 'string' },
+  set: { type: 'string' },
+  replace: { type: 'boolean' },
+  clear: { type: 'boolean' },
+  adopt: { type: 'boolean' },
 } as const;
+
+/** What the repository's git config holds: the identifier, the assignment's value and each slice's. */
+export interface Stored { Assignment: string | null; Value: string | null; Slices: Record<string, string> }
+export interface Reading { Stored: Stored; Caller: string | undefined; Slice: string | undefined }
 
 const answer = (over: Partial<ImplementerChoice>): ImplementerChoice => (
   { Choice: null, Source: 'None', Ask: false, Options: [], Unavailable: null, Assignment: null, Held: false, ...over });
 const local = (engine: LocalEngine) => `local:${engine.Name}`;
+const valuePattern = /^(session|local:[a-z0-9][a-z0-9-]*)$/;
+export const emptyStored = (): Stored => ({ Assignment: null, Value: null, Slices: {} });
 
-export function chooseImplementer(engines: LocalEngine[], invalid: InvalidEngine[], request: string | undefined): ImplementerChoice {
+/** A stored value, or a value about to be stored, turned into an answer against the engines now on. */
+function resolve(value: string, source: 'Slice' | 'Assignment', engines: LocalEngine[], invalid: InvalidEngine[], assignment: string | null): ImplementerChoice {
+  if (value === 'session') return answer({ Choice: 'session', Source: source, Assignment: assignment });
+  if (!valuePattern.test(value)) return answer({ Source: source, Assignment: assignment, Unavailable: `The stored writer '${value}' is neither session nor local:<engine>.` });
+  const name = value.slice('local:'.length);
+  const engine = engines.find(e => e.Name === name);
+  if (engine?.Enabled) return answer({ Choice: value, Source: source, Assignment: assignment });
+  if (engine) return answer({ Source: source, Assignment: assignment, Unavailable: `The stored writer is engine '${name}', which is switched off. Set \`enabled: true\` in config.json to use it.` });
+  const fault = invalid.find(entry => entry.Name === name);
+  return answer({ Source: source, Assignment: assignment, Unavailable: fault ? `The stored writer is engine '${name}', which is not a usable entry: ${fault.Message}` : `The stored writer is engine '${name}', which is no longer in config.json.` });
+}
+
+export function chooseImplementer(engines: LocalEngine[], invalid: InvalidEngine[], request: string | undefined, reading?: Reading): ImplementerChoice {
   const on = engines.filter(engine => engine.Enabled);
   const named = request?.trim().replace(/^local:/, '');
   if (named === 'session') return answer({ Choice: 'session', Source: 'Request' });
@@ -43,19 +76,113 @@ export function chooseImplementer(engines: LocalEngine[], invalid: InvalidEngine
     const fault = invalid.find(entry => entry.Name === named);
     return answer({ Source: 'Request', Unavailable: fault ? `Engine '${named}' is not a usable entry: ${fault.Message}` : `No engine named '${named}' in config.json.` });
   }
-  if (on.length === 0) return answer({ Choice: 'session', Source: 'NoEngine' });
-  return answer({ Ask: true, Options: [...on.map(local), 'session'] });
+  let assignment: string | null = null;
+  if (reading && reading.Stored.Assignment !== null) {
+    if (reading.Caller !== reading.Stored.Assignment) return answer({ Held: true });
+    assignment = reading.Stored.Assignment;
+    const slice = reading.Slice !== undefined ? reading.Stored.Slices[reading.Slice] : undefined;
+    if (slice !== undefined) return resolve(slice, 'Slice', engines, invalid, assignment);
+    if (reading.Stored.Value !== null) return resolve(reading.Stored.Value, 'Assignment', engines, invalid, assignment);
+  }
+  if (on.length === 0) return answer({ Choice: 'session', Source: 'NoEngine', Assignment: assignment });
+  return answer({ Ask: true, Options: [...on.map(local), 'session'], Assignment: assignment });
 }
 
+// ---- the stored choice, in the repository's local git config ------------------------------------
+
+const keyAssignment = 'agentkit.implementerassignment';
+const keyValue = 'agentkit.implementer';
+const keySetAt = 'agentkit.implementersetat';
+const sliceKey = (slice: string) => `agentkit.${slice}.implementer`;
+
+function gitConfig(root: string, args: string[]) { return run('git', ['-C', root, 'config', '--local', ...args]); }
+
+/** An unreadable repository holds nothing; a write into one fails on its own. */
+export function readStored(root: string): Stored {
+  const stored = emptyStored();
+  const listed = gitConfig(root, ['-z', '--get-regexp', '^agentkit\\.']);
+  if (listed.code !== 0) return stored;
+  for (const entry of listed.stdout.split('\0')) {
+    const at = entry.indexOf('\n');
+    const key = at < 0 ? entry : entry.slice(0, at); const value = at < 0 ? '' : entry.slice(at + 1);
+    if (key === keyAssignment) stored.Assignment = value;
+    else if (key === keyValue) stored.Value = value;
+    else { const slice = /^agentkit\.(S\d+)\.implementer$/i.exec(key); if (slice) stored.Slices[slice[1].toUpperCase()] = value; }
+  }
+  return stored.Assignment === null ? emptyStored() : stored;
+}
+
+function writeKey(root: string, key: string, value: string) {
+  const written = gitConfig(root, [key, value]);
+  if (written.code !== 0) throw new Error(`Could not write ${key} in the repository's git config: ${written.stderr.trim() || `git exited ${written.code}`}`);
+}
+
+/** Removes every key this script writes: the assignment's, the identifier's, the time and each slice's. */
+function clearAll(root: string) {
+  const listed = gitConfig(root, ['-z', '--name-only', '--get-regexp', '^agentkit\\.']);
+  if (listed.code !== 0) return;
+  for (const key of listed.stdout.split('\0').filter(Boolean)) {
+    if (key === keyAssignment || key === keyValue || key === keySetAt || /^agentkit\.S\d+\.implementer$/i.test(key)) {
+      const removed = gitConfig(root, ['--unset-all', key]);
+      if (removed.code !== 0 && removed.code !== 5) throw new Error(`Could not remove ${key} from the repository's git config: ${removed.stderr.trim() || `git exited ${removed.code}`}`);
+    }
+  }
+}
+
+export function setChoice(root: string, engines: LocalEngine[], invalid: InvalidEngine[], value: string, slice: string | undefined, caller: string | undefined, replace: boolean): ImplementerChoice {
+  const source = slice === undefined ? 'Assignment' : 'Slice';
+  const check = resolve(value, source, engines, invalid, null);
+  if (check.Unavailable !== null) return check;
+  const stored = readStored(root);
+  let assignment = stored.Assignment;
+  if (assignment !== null && caller !== assignment) {
+    if (!replace) return answer({ Held: true });
+    clearAll(root); assignment = null;
+  }
+  if (assignment === null) {
+    assignment = randomUUID();
+    writeKey(root, keyAssignment, assignment);
+    // Two callers that both found nothing stored both write; the one whose identifier is gone is held.
+    if (readStored(root).Assignment !== assignment) return answer({ Held: true });
+  }
+  writeKey(root, slice === undefined ? keyValue : sliceKey(slice), value);
+  writeKey(root, keySetAt, new Date().toISOString());
+  return answer({ Choice: value, Source: source, Assignment: assignment });
+}
+
+export function clearChoice(root: string, caller: string | undefined): ImplementerChoice {
+  const stored = readStored(root);
+  if (stored.Assignment !== null && caller !== stored.Assignment) return answer({ Held: true });
+  clearAll(root);
+  return answer({});
+}
+
+/** The one call that hands the stored identifier to a caller that lost its own, on the user's word. */
+export function adoptChoice(root: string): ImplementerChoice { return answer({ Assignment: readStored(root).Assignment }); }
+
 if (isMain(import.meta.url)) {
-  try { requireNode(); } catch (error) { process.stderr.write(`${(error as Error).message}\n`); process.exit(2); }
-  let values;
-  try { values = parseOptions(options); } catch (error) { process.stderr.write(`${(error as Error).message}\n`); process.exit(2); }
-  if (values.request !== undefined && !values.request.trim().replace(/^local:/, '')) { process.stderr.write('--request needs local, session or an engine name.\n'); process.exit(2); }
-  if (values.slice !== undefined && !/^S\d+$/.test(values.slice)) { process.stderr.write('--slice needs a slice id such as S63.\n'); process.exit(2); }
+  const refuse = (message: string): never => { process.stderr.write(`${message}\n`); process.exit(2); };
+  try { requireNode(); } catch (error) { refuse((error as Error).message); }
+  let values: ReturnType<typeof parseOptions<typeof options>> | undefined;
+  try { values = parseOptions(options); } catch (error) { refuse((error as Error).message); }
+  const v = values!;
+  if (v.request !== undefined && !v.request.trim().replace(/^local:/, '')) refuse('--request needs local, session or an engine name.');
+  if (v.slice !== undefined && !/^S\d+$/.test(v.slice)) refuse('--slice needs a slice id such as S63.');
+  if (v.assignment !== undefined && !v.assignment.trim()) refuse('--assignment needs the identifier --set or --adopt gave.');
+  if (v.set !== undefined && !valuePattern.test(v.set)) refuse('--set needs session or local:<engine>.');
+  const actions = [v.set !== undefined, v.clear === true, v.adopt === true].filter(Boolean).length;
+  if (actions > 1) refuse('--set, --clear and --adopt are one at a time.');
+  if (v.replace && v.set === undefined) refuse('--replace goes with --set.');
+  if (actions === 1 && v.request !== undefined) refuse('--request chooses for one call and stores nothing; it does not go with --set, --clear or --adopt.');
+  if ((v.clear || v.adopt) && v.slice !== undefined) refuse('--slice goes with --set, or with a read.');
+  const root = v['repo-root'] ?? '.';
+  const caller = v.assignment?.trim();
   try {
     const { Engines, Invalid } = readLocalEngines(defaultHome());
-    const result = chooseImplementer(Engines, Invalid, values.request);
+    const result = v.set !== undefined ? setChoice(root, Engines, Invalid, v.set, v.slice, caller, v.replace === true)
+      : v.clear ? clearChoice(root, caller)
+      : v.adopt ? adoptChoice(root)
+      : chooseImplementer(Engines, Invalid, v.request, { Stored: readStored(root), Caller: caller, Slice: v.slice });
     writeJson(result);
     if (result.Unavailable !== null || result.Held) process.exitCode = 1;
   } catch (error) { process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`); process.exitCode = 1; }

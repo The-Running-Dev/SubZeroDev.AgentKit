@@ -96,3 +96,23 @@ test('S63.8 a trial ends after the review, commits nothing, is never Undelivered
   for (const s of skills.filter(s => s.name !== 'implement')) assert.doesNotMatch(s.text, /--trial/, s.name);
   assert.match(implement, /This command never offers a trial/);
 });
+
+test('S64.6 next asks who writes at most once before the first slice, and names the three answers after two failed attempts', () => {
+  assert.match(next, /### Who writes it/);
+  assert.match(next, /This is the one question the command asks before building; it asks nothing more in the run\./);
+  assert.match(next, /\*\*After two failed attempts on a slice, stop\.\*\*[^\n]*leave the slice `todo`, keep the stored value[^\n]*ask who finishes/);
+  for (const answer of [/\*You finish this one\* — `--set session --slice <Slice> --assignment <id>`/, /\*Finish the rest yourself\* — `--set session --assignment <id>`/, /\*Try it again\* — nothing stored/]) assert.match(next, answer);
+  assert.match(next, /go on to no later slice/);
+});
+test('S64.3 S64.7 next keeps the identifier, asks nothing on resume, clears only with it and never at a blocker', () => {
+  assert.match(next, /Keep the identifier it returns \(`Assignment`\) in your task list, so compaction carries it/);
+  assert.match(next, /never gives `Ask: true`, so a run that resumes after compaction holding its identifier asks nothing/);
+  assert.match(next, /\*\*`Held`\*\*[^\n]*ask the user once[^\n]*\*adopt it\*[^\n]*\*replace it\*/);
+  assert.match(next, /Clear the choice with the identifier you hold\*\* \(`--clear --assignment <id>`\) when step 1 returns `Finished`, when the assigned slice limit is reached, and when the user ends the assignment\. A blocker is not the end of the assignment: do not clear then\./);
+  assert.match(next, /A `Held` answer to a clear means the value is another assignment's: leave it/);
+});
+test('S64.8 the shared rules add both local attempts failed as a genuine blocker', () => assert.match(shared, /or both local attempts failed, where the user picked a local engine to write the change\./));
+test('S64.8 next builds a local engine slice by the implement skill and links nothing outside the bundle', () => {
+  assert.match(next, /by the steps of `skills\/implement\/SKILL\.md` under \*A local engine writes it\*/);
+  assert.doesNotMatch(next, /\]\(\.\.?\//);
+});

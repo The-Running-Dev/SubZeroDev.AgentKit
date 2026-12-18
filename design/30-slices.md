@@ -1016,7 +1016,7 @@ Acceptance:
 Out of scope: `/next`; choosing Codex as the writer; hosts other than Claude Code.
 
 ## S64 — `/next` keeps the user's choice for a whole assignment
-Status: todo
+Status: done
 Delivers: A user chooses the writer once when a plan's build starts, and it holds through every
 slice, compaction and restart, until they change it or the assignment ends.
 Touches: `implementer-choice.ts`, its test, `skills/next/SKILL.md`, `AGENTS.shared.md` (the new
