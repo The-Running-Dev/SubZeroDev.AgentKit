@@ -16,7 +16,7 @@ Implement the change described in **$ARGUMENTS**. Report the model profile as th
 
 ## Who writes it
 
-First ask `node tools/implementer-choice.ts --repo-root .`, adding `--request local`, `--request session` or `--request <engine>` only when the request itself says who writes ("use local", "use the session", "use <engine>"). It reads the user's [local engines](../../docs/local-engines.md) and prints `Choice`, `Ask`, `Options` and `Unavailable`. It owns the decision; you only word the question.
+First ask `node tools/implementer-choice.ts --repo-root .`, adding `--request local`, `--request session` or `--request <engine>` only when the request itself says who writes ("use local", "use the session", "use <engine>"). It reads the user's local engines (`docs/local-engines.md`) and prints `Choice`, `Ask`, `Options` and `Unavailable`. It owns the decision; you only word the question.
 
 - **`Unavailable` is set** (exit 1): report it in full and stop. Never fall back to the session.
 - **`Choice` is `session` and `Ask` is false**: no engine is on and none was named, or the request said so. Make no other call from this section and go to **Build**.
