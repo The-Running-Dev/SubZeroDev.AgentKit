@@ -162,6 +162,16 @@ export function snapshotFiles(worktree: string): Record<string, string> {
   }
   return map;
 }
+/** Size and time of every ignored path (node_modules, caches), keyed `ignored:<path>`, so a change there shows in ChangedFiles though the snapshot skips ignored paths. */
+export function ignoredFiles(worktree: string): Record<string, string> {
+  const shown = new Set(listedFiles(worktree, false));
+  const map: Record<string, string> = {};
+  for (const file of listedFiles(worktree, true)) {
+    if (shown.has(file)) continue;
+    try { const s = statSync(join(worktree, file)); map[`ignored:${file}`] = `${s.size}:${s.mtimeMs}`; } catch { map[`ignored:${file}`] = 'deleted'; }
+  }
+  return map;
+}
 export function snapshotHash(number: number, startHead: string, files: Record<string, string>): string {
   const body = Object.keys(files).sort().map(f => `${f}\0${files[f]}`).join('\n');
   return sha(`${number}\n${startHead}\n${body}`);
@@ -259,7 +269,7 @@ export function endAttempt(home: string, record: RunRecord, attempt: Attempt, ou
     }
   }
   const end = snapshotFiles(wt(record));
-  attempt.ChangedFiles = changedBetween(readStartFiles(home, record, attempt.Number), end);
+  attempt.ChangedFiles = changedBetween(readStartFiles(home, record, attempt.Number), { ...end, ...ignoredFiles(wt(record)) });
   attempt.EndSnapshot = snapshotHash(attempt.Number, attempt.StartHead, end);
   attempt.EndTree = treeOf(wt(record));
   if (result === 'Finished' && !attempt.ChangedFiles.length) result = 'NoChange';
