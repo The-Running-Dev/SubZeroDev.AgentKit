@@ -139,6 +139,7 @@ export function setChoice(root: string, engines: LocalEngine[], invalid: Invalid
   const check = resolve(value, source, engines, invalid, null);
   if (check.Unavailable !== null) return check;
   const stored = readStored(root);
+  if (slice !== undefined && stored.Assignment === null) return answer({ Source: source, Unavailable: 'A slice has no writer until the assignment has one: --set the assignment first, then --set the slice.' });
   let assignment = stored.Assignment;
   if (assignment !== null && caller !== assignment) {
     if (!replace) return answer({ Held: true });

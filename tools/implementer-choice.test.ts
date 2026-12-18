@@ -226,6 +226,18 @@ test('S64.2 a slice\'s own value wins for that slice and leaves the others on th
   } finally { removeTree(main); removeTree(home); }
 });
 
+test('S64.2a --set --slice with no assignment stored is Unavailable and writes nothing', async () => {
+  const { main, home } = kept();
+  try {
+    const slice = await say(['--set', 'session', '--slice', 'S7'], home, main);
+    assert.equal(slice.code, 1, slice.stderr); assert.equal(slice.json.Unavailable, 'A slice has no writer until the assignment has one: --set the assignment first, then --set the slice.');
+    assert.equal(slice.json.Assignment, null);
+    assert.ok(!git(main, 'config', '--local', '--list').includes('agentkit.'), 'no agentkit key was written');
+    const read = await say([], home, main);
+    assert.equal(read.json.Assignment, null); assert.equal(read.json.Held, false);
+  } finally { removeTree(main); removeTree(home); }
+});
+
 test('S64.3 with a value stored and the caller\'s id the script never asks, whatever engines are on', async () => {
   const { main, home } = kept();
   try {
