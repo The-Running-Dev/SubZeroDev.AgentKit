@@ -29,7 +29,7 @@ Three tiers, and only the third stops:
 
 - **Ordinary implementation choices — decide and continue.** Names, file layout, helper reuse, test organisation, internal structure, minor compatibility calls.
 - **Material ambiguity — pick the reading most consistent with** the design, then the existing code, then the smallest reasonable scope. Continue, and name the call in the report.
-- **A genuine blocker — stop**, having finished everything that does not depend on it. That means: two mutually exclusive behaviours with no evidence for either; a missing credential or access; an action that is destructive or irreversible and not already delegated below; or a merge the merge script refused.
+- **A genuine blocker — stop**, having finished everything that does not depend on it. That means: two mutually exclusive behaviours with no evidence for either; a missing credential or access; an action that is destructive or irreversible and not already delegated below; a merge the merge script refused; or both local attempts failed, where the user picked a local engine to write the change.
 
 "The process normally requires X first" is never a blocker. Neither is session length — Claude Code compacts context automatically, so a long build continues in the same session.
 

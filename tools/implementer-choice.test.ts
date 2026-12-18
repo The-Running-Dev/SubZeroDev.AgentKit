@@ -75,7 +75,7 @@ test('S63 through the command: exit 0 for a choice or a question, 1 for Unavaila
     assert.equal(picked.code, 0, picked.stderr); assert.equal(JSON.parse(picked.stdout).Choice, 'local:a');
     const unavailable = await cli(['--request', 'b'], home);
     assert.equal(unavailable.code, 1); assert.match(JSON.parse(unavailable.stdout).Unavailable, /switched off/);
-    for (const args of [['--bogus'], ['--request', ' '], ['--slice', 'x'], ['--set', 'session']]) {
+    for (const args of [['--bogus'], ['--request', ' '], ['--slice', 'x'], ['--replace'], ['--set', 'bogus'], ['--set', 'session', '--clear'], ['--clear', '--slice', 'S1'], ['--set', 'session', '--request', 'local']]) {
       const refused = await cli(args, home);
       assert.equal(refused.code, 2, args.join(' ')); assert.equal(refused.stdout, '');
     }
@@ -149,4 +149,229 @@ test('S63.8 a trial on a switched-off engine makes one attempt, closes after the
     assert.notEqual(again.json.State, 'Undelivered');
     assert.equal(git(r.Repo, 'rev-list', '--count', 'main..work/w1').trim(), '0', 'nothing committed');
   } finally { await r.Done(); }
+});
+
+// ---- S64: the choice kept for a whole assignment, in the repository's git config -----------------
+import { existsSync } from 'node:fs';
+import { repo } from './lib/fixtures.ts';
+
+type Out = { code: number; json: Record<string, any>; stderr: string };
+const say = async (args: string[], home: string, at: string): Promise<Out> => {
+  const result = await cli(['--repo-root', at, ...args], home);
+  return { code: result.code, json: result.stdout.trim() ? JSON.parse(result.stdout) : {}, stderr: result.stderr };
+};
+/** A repository with a second worktree, and a home with engine `a` on and `b` off. */
+const kept = () => {
+  const main = repo(); const other = join(temp(), 'other');
+  git(main, 'worktree', 'add', '-q', '-b', 'second', other);
+  return { main, other, home: homeWith(one) };
+};
+const configKeys = (at: string) => git(at, 'config', '--local', '--name-only', '--get-regexp', '^agentkit\\.').split('\n').filter(Boolean).sort();
+
+test('S64.1 --set is read back by a new process and from another worktree, git status shows nothing, and the id comes back', async () => {
+  const { main, other, home } = kept();
+  try {
+    const set = await say(['--set', 'local:a'], home, main);
+    assert.equal(set.code, 0, set.stderr); assert.equal(set.json.Choice, 'local:a'); assert.equal(set.json.Source, 'Assignment');
+    const id = set.json.Assignment as string; assert.match(id, /^[0-9a-f-]{36}$/);
+    assert.equal(git(main, 'config', '--local', 'agentkit.implementerAssignment').trim(), id);
+    assert.equal(git(main, 'config', '--local', 'agentkit.implementer').trim(), 'local:a');
+    assert.match(git(main, 'config', '--local', 'agentkit.implementerSetAt').trim(), /^\d{4}-\d\d-\d\dT/);
+    for (const at of [main, other]) {
+      const read = await say(['--assignment', id], home, at);
+      assert.equal(read.code, 0, read.stderr); assert.equal(read.json.Choice, 'local:a'); assert.equal(read.json.Source, 'Assignment'); assert.equal(read.json.Ask, false);
+      assert.equal(git(at, 'status', '--porcelain').trim(), '');
+    }
+  } finally { removeTree(main); removeTree(other); removeTree(home); }
+});
+
+test('S64.1a another assignment, or none, is Held for set, clear and read; --replace takes over; only --adopt hands the id back', async () => {
+  const { main, other, home } = kept();
+  try {
+    const first = (await say(['--set', 'local:a'], home, main)).json.Assignment as string;
+    for (const args of [['--set', 'session'], ['--set', 'session', '--assignment', 'someone-else'], ['--clear'], ['--clear', '--assignment', 'someone-else']]) {
+      const held = await say(args, home, other);
+      assert.equal(held.code, 1, args.join(' ')); assert.equal(held.json.Held, true); assert.equal(held.json.Choice, null); assert.equal(held.json.Assignment, null);
+    }
+    for (const args of [[], ['--assignment', 'someone-else'], ['--slice', 'S7']]) {
+      const held = await say(args, home, other);
+      assert.equal(held.code, 1); assert.equal(held.json.Held, true); assert.equal(held.json.Choice, null); assert.equal(held.json.Ask, false); assert.equal(held.json.Assignment, null);
+    }
+    assert.equal(git(main, 'config', '--local', 'agentkit.implementer').trim(), 'local:a', 'nothing was changed');
+    assert.equal(git(main, 'config', '--local', 'agentkit.implementerAssignment').trim(), first);
+    const adopted = await say(['--adopt'], home, other);
+    assert.equal(adopted.code, 0); assert.equal(adopted.json.Assignment, first);
+    const replaced = await say(['--set', 'session', '--replace'], home, other);
+    assert.equal(replaced.code, 0, replaced.stderr); assert.equal(replaced.json.Choice, 'session');
+    const second = replaced.json.Assignment as string; assert.notEqual(second, first);
+    assert.equal(git(main, 'config', '--local', 'agentkit.implementer').trim(), 'session');
+    assert.equal((await say(['--assignment', first], home, main)).json.Held, true, 'the first one is now the one held out');
+    assert.equal((await say(['--clear', '--assignment', first], home, main)).json.Held, true);
+    assert.equal((await say(['--assignment', second], home, main)).json.Choice, 'session');
+  } finally { removeTree(main); removeTree(other); removeTree(home); }
+});
+
+test('S64.2 a slice\'s own value wins for that slice and leaves the others on the assignment\'s', async () => {
+  const { main, home } = kept();
+  try {
+    const id = (await say(['--set', 'local:a'], home, main)).json.Assignment as string;
+    const slice = await say(['--set', 'session', '--slice', 'S7', '--assignment', id], home, main);
+    assert.equal(slice.code, 0, slice.stderr); assert.equal(slice.json.Assignment, id); assert.equal(slice.json.Source, 'Slice');
+    assert.equal(git(main, 'config', '--local', 'agentkit.S7.implementer').trim(), 'session');
+    const s7 = await say(['--slice', 'S7', '--assignment', id], home, main);
+    assert.equal(s7.json.Choice, 'session'); assert.equal(s7.json.Source, 'Slice');
+    const s8 = await say(['--slice', 'S8', '--assignment', id], home, main);
+    assert.equal(s8.json.Choice, 'local:a'); assert.equal(s8.json.Source, 'Assignment');
+    assert.equal((await say(['--assignment', id], home, main)).json.Choice, 'local:a');
+  } finally { removeTree(main); removeTree(home); }
+});
+
+test('S64.3 with a value stored and the caller\'s id the script never asks, whatever engines are on', async () => {
+  const { main, home } = kept();
+  try {
+    const id = (await say(['--set', 'session'], home, main)).json.Assignment as string;
+    for (const slice of [[], ['--slice', 'S1'], ['--slice', 'S99']]) {
+      const read = await say([...slice, '--assignment', id], home, main);
+      assert.equal(read.code, 0); assert.equal(read.json.Ask, false); assert.equal(read.json.Choice, 'session'); assert.deepEqual(read.json.Options, []);
+    }
+  } finally { removeTree(main); removeTree(home); }
+});
+
+test('S64.3a a restarted session with no id is Held with no choice and no question until it adopts or replaces, then asks nothing', async () => {
+  const { main, home } = kept();
+  try {
+    await say(['--set', 'local:a'], home, main);
+    const lost = await say([], home, main);
+    assert.equal(lost.code, 1); assert.equal(lost.json.Held, true); assert.equal(lost.json.Choice, null); assert.equal(lost.json.Ask, false);
+    const id = (await say(['--adopt'], home, main)).json.Assignment as string;
+    const after = await say(['--assignment', id], home, main);
+    assert.equal(after.code, 0); assert.equal(after.json.Choice, 'local:a'); assert.equal(after.json.Ask, false);
+    const again = await say([], home, main);
+    assert.equal(again.json.Held, true, 'a caller still holding no id is still held');
+  } finally { removeTree(main); removeTree(home); }
+});
+
+test('S64.4 a stored engine that is now off, missing or invalid is Unavailable and the stored value is left as it was', async () => {
+  const { main, home } = kept();
+  try {
+    const id = (await say(['--set', 'local:a'], home, main)).json.Assignment as string;
+    const slice = (await say(['--set', 'local:a', '--slice', 'S3', '--assignment', id], home, main));
+    assert.equal(slice.code, 0);
+    const before = git(main, 'config', '--local', '--list');
+    for (const [engines, expected] of [[off, /switched off/], [{ b: entry({ enabled: true }) }, /no longer in config\.json/], [{ a: { model: 'm', enabled: true } }, /not a usable entry/]] as const) {
+      const gone = homeWith(engines);
+      try {
+        for (const slice of [[], ['--slice', 'S3']]) {
+          const read = await say([...slice, '--assignment', id], gone, main);
+          assert.equal(read.code, 1, JSON.stringify(read.json)); assert.equal(read.json.Choice, null); assert.equal(read.json.Held, false); assert.match(read.json.Unavailable, expected);
+        }
+        assert.equal(git(main, 'config', '--local', '--list'), before, 'the stored value was not touched');
+      } finally { removeTree(gone); }
+    }
+    const refused = await say(['--set', 'local:b', '--assignment', id], home, main);
+    assert.equal(refused.code, 1); assert.match(refused.json.Unavailable, /switched off/);
+    assert.equal(git(main, 'config', '--local', 'agentkit.implementer').trim(), 'local:a', 'nothing written for a writer that is off');
+  } finally { removeTree(main); removeTree(home); }
+});
+
+test('S64.5 --clear with the matching id removes the assignment\'s, the id\'s and every slice\'s key and no other git config; with nothing stored it succeeds', async () => {
+  const { main, home } = kept();
+  try {
+    git(main, 'config', '--local', 'user.name', 'Somebody'); git(main, 'config', '--local', 'agentkit.other', 'keep');
+    const empty = await say(['--clear'], home, main);
+    assert.equal(empty.code, 0, empty.stderr); assert.equal(empty.json.Held, false);
+    const id = (await say(['--set', 'local:a'], home, main)).json.Assignment as string;
+    await say(['--set', 'session', '--slice', 'S7', '--assignment', id], home, main);
+    await say(['--set', 'local:a', '--slice', 'S8', '--assignment', id], home, main);
+    const before = configKeys(main);
+    assert.ok(before.includes('agentkit.implementerassignment') && before.includes('agentkit.S7.implementer') && before.includes('agentkit.implementersetat'), before.join(', '));
+    const cleared = await say(['--clear', '--assignment', id], home, main);
+    assert.equal(cleared.code, 0, cleared.stderr); assert.equal(cleared.json.Held, false);
+    assert.deepEqual(configKeys(main).filter(key => key.startsWith('agentkit.')), ['agentkit.other']);
+    assert.equal(git(main, 'config', '--local', 'user.name').trim(), 'Somebody');
+    assert.equal((await say([], home, main)).json.Ask, true, 'nothing stored: the user is asked again');
+    assert.equal((await say(['--clear'], home, main)).code, 0);
+  } finally { removeTree(main); removeTree(home); }
+});
+
+test('S64 a directory that is not a repository reads as nothing stored, and a write there is an error', async () => {
+  const home = homeWith(one); const plain = temp();
+  try {
+    const read = await say([], home, plain);
+    assert.equal(read.code, 0, read.stderr); assert.equal(read.json.Ask, true);
+    assert.equal((await say(['--clear'], home, plain)).code, 0);
+    const set = await say(['--set', 'session'], home, plain);
+    assert.equal(set.code, 1); assert.match(set.stderr, /git config/);
+  } finally { removeTree(plain); removeTree(home); }
+});
+
+test('S64.9 two slices, an engine that fails the first twice: the run stops there; after "you finish this one" the second slice goes to the engine', needsClaude, async () => {
+  const r = await rig();
+  try {
+    const env = { ...process.env, HOME: r.Home, USERPROFILE: r.Home, AGENTKIT_HOME: root };
+    const choice = (args: string[]) => tool('implementer-choice.ts', ['--repo-root', r.Repo, ...args], env);
+    const launcher = (args: string[]) => tool('invoke-local-implementer.ts', [...args], env);
+    const requestFile = (work: string) => { const f = join(r.Home, `${work}.json`); writeFileSync(f, JSON.stringify({ ...r.Request, Work: work, Branch: `work/${work}` })); return f; };
+    const findings = join(r.Home, 'findings.md'); writeFileSync(findings, 'The change was not made; add b.txt.\n');
+
+    // The user chose the engine for the whole assignment, once.
+    const set = await choice(['--set', 'local:local1']);
+    assert.equal(set.code, 0); const id = set.json.Assignment as string;
+    assert.equal((await choice(['--slice', 'S1', '--assignment', id])).json.Choice, 'local:local1');
+
+    // Slice S1: the engine ends without an edit, twice.
+    const first = await launcher(['--prepare', '--engine', 'local1', '--request-file', requestFile('w1'), '--repo-root', r.Repo]);
+    assert.equal(first.json.State, 'Prepared', JSON.stringify(first.json)); const run1 = first.json.Run as string;
+    assert.equal((await launcher(['--attempt', run1])).json.Outcome, 'NoChange');
+    assert.equal((await launcher(['--attempt', run1, '--findings-file', findings])).json.Outcome, 'NoChange');
+    const third = await launcher(['--attempt', run1, '--findings-file', findings]);
+    assert.equal(third.json.State, 'Refused', JSON.stringify(third.json));
+    assert.equal((await launcher(['--close', run1, '--result', 'rejected', '--reviewer', 'opus', '--findings-file', findings])).json.State, 'Closed');
+    assert.equal(git(r.Repo, 'rev-list', '--count', 'main..work/w1').trim(), '0', 'nothing was committed for S1');
+    assert.equal((await choice(['--slice', 'S1', '--assignment', id])).json.Choice, 'local:local1', 'the stop leaves the stored choice as it was');
+
+    // "You finish this one": S1 goes to the session, the assignment stays with the engine.
+    const mine = await choice(['--set', 'session', '--slice', 'S1', '--assignment', id]);
+    assert.equal(mine.code, 0); assert.equal(mine.json.Assignment, id);
+    assert.equal((await choice(['--slice', 'S1', '--assignment', id])).json.Choice, 'session');
+    const next = await choice(['--slice', 'S2', '--assignment', id]);
+    assert.equal(next.json.Choice, 'local:local1'); assert.equal(next.json.Ask, false);
+
+    // Slice S2 goes to the engine and finishes.
+    const second = await launcher(['--prepare', '--engine', 'local1', '--request-file', requestFile('w2'), '--repo-root', r.Repo]);
+    assert.equal(second.json.State, 'Prepared', JSON.stringify(second.json));
+    r.Engine.Add(write(second.json as { Worktree: string }, 'b.txt'), { Text: 'Done.' });
+    const done = await launcher(['--attempt', second.json.Run as string]);
+    assert.equal(done.json.State, 'Finished', JSON.stringify(done.json)); assert.deepEqual(done.json.ChangedFiles, ['b.txt']);
+    await launcher(['--close', second.json.Run as string, '--result', 'rejected', '--reviewer', 'opus']);
+    assert.equal((await choice(['--clear', '--assignment', id])).code, 0);
+    console.log(`S64.9 two slices: S1 failed twice (NoChange, NoChange) and stopped with nothing committed; the choice stayed ${set.json.Choice}; "you finish this one" stored session for S1 only; S2 read ${next.json.Choice} and the engine finished it (${done.json.ChangedFiles}); the assignment's own clear removed the keys.`);
+  } finally { await r.Done(); }
+});
+
+test('S63.1 S63.2 a value stored by another assignment leaves an un-named read answerable: no engine on is the session, an engine on is Held with the options to ask', async () => {
+  const { main, other, home } = kept();
+  try {
+    assert.equal((await say(['--set', 'local:a'], home, main)).code, 0);
+    const asked = await say([], home, main);
+    assert.equal(asked.code, 1); assert.equal(asked.json.Held, true); assert.equal(asked.json.Choice, null); assert.equal(asked.json.Ask, false); assert.deepEqual(asked.json.Options, ['local:a', 'session']); assert.equal(asked.json.Assignment, null);
+    const named = await say(['--request', 'session'], home, main);
+    assert.equal(named.code, 0); assert.equal(named.json.Choice, 'session'); assert.equal(named.json.Held, false);
+    const nothing = await say([], homeWith({}), main);
+    assert.equal(nothing.code, 0, nothing.stderr); assert.equal(nothing.json.Choice, 'session'); assert.equal(nothing.json.Source, 'NoEngine'); assert.equal(nothing.json.Held, false); assert.equal(nothing.json.Ask, false);
+  } finally { removeTree(main); removeTree(other); removeTree(home); }
+});
+
+test('S64.1a S64.3a a /next read that names a slice is Held even with no engine on, when it holds no identifier', async () => {
+  const { main, other, home } = kept();
+  try {
+    assert.equal((await say(['--set', 'local:a'], home, main)).code, 0);
+    const off = homeWith({});
+    for (const args of [['--slice', 'S2'], ['--slice', 'S2', '--assignment', 'someone-else']]) {
+      const held = await say(args, off, main);
+      assert.equal(held.code, 1, args.join(' ')); assert.equal(held.json.Held, true); assert.equal(held.json.Choice, null); assert.equal(held.json.Ask, false); assert.equal(held.json.Assignment, null);
+    }
+    const plain = await say([], off, main);
+    assert.equal(plain.code, 0); assert.equal(plain.json.Choice, 'session'); assert.equal(plain.json.Source, 'NoEngine');
+  } finally { removeTree(main); removeTree(other); removeTree(home); }
 });

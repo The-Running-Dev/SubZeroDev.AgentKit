@@ -39,6 +39,22 @@ Preparation belongs to this assignment; never ask the user to move files or run 
 4. Verify the project gates and inspect all prepared files. Deliver preparation through the normal named-path commit, non-draft PR, review and `tools/merge-pull-request.ts` path (steps 3–5). This bootstrap does not depend on the selector succeeding. Do not mark an implementation slice done for adopting the repository.
 5. Fetch and verify the plan on the remote default branch, then return to step 1 in this same assignment. A local plan or unmerged preparation PR is not readiness.
 
+### Who writes it
+
+The user may have a local engine switched on (`docs/local-engines.md`). `node tools/implementer-choice.ts` owns that decision and keeps it for the whole assignment in the repository's git config; you only word the one question. Keep the identifier it returns (`Assignment`) in your task list, so compaction carries it, and pass it as `--assignment <id>` on every later call.
+
+- **Before the first slice**, if you hold no identifier yet, run `node tools/implementer-choice.ts --repo-root . --slice <Slice>`. If `Ask` is true, ask once, as one card with `Options` and no recommended option (`AGENTS.shared.md` § *Asking the user*), then store the answer with `--set <answer>` (`session` or `local:<engine>`) and keep the `Assignment` it returns (and the one every later `--set` returns). With no engine on, `Choice` is `session`, `Ask` is false and nothing is stored or asked. This is the one question the command asks before building; it asks nothing more in the run.
+- **For every slice**, run it again with `--slice <Slice> --assignment <id>`. A stored value with your identifier never gives `Ask: true`, so a run that resumes after compaction holding its identifier asks nothing. `Unavailable` (a stored engine now off, missing or invalid) is reported in full and stops the run as a blocker; the stored value is left as it was and the session never takes over.
+- **`Held`** means the stored value belongs to another assignment, or to this one after a restart lost its identifier. Change nothing, and ask the user once, as one card: *adopt it* (run `--adopt`, keep the identifier it returns and go on) or *replace it* (`--set <value> --replace`). After either you hold an identifier and ask nothing more. Never overwrite, clear or read as yours a value you do not hold the identifier for.
+- **`Choice` is `session`**: build the slice as step 2 says. **`Choice` is `local:<engine>`**: the engine writes the slice by the steps of `skills/implement/SKILL.md` under *A local engine writes it*, with the slice's own text, criteria and out-of-scope line as the request, then the rest of step 2 and steps 3 to 5 run on its worktree as for any slice.
+- **After two failed attempts on a slice, stop.** This is one more genuine blocker (`AGENTS.shared.md` § *When to stop*), not a question in the middle of a run: leave the slice `todo`, keep the stored value, the branch, the worktree and the run record, open no pull request, go on to no later slice, and ask who finishes with the three answers, each with what it stores:
+  - *You finish this one* — `--set session --slice <Slice> --assignment <id>`: this slice only; carry on from the kept worktree, and the next slice returns to the engine.
+  - *Finish the rest yourself* — `--set session --assignment <id>`: replaces the assignment's value with `session`.
+  - *Try it again* — nothing stored; a new run with two new attempts in the kept worktree (`--prepare ... --again`).
+
+  A `/next` that resumes with no answer stops again with the same question.
+- **Clear the choice with the identifier you hold** (`--clear --assignment <id>`) when step 1 returns `Finished`, when the assigned slice limit is reached, and when the user ends the assignment. A blocker is not the end of the assignment: do not clear then. A `Held` answer to a clear means the value is another assignment's: leave it and say so in the report.
+
 ## 2. Build it
 
 - Branch in this worktree: `git switch -c slice/<Slice>-<short-name> <Base>` for `Start`, `git switch <Branch>` for `Resume`. If git refuses the switch because uncommitted work would be overwritten, that is a blocker: stop and name the files.
@@ -128,7 +144,7 @@ Three failed attempts to fix the same CI failure or review defect is a blocker: 
 
 Return to step 1 for the next slice. Do not pause between slices, do not ask whether to continue, and do not suggest a new session — context compaction is handled by the host.
 
-A slice merge is a progress update, not a final response. If an explicit slice/count limit has been reached, report that assigned scope complete and stop. Routine CI waits, review fixes and recoverable conflicts remain agent work within the existing retry budget. When blocked, finish independent authorized work, then report the evidence, attempts, retained branch/PR and smallest missing decision or external change. Never bypass a merge refusal.
+A slice merge is a progress update, not a final response. If an explicit slice/count limit has been reached, report that assigned scope complete and stop. Routine CI waits, review fixes and recoverable conflicts remain agent work within the existing retry budget. When blocked, finish independent authorized work, then report the evidence, attempts, retained branch/PR and smallest missing decision or external change. Never bypass a merge refusal. Clear the stored writer choice when the assigned scope ends, as *Who writes it* says.
 
 When step 1 returns `Finished`, go to step 7.
 
