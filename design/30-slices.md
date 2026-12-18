@@ -1056,7 +1056,7 @@ Acceptance:
 Out of scope: more than one lane; going on to later slices after a failure.
 
 ## S65 — A real engine is tried once, end to end
-Status: todo
+Status: done
 Delivers: A user sees a real engine on their network take one small change from launch to review, and
 knows from its record which stage failed if one did.
 Touches: `docs/local-engines.md`, and any script from S60 to S63 that the trial shows to be wrong.
