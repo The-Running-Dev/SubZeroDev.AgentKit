@@ -361,3 +361,17 @@ test('S63.1 S63.2 a value stored by another assignment leaves an un-named read a
     assert.equal(nothing.code, 0, nothing.stderr); assert.equal(nothing.json.Choice, 'session'); assert.equal(nothing.json.Source, 'NoEngine'); assert.equal(nothing.json.Held, false); assert.equal(nothing.json.Ask, false);
   } finally { removeTree(main); removeTree(other); removeTree(home); }
 });
+
+test('S64.1a S64.3a a /next read that names a slice is Held even with no engine on, when it holds no identifier', async () => {
+  const { main, other, home } = kept();
+  try {
+    assert.equal((await say(['--set', 'local:a'], home, main)).code, 0);
+    const off = homeWith({});
+    for (const args of [['--slice', 'S2'], ['--slice', 'S2', '--assignment', 'someone-else']]) {
+      const held = await say(args, off, main);
+      assert.equal(held.code, 1, args.join(' ')); assert.equal(held.json.Held, true); assert.equal(held.json.Choice, null); assert.equal(held.json.Ask, false); assert.equal(held.json.Assignment, null);
+    }
+    const plain = await say([], off, main);
+    assert.equal(plain.code, 0); assert.equal(plain.json.Choice, 'session'); assert.equal(plain.json.Source, 'NoEngine');
+  } finally { removeTree(main); removeTree(other); removeTree(home); }
+});

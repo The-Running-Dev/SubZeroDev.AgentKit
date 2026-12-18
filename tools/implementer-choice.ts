@@ -14,7 +14,7 @@ import type { InvalidEngine, LocalEngine } from './lib/local-engines.ts';
 // `agentkit.<slice>.implementer` for one slice (which wins), and beside the assignment's value
 // `agentkit.implementerAssignment`, a random identifier made when the choice is first stored, and
 // `agentkit.implementerSetAt`. A value whose identifier is not the caller's is never read as the
-// caller's, never overwritten and never cleared: the caller is told `Held`. No call returns the
+// caller's, never overwritten and never cleared: the caller is told `Held` (except a plain read, with no `--slice`, when no engine is on, which answers the session). No call returns the
 // stored identifier except `--set` (which made it) and `--adopt` (on the user's word).
 // Exit 0; 1 when `Unavailable` or `Held` is set; 2 on a bad argument.
 export interface ImplementerChoice {
@@ -80,7 +80,8 @@ export function chooseImplementer(engines: LocalEngine[], invalid: InvalidEngine
   if (reading && reading.Stored.Assignment !== null) {
     if (reading.Caller !== reading.Stored.Assignment) {
       // Not this caller's value. With no engine on there is nothing to ask, so a plain read still answers the session (S63.1); otherwise the options are given so a caller that is not a `/next` run (`/implement`) can ask its own question.
-      if (on.length === 0) return answer({ Choice: 'session', Source: 'NoEngine' });
+      // A read that names a slice is a `/next` run's, which must be told it lost its identifier, so the shortcut is for a plain read only.
+      if (on.length === 0 && reading.Slice === undefined) return answer({ Choice: 'session', Source: 'NoEngine' });
       return answer({ Held: true, Options: [...on.map(local), 'session'] });
     }
     assignment = reading.Stored.Assignment;
