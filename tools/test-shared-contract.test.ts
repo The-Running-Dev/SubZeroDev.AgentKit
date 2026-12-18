@@ -73,6 +73,10 @@ test('S63.5 implement runs the attempt in the background, has opus read the diff
   assert.match(implement, /Start a subagent on `opus`, read-only[^\n]*it runs nothing\. Then record it: `--reviewed <run> --reviewer opus --snapshot <EndSnapshot>`/);
   assert.match(implement, /run the project's checks[^\n]*The checks the attempt ran inside the engine ran before the review and prove nothing about it; say so in the report/);
 });
+test('S63.5b the reviewer is shown the engine\'s new files as well as the diff, and a trial closes with the reviewer named', () => {
+  assert.match(implement, /`git diff --no-ext-diff --no-textconv HEAD`\) and the full content of every file the engine added[^\n]*`git ls-files --others --exclude-standard`/);
+  assert.match(implement, /run `--close <run> --result accepted --reviewer opus` \(or `--result rejected`/);
+});
 test('S63.5a implement installs dependencies only while --show gives SessionMayRun true, and reviews a resumed unreviewed attempt without running anything', () => {
   assert.match(implement, /`--show <run>` prints `SessionMayRun`\. Install dependencies in the worktree, and run nothing else from it, only while it is `true`: before the first attempt, or after `--reviewed` for the latest attempt's `EndSnapshot`\./);
   assert.match(implement, /When it is `false`[^\n]*install nothing and go straight to step 4\./);
