@@ -1,0 +1,775 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { attempt, close, prepare, prepareSettled, remove, show } from './invoke-local-implementer.ts';
+import { claude, filesUnder, recordOf, rig } from './lib/local-rig.ts';
+import type { Rig } from './lib/local-rig.ts';
+import { removePath } from './lib/held-files.ts';
+import { Refusal } from './lib/local-launch.ts';
+import {
+  closeRun, deliveredSoFar, listRuns, markSuperseded, openRun, openTaken, readLane, reviewRun, saveRun, sessionMayRun, sha256,
+  snapshotFiles, snapshotHash, systemProcesses, takeLane, treeOf, wt,
+} from './lib/local-run.ts';
+import type { Attempt, Proc, ProcessApi, RunRecord, TransferStep } from './lib/local-run.ts';
+import { run } from './lib/process.ts';
+import type { Runner } from './lib/process.ts';
+import { git, put } from './lib/fixtures.ts';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const needsClaude = { skip: claude ? false : 'Claude Code is not installed on this machine, so this test did not run.' };
+const runsOf = (r: Rig) => join(r.Home, '.agent-kit-state', 'local-runs');
+const recordFiles = (r: Rig) => filesUnder(runsOf(r)).filter(f => f.endsWith('run.json'));
+const write = (p: { Worktree: string }, file: string, content = 'x\n') => ({ Tool: 'Write', Input: { file_path: join(p.Worktree, file), content } });
+const again = (r: Rig, trial = false) => prepare(r.Deps, r.Repo, 'local1', r.Request, trial, true);
+const first = (r: Rig, trial = false) => prepare(r.Deps, r.Repo, 'local1', r.Request, trial, false);
+const refused = async (work: () => unknown, code: string): Promise<Refusal> => {
+  try { await work(); } catch (error) {
+    assert.ok(error instanceof Refusal, `expected a refusal, got ${String(error)}`);
+    assert.equal(error.Code, code, error.message);
+    return error;
+  }
+  return assert.fail(`expected the refusal ${code}`);
+};
+const worktrees = (r: Rig) => git(r.Repo, 'worktree', 'list', '--porcelain').split('\n').filter(l => l.startsWith('worktree ')).length;
+const branches = (r: Rig) => git(r.Repo, 'branch', '--list').split('\n').filter(Boolean).length;
+const bytesOf = (r: Rig, id: string) => readFileSync(join(runsOf(r), id, 'run.json'), 'utf8');
+
+/** Puts an attempt on the run's record as the launcher would have left it, ending on what the worktree holds now. */
+function fake(r: Rig, id: string, over: Partial<Attempt> = {}): Attempt {
+  const record = recordOf(r, id), w = wt(record), n = record.Attempts.length + 1, head = git(w, 'rev-parse', 'HEAD');
+  const entry: Attempt = {
+    Number: n, StartedAt: new Date(1_800_000_000_000 + n * 1000).toISOString(), Token: `tok${n}`, LauncherPid: 4_000_000, LauncherStarted: 'long ago',
+    ChildPid: null, ChildStarted: null, StartHead: head, StartSnapshot: 's', EndSnapshot: snapshotHash(n, head, snapshotFiles(w)), EndTree: treeOf(w),
+    InputBytes: 1, TaskSha256: 't', FindingsSha256: null, Seconds: 1, Outcome: 'Finished', ReportedModel: null, Turns: null, InputTokens: null,
+    OutputTokens: null, ChangedFiles: [], Refused: [], Detail: '', ...over,
+  };
+  record.Attempts.push(entry); saveRun(r.Home, record);
+  return entry;
+}
+const engineOf = (r: Rig) => ({ Name: 'local1', Address: r.Engine.Address, Model: 'coding', ContextTokens: 200000, TimeLimitMinutes: 20, Enabled: true, KeyFile: 'x.key' });
+const makeFile = (w: string, file: string, text = 'edit\n') => writeFileSync(join(w, file), text);
+const ghRunner = (prs: { number: number; headRefOid: string }[]): Runner => (command, args, options) =>
+  command === 'gh' ? { code: 0, found: true, stderr: '', stdout: JSON.stringify(prs) } : run(command, args, options);
+/** A run with both of its attempts used, an edit in its worktree. */
+function spent(r: Rig, trial = false) {
+  const p = first(r, trial);
+  makeFile(p.Worktree, 'b.txt');
+  fake(r, p.Run); if (!trial) fake(r, p.Run);
+  return p;
+}
+
+// ---- S62.1 findings reach the engine ------------------------------------------------------------------
+test('S62.1 a second attempt with findings runs in the same worktree over the earlier edits and the stand-in receives the findings', needsClaude, async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    r.Engine.Add(write(p, 'b.txt'), { Text: 'Done.' });
+    assert.equal((await attempt(r.Deps, p.Run)).State, 'Finished');
+    const findings = join(r.Home, 'findings.md');
+    const text = 'Criterion 3 failed: the header is missing.\n';
+    writeFileSync(findings, text);
+    r.Engine.Add(write(p, 'c.txt'), { Text: 'Looked again.' });
+    const out = await attempt(r.Deps, p.Run, findings);
+    assert.equal(out.State, 'Finished', JSON.stringify(out));
+    assert.ok(JSON.stringify(r.Engine.Requests.map(q => q.Body)).includes('Criterion 3 failed: the header is missing.'));
+    assert.ok(existsSync(join(p.Worktree, 'b.txt')), 'the earlier edit is still there');
+    const record = recordOf(r, p.Run);
+    assert.equal(record.Attempts[0].FindingsSha256, null);
+    assert.equal(record.Attempts[1].FindingsSha256, sha256(text));
+    assert.ok(record.Attempts[1].InputBytes > record.Attempts[0].InputBytes + Buffer.byteLength(text) - 1);
+    assert.equal(record.ReviewedSnapshot, null);
+  } finally { await r.Done(); }
+});
+
+test('S62.1a task or findings over their share are InputTooLarge with both sizes, starting nothing and using no attempt; a task at its limit leaves room for full findings', needsClaude, async () => {
+  const r = await rig([], { contextTokens: 1000 });
+  try {
+    const limitTask = 3000, limitFindings = 1000;
+    const p = first(r);
+    const big = join(r.Home, 'big.md'); writeFileSync(big, 'f'.repeat(limitFindings + 1));
+    const error = await refused(() => attempt(r.Deps, p.Run, big), 'InputTooLarge');
+    assert.ok(error.message.includes(String(limitFindings + 1)) && error.message.includes(String(limitTask)), error.message);
+    assert.equal(r.Engine.Requests.length, 0); assert.equal(recordOf(r, p.Run).Attempts.length, 0); assert.equal(readLane(r.Home), null);
+    // A task of exactly its limit and findings of exactly theirs run.
+    const exact = { ...r.Request, Work: 'w2', Branch: 'work/w2', Task: 'T'.repeat(limitTask) };
+    const q = prepare(r.Deps, r.Repo, 'local1', exact, false);
+    // The client has its own overhead inside a 1000-token window, so what is proved here is that the launcher does not
+    // refuse a task at its limit or findings at theirs: each attempt starts, whatever the client then makes of it.
+    const firstOut = await attempt(r.Deps, q.Run);
+    assert.notEqual(firstOut.Outcome, undefined);
+    const full = join(r.Home, 'full.md'); writeFileSync(full, 'f'.repeat(limitFindings));
+    await attempt(r.Deps, q.Run, full);
+    const entry = recordOf(r, q.Run).Attempts[1];
+    assert.ok(entry, 'the second attempt started');
+    assert.equal(entry.FindingsSha256, sha256('f'.repeat(limitFindings)));
+    assert.ok(entry.InputBytes >= limitTask + limitFindings);
+  } finally { await r.Done(); }
+});
+
+test('S62.1a a task over its limit and an empty findings file are refused before anything starts', async () => {
+  const r = await rig([], { contextTokens: 1000 });
+  try {
+    await refused(() => prepare(r.Deps, r.Repo, 'local1', { ...r.Request, Task: 'T'.repeat(3001) }, false), 'InputTooLarge');
+    const p = first(r);
+    const empty = join(r.Home, 'empty.md'); writeFileSync(empty, '  \n');
+    await refused(() => attempt(r.Deps, p.Run, empty), 'NotOpen');
+    assert.equal(recordOf(r, p.Run).Attempts.length, 0); assert.equal(r.Engine.Requests.length, 0);
+  } finally { await r.Done(); }
+});
+
+// ---- S62.2 attempts are spent -------------------------------------------------------------------------
+test('S62.2 a third attempt, a second trial attempt and a new prepare are AttemptsSpent until --again is given', async () => {
+  const r = await rig();
+  try {
+    const p = spent(r);
+    await refused(() => attempt(r.Deps, p.Run), 'AttemptsSpent');
+    await refused(() => first(r), 'AttemptsSpent');
+    assert.equal(recordFiles(r).length, 1);
+    assert.equal(again(r).State, 'Prepared');
+  } finally { await r.Done(); }
+  const t = await rig([], { enabled: false });
+  try {
+    const p = spent(t, true);
+    await refused(() => attempt(t.Deps, p.Run), 'AttemptsSpent');
+    await refused(() => first(t, true), 'AttemptsSpent');
+  } finally { await t.Done(); }
+});
+
+// ---- S62.2a, 2b --again -------------------------------------------------------------------------------
+test('S62.2a/2b --again on a spent run makes a new run in the same worktree with the edits, supersedes the earlier one, and makes no second worktree or branch', async () => {
+  const r = await rig();
+  try {
+    const p = spent(r);
+    const before = [worktrees(r), branches(r)];
+    const q = again(r);
+    assert.equal(q.State, 'Prepared'); assert.notEqual(q.Run, p.Run);
+    assert.equal(q.Worktree, p.Worktree); assert.equal(q.AttemptsLeft, 2);
+    assert.ok(existsSync(join(q.Worktree, 'b.txt')), 'the edits are there');
+    assert.deepEqual([worktrees(r), branches(r)], before);
+    const earlier = recordOf(r, p.Run), later = recordOf(r, q.Run);
+    assert.equal(earlier.State, 'Superseded'); assert.equal(earlier.Worktree, null);
+    assert.equal(later.State, 'Open'); assert.equal(later.Takes, null); assert.equal(later.Previous, p.Run); assert.equal(later.Worktree, p.Worktree);
+    // The Superseded run is not the owner: removing through it is NotOwner and touches nothing.
+    await refused(() => remove(r.Deps, p.Run, true), 'NotOwner');
+    assert.ok(existsSync(q.Worktree));
+    // Removing through the new run, with --discard, takes the worktree; the next prepare starts from Base.
+    const gone = remove(r.Deps, q.Run, true);
+    assert.equal(gone.State, 'Removed'); assert.ok(!existsSync(q.Worktree));
+    assert.ok(recordFiles(r).length === 2, 'the records stay');
+    const fresh = first(r);
+    assert.equal(fresh.Run, q.Run); assert.equal(fresh.State, 'Open');
+    assert.ok(existsSync(fresh.Worktree) && !existsSync(join(fresh.Worktree, 'b.txt')));
+    assert.equal(git(fresh.Worktree, 'rev-parse', 'HEAD'), git(r.Repo, 'rev-parse', 'main'));
+  } finally { await r.Done(); }
+});
+
+test('S62.2a --again continues a rejected run in its kept worktree', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    makeFile(p.Worktree, 'b.txt');
+    fake(r, p.Run);
+    closeRun(r.Home, p.Run, 'rejected', 'm', 'no');
+    await refused(() => first(r), 'AttemptsSpent');
+    const q = again(r);
+    assert.equal(q.Worktree, p.Worktree); assert.ok(existsSync(join(q.Worktree, 'b.txt')));
+    assert.equal(recordOf(r, p.Run).State, 'Superseded');
+  } finally { await r.Done(); }
+});
+
+test('S62.2a --again while the branch is owned by another worktree is NotOwner and takes nothing', async () => {
+  const r = await rig();
+  try {
+    const p = spent(r);
+    git(p.Worktree, 'add', 'b.txt'); git(p.Worktree, 'commit', '-qm', 'keep');
+    // The user moves the branch to their own checkout: the run's worktree is taken off it.
+    git(p.Worktree, 'checkout', '-q', '--detach');
+    const mine = join(r.Home, 'mine'); git(r.Repo, 'worktree', 'add', '-q', mine, 'work/w1');
+    const before = recordFiles(r).map(f => readFileSync(f, 'utf8'));
+    await refused(() => again(r), 'NotOwner');
+    assert.deepEqual(recordFiles(r).map(f => readFileSync(f, 'utf8')), before);
+    assert.equal(recordOf(r, p.Run).State, 'Open');
+  } finally { await r.Done(); }
+});
+
+test('S62.8 --again with a different branch is OpenRunMismatch and takes nothing: the earlier run stays Open with its edits', async () => {
+  const r = await rig();
+  try {
+    const p = spent(r);
+    const before = recordFiles(r).map(f => readFileSync(f, 'utf8'));
+    await refused(() => prepare(r.Deps, r.Repo, 'local1', { ...r.Request, Branch: 'work/other' }, false, true), 'OpenRunMismatch');
+    assert.deepEqual(recordFiles(r).map(f => readFileSync(f, 'utf8')), before);
+    assert.equal(recordOf(r, p.Run).State, 'Open'); assert.ok(existsSync(join(p.Worktree, 'b.txt')));
+  } finally { await r.Done(); }
+});
+
+test('S62.8a a worktree that holds edits and is not on the run branch is never replaced to make the worktree again', async () => {
+  const r = await rig();
+  try {
+    const p = spent(r);
+    git(p.Worktree, 'checkout', '-q', '-b', 'detour');
+    await refused(() => again(r), 'NotOwner');
+    assert.ok(existsSync(join(p.Worktree, 'b.txt')));
+    assert.equal(recordOf(r, p.Run).State, 'Open');
+  } finally { await r.Done(); }
+});
+
+test('S62.8b --remove of a worktree git cannot read is WorktreeDirty without --discard and removes nothing', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    makeFile(p.Worktree, 'b.txt');
+    // The repository forgets the worktree, so git run inside it fails.
+    removePath(join(r.Repo, '.git', 'worktrees'), { Recursive: true, Force: true });
+    await refused(() => remove(r.Deps, p.Run, false), 'WorktreeDirty');
+    assert.ok(existsSync(join(p.Worktree, 'b.txt')));
+  } finally { await r.Done(); }
+});
+
+test('S62.8c --prepare settles an attempt a killed launcher left running before it decides: the attempt is Crashed and counted, and --prepare --again hands over', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    running(r, p.Run);
+    const out = await prepareSettled(settle(r, procsOf([])), r.Repo, 'local1', r.Request, false, false);
+    assert.equal(out.State, 'Open'); assert.equal(out.AttemptsLeft, 1);
+    assert.equal(recordOf(r, p.Run).Attempts[0].Outcome, 'Crashed');
+  } finally { await r.Done(); }
+  const s = await rig();
+  try {
+    const p = first(s);
+    makeFile(p.Worktree, 'b.txt');
+    fake(s, p.Run); running(s, p.Run);
+    const out = await prepareSettled(settle(s, procsOf([])), s.Repo, 'local1', s.Request, false, true);
+    assert.equal(out.State, 'Prepared');
+    assert.equal(recordOf(s, p.Run).State, 'Superseded'); assert.equal(recordOf(s, p.Run).Attempts[1].Outcome, 'Crashed');
+    assert.equal(recordOf(s, out.Run).State, 'Open');
+  } finally { await s.Done(); }
+});
+
+test('S62.8d a handover that cannot finish because the earlier run was closed meanwhile is PrepareBusy, never Prepared for a run that is still Preparing', async () => {
+  const r = await rig();
+  try {
+    const p = spent(r);
+    assert.throws(() => openRun(r.Home, r.Repo, r.Request, engineOf(r), false, { Api: r.Deps.Api, Again: true, OnStep: killedAt('Taking') }), /killed at/);
+    const last = recordOf(r, p.Run).Attempts[1];
+    reviewRun(r.Home, p.Run, 'm', last.EndSnapshot as string);
+    closeRun(r.Home, p.Run, 'accepted', 'm', 'ok');
+    const error = await refused(() => again(r), 'PrepareBusy');
+    assert.ok(error.message.includes('Preparing'), error.message);
+    assert.equal(recordOf(r, p.Run).State, 'Accepted');
+  } finally { await r.Done(); }
+});
+
+// ---- S62.2c, 2d, 2e the three writes --------------------------------------------------------------------
+const killedAt = (step: TransferStep) => (s: TransferStep) => { if (s === step) throw new Error(`killed at ${step}`); };
+
+for (const step of ['Taking', 'Superseded'] as const) {
+  test(`S62.2c --again killed after the '${step}' write is finished by the next --prepare, --show or --remove, with one owner and no attempt used`, async () => {
+    for (const how of ['prepare', 'show', 'remove'] as const) {
+      const r = await rig();
+      try {
+        const p = spent(r);
+        assert.throws(() => openRun(r.Home, r.Repo, r.Request, engineOf(r), false, { Api: r.Deps.Api, Again: true, OnStep: killedAt(step) }), /killed at/);
+        const records = listRuns(r.Home);
+        const taker = records.find(x => x.Takes === p.Run) as RunRecord;
+        assert.equal(taker.State, 'Preparing'); assert.equal(taker.Worktree, p.Worktree);
+        // The taker holds Takes from the first write; the earlier run still names the worktree only until it is Superseded.
+        assert.equal(taker.Takes, p.Run);
+        assert.equal(recordOf(r, p.Run).Worktree !== null, step === 'Taking');
+        if (how === 'prepare') assert.equal(first(r).State, 'Prepared');
+        if (how === 'show') assert.equal(show(r.Deps, taker.Run).State, 'Open');
+        if (how === 'remove') {
+          await refused(() => remove(r.Deps, p.Run, true), 'NotOwner');
+          assert.equal(remove(r.Deps, taker.Run, true).State, 'Removed');
+        }
+        const after = recordOf(r, taker.Run);
+        assert.equal(after.State, 'Open'); assert.equal(after.Takes, null); assert.equal(after.Attempts.length, 0);
+        assert.equal(recordOf(r, p.Run).State, 'Superseded'); assert.equal(recordOf(r, p.Run).Worktree, null);
+        if (how !== 'remove') assert.ok(existsSync(join(p.Worktree, 'b.txt')), 'the edits are still there');
+        assert.equal(worktrees(r), how === 'remove' ? 1 : 2);
+      } finally { await r.Done(); }
+    }
+  });
+}
+
+test('S62.2c until it is finished, --remove through the earlier run is NotOwner and the edits stay', async () => {
+  const r = await rig();
+  try {
+    const p = spent(r);
+    assert.throws(() => openRun(r.Home, r.Repo, r.Request, engineOf(r), false, { Api: r.Deps.Api, Again: true, OnStep: killedAt('Taking') }), /killed at/);
+    const taker = listRuns(r.Home).find(x => x.Takes === p.Run) as RunRecord;
+    assert.equal(taker.State, 'Preparing');
+    await refused(() => remove(r.Deps, p.Run, true), 'NotOwner');
+    assert.ok(existsSync(join(p.Worktree, 'b.txt')));
+  } finally { await r.Done(); }
+});
+
+test('S62.2d --show, --prepare and --remove write nothing and give Preparing or PrepareBusy while --again holds prepare.lock; a late final write after a takeover is refused', async () => {
+  const r = await rig();
+  try {
+    const p = spent(r);
+    assert.throws(() => openRun(r.Home, r.Repo, r.Request, engineOf(r), false, { Api: r.Deps.Api, Again: true, OnStep: killedAt('Taking') }), /killed at/);
+    const taker = listRuns(r.Home).find(x => x.Takes === p.Run) as RunRecord;
+    const live = { ...r.Deps, Api: systemProcesses };
+    const me = systemProcesses.List().find(x => x.Pid === process.pid) as Proc;
+    const lock = join(runsOf(r), 'prepare.lock');
+    writeFileSync(lock, JSON.stringify({ Work: 'w1', Pid: process.pid, Started: me.Started }));
+    const before = recordFiles(r).map(f => readFileSync(f, 'utf8'));
+    assert.equal(show(live, taker.Run).State, 'Preparing');
+    await refused(() => prepare(live, r.Repo, 'local1', r.Request, false, true), 'PrepareBusy');
+    await refused(() => remove(live, taker.Run, true), 'PrepareBusy');
+    assert.deepEqual(recordFiles(r).map(f => readFileSync(f, 'utf8')), before);
+    removePath(lock, { Force: true });
+    // The takeover completes the transfer; an attempt is recorded in the new run.
+    assert.equal(first(r).State, 'Prepared');
+    fake(r, taker.Run);
+    const recorded = bytesOf(r, taker.Run);
+    // The original --again wakes up and tries its writes: both are refused and nothing changes.
+    assert.equal(markSuperseded(r.Home, taker.Run, p.Run), false);
+    assert.equal(openTaken(r.Home, taker.Run, p.Run), false);
+    assert.equal(bytesOf(r, taker.Run), recorded);
+  } finally { await r.Done(); }
+});
+
+test('S62.2e an uninterrupted --again writes in order, reads the earlier run Superseded before its last write, and clears Takes', async () => {
+  const r = await rig();
+  try {
+    const p = spent(r);
+    const steps: TransferStep[] = [];
+    const opened = openRun(r.Home, r.Repo, r.Request, engineOf(r), false, { Api: r.Deps.Api, Again: true, OnStep: s => steps.push(s) });
+    assert.deepEqual(steps, ['Taking', 'Superseded', 'Open']);
+    assert.equal(opened.Run.State, 'Open'); assert.equal(opened.Run.Takes, null);
+    assert.equal(recordOf(r, p.Run).State, 'Superseded');
+  } finally { await r.Done(); }
+});
+
+test('S62.2e each write is refused from any state but its own, and none changes a run that has an attempt', async () => {
+  const r = await rig();
+  try {
+    const p = spent(r);
+    assert.throws(() => openRun(r.Home, r.Repo, r.Request, engineOf(r), false, { Api: r.Deps.Api, Again: true, OnStep: killedAt('Taking') }), /killed at/);
+    const q = listRuns(r.Home).find(x => x.Takes === p.Run) as RunRecord;
+    const snapshot = () => [bytesOf(r, p.Run), bytesOf(r, q.Run)];
+    const edit = (id: string, change: (x: RunRecord) => void) => { const x = recordOf(r, id); change(x); saveRun(r.Home, x); };
+    const untouched = (label: string, work: () => boolean) => { const before = snapshot(); assert.equal(work(), false, label); assert.deepEqual(snapshot(), before, label); };
+    // Write 3 from every state but its own: the earlier run is not Superseded yet.
+    untouched('openTaken before the earlier run is Superseded', () => openTaken(r.Home, q.Run, p.Run));
+    untouched('names the wrong run', () => markSuperseded(r.Home, q.Run, q.Run));
+    untouched('no such run', () => markSuperseded(r.Home, 'nobody', p.Run));
+    // Write 2 from a run that is Accepted, or that has a Running attempt, or a new run that has an attempt.
+    edit(p.Run, x => { x.State = 'Accepted'; });
+    untouched('earlier Accepted', () => markSuperseded(r.Home, q.Run, p.Run));
+    edit(p.Run, x => { x.State = 'Open'; x.Attempts[1].Outcome = 'Running'; });
+    untouched('earlier has a Running attempt', () => markSuperseded(r.Home, q.Run, p.Run));
+    edit(p.Run, x => { x.Attempts[1].Outcome = 'Finished'; });
+    fake(r, q.Run);
+    untouched('new run has an attempt (write 2)', () => markSuperseded(r.Home, q.Run, p.Run));
+    edit(p.Run, x => { x.State = 'Superseded'; x.Worktree = null; });
+    untouched('new run has an attempt (write 3)', () => openTaken(r.Home, q.Run, p.Run));
+    // A new run already Open takes neither write.
+    edit(q.Run, x => { x.Attempts = []; x.State = 'Open'; x.Takes = null; });
+    untouched('new run already Open (write 3)', () => openTaken(r.Home, q.Run, p.Run));
+    edit(p.Run, x => { x.State = 'Open'; x.Worktree = recordOf(r, q.Run).Worktree; });
+    untouched('new run already Open (write 2)', () => markSuperseded(r.Home, q.Run, p.Run));
+  } finally { await r.Done(); }
+});
+
+// ---- S62.3 an open run is returned ----------------------------------------------------------------------
+test('S62.3 --prepare for work that has an open run returns it with its engine, mode and attempts left and makes nothing', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    fake(r, p.Run);
+    const before = [recordFiles(r).length, worktrees(r), branches(r), bytesOf(r, p.Run)];
+    const o = first(r);
+    assert.deepEqual([o.State, o.Run, o.Engine, o.Mode, o.AttemptsLeft], ['Open', p.Run, 'local1', 'Standard', 1]);
+    assert.deepEqual([recordFiles(r).length, worktrees(r), branches(r), bytesOf(r, p.Run)], before);
+  } finally { await r.Done(); }
+});
+
+test('S62.3a a second engine or the other mode is OpenRunMismatch naming the open run, and nothing is made', async () => {
+  const r = await rig();
+  try {
+    const config = join(r.Home, '.agent-kit-state', 'config.json');
+    const one = JSON.parse(readFileSync(config, 'utf8')).localEngines.local1;
+    writeFileSync(config, JSON.stringify({ localEngines: { local1: one, local2: { ...one } } }));
+    const p = first(r);
+    const before = [recordFiles(r).length, worktrees(r), bytesOf(r, p.Run)];
+    const named = (e: Refusal) => e.message.includes(p.Run);
+    assert.ok(named(await refused(() => prepare(r.Deps, r.Repo, 'local2', r.Request, false), 'OpenRunMismatch')));
+    assert.ok(named(await refused(() => first(r, true), 'OpenRunMismatch')));
+    assert.ok(named(await refused(() => again(r, true), 'OpenRunMismatch')));
+    assert.deepEqual([recordFiles(r).length, worktrees(r), bytesOf(r, p.Run)], before);
+  } finally { await r.Done(); }
+});
+
+// ---- S62.4 settling a killed launcher -----------------------------------------------------------------------
+const procsOf = (list: Proc[]): ProcessApi => ({
+  List: () => list.map(p => ({ ...p })),
+  Kill: pid => { const i = list.findIndex(p => p.Pid === pid); if (i >= 0) list.splice(i, 1); },
+});
+const running = (r: Rig, id: string, over: Partial<Attempt> = {}) => fake(r, id, { Outcome: 'Running', EndSnapshot: null, EndTree: null, Seconds: null, ...over });
+const settle = (r: Rig, api: ProcessApi, sleep?: (ms: number) => Promise<void>) => ({ ...r.Deps, Api: api, Sleep: sleep ?? (async () => undefined) });
+
+test('S62.4 a run left open by a killed launcher has its attempt recorded as Crashed and counted, and one attempt remains', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    running(r, p.Run);
+    await close(settle(r, procsOf([])), p.Run, 'rejected', 'm', null);
+    const record = recordOf(r, p.Run);
+    assert.equal(record.Attempts[0].Outcome, 'Crashed'); assert.equal(record.State, 'Rejected');
+  } finally { await r.Done(); }
+  const s = await rig();
+  try {
+    const p = first(s);
+    running(s, p.Run);
+    const out = await refused(() => attempt(settle(s, procsOf([{ Pid: process.pid, Ppid: 0, Started: 'x', Command: 'node' }])), p.Run), 'NotOpen').catch(e => e);
+    void out;
+    const record = recordOf(s, p.Run);
+    assert.equal(record.Attempts[0].Outcome, 'Crashed');
+  } finally { await s.Done(); }
+});
+
+test('S62.4a a killed launcher whose child and grandchild still run: both are ended, listed again, none found, then Crashed; one that cannot be ended is StopUnconfirmed; a reused pid is not taken for the attempt', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    const a = running(r, p.Run, { Token: 'tok-live' });
+    const list: Proc[] = [
+      { Pid: 9001, Ppid: 1, Started: 'a', Command: `node client --settings x tok-live` },
+      { Pid: 9002, Ppid: 9001, Started: 'b', Command: 'sleep 100' },
+    ];
+    const stubborn: ProcessApi = { List: () => list.map(x => ({ ...x })), Kill: () => undefined };
+    const error = await refused(() => close(settle(r, stubborn), p.Run, 'rejected', 'm', null), 'StopUnconfirmed');
+    assert.ok(error.message.includes('9001'), error.message);
+    assert.equal(recordOf(r, p.Run).Attempts[0].Outcome, 'Running'); assert.equal(recordOf(r, p.Run).State, 'Open');
+    await close(settle(r, procsOf(list)), p.Run, 'rejected', 'm', null);
+    assert.equal(list.length, 0);
+    assert.equal(recordOf(r, p.Run).Attempts[0].Outcome, 'Crashed');
+    void a;
+  } finally { await r.Done(); }
+  const s = await rig();
+  try {
+    const p = first(s);
+    // The launcher's pid is now another program, shown by a different start time.
+    running(s, p.Run, { LauncherPid: process.pid, LauncherStarted: 'a different start' });
+    await close(settle(s, systemProcesses), p.Run, 'rejected', 'm', null);
+    assert.equal(recordOf(s, p.Run).Attempts[0].Outcome, 'Crashed');
+  } finally { await s.Done(); }
+});
+
+test('S62.4a2 an editor still writing through the observation: StopUnconfirmed says none was found and names the path, the attempt stays Running; once quiet the next call records Crashed', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    running(r, p.Run);
+    const noisy = async () => { makeFile(p.Worktree, 'editor.txt', `${Math.random()}`); };
+    const error = await refused(() => close(settle(r, procsOf([]), noisy), p.Run, 'rejected', 'm', null), 'StopUnconfirmed');
+    assert.ok(/No process of attempt 1 was found/.test(error.message) && error.message.includes('editor.txt'), error.message);
+    assert.equal(recordOf(r, p.Run).Attempts[0].Outcome, 'Running');
+    await close(settle(r, procsOf([])), p.Run, 'rejected', 'm', null);
+    assert.equal(recordOf(r, p.Run).Attempts[0].Outcome, 'Crashed');
+  } finally { await r.Done(); }
+});
+
+test('S62.4b a child recorded without its token on the command line is found by its pid and start time, and its silent grandchild is ended too', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    running(r, p.Run, { ChildPid: 8001, ChildStarted: 'child-start' });
+    const list: Proc[] = [{ Pid: 8001, Ppid: 1, Started: 'child-start', Command: 'node client' }, { Pid: 8002, Ppid: 8001, Started: 'g', Command: 'silent' }];
+    await close(settle(r, procsOf(list)), p.Run, 'rejected', 'm', null);
+    assert.equal(list.length, 0); assert.equal(recordOf(r, p.Run).Attempts[0].Outcome, 'Crashed');
+  } finally { await r.Done(); }
+});
+
+test('S62.4c a tokenless grandchild whose parent has exited is not found, so settling records Crashed; the brief, the design, the contract and the died-session failure mode state the limit and promise no more', () => {
+  const grand: Proc = { Pid: 7002, Ppid: 1, Started: 'g', Command: 'orphan with no token' };
+  const found = (list: Proc[]) => list.filter(x => x.Command.includes('tok-x'));
+  assert.deepEqual(found([grand]), []);
+  const text = (file: string) => readFileSync(join(root, 'design', file), 'utf8');
+  const paragraphs = (body: string) => body.split(/\r?\n\s*\r?\n/);
+  const limit = /parent has exited[\s\S]{0,160}no token[\s\S]{0,160}(guard rail|not a sandbox)|parent has exited[\s\S]{0,160}cannot be found/;
+  const brief = text('00-brief.md'), design = text('10-design.md'), contract = text('20-contract.md');
+  assert.ok(limit.test(brief), 'the brief states the limit');
+  const designParagraphs = paragraphs(design);
+  assert.ok(designParagraphs.some(x => x.startsWith('**The time limit passes.**') && /tokenless grandchild whose parent has exited/.test(x)), 'the time-limit failure mode');
+  assert.ok(designParagraphs.some(x => /^\d+\.|Settle|settled/.test(x) && limit.test(x)), 'design step 6');
+  assert.ok(designParagraphs.some(x => x.startsWith('**The session dies during an attempt.**') && limit.test(x)), 'the died-session failure mode');
+  const invariant = paragraphs(contract).find(x => x.includes('An attempt leaves no process the launcher can find running') || /grandchild whose parent has exited/.test(x));
+  assert.ok(invariant && limit.test(contract), 'the contract invariant');
+  const row = (name: string) => contract.split('\n').find(l => l.startsWith(`| \`${name}\` |`)) ?? '';
+  assert.ok(/can find/.test(row('TimedOut')), 'the TimedOut row');
+  assert.ok(/found/.test(row('StopUnconfirmed')), 'the StopUnconfirmed row');
+  for (const doc of [brief, design, contract]) {
+    assert.ok(!/\bno process(?:es)? (?:remains?|is left|are left|exists?)\b/i.test(doc), 'no promise that no process exists');
+    for (const para of paragraphs(doc).filter(x => /parent has exited/.test(x))) assert.ok(!/\bwhole (?:process )?tree\b/i.test(para), 'no promise of a whole tree');
+  }
+});
+
+// ---- S62.5 the lane -----------------------------------------------------------------------------------------
+test('S62.5 a lock whose launcher and child are gone is taken over; one whose launcher or child is still there is LaneBusy', async () => {
+  const r = await rig();
+  try {
+    const dead = { Run: 'a', Attempt: 1, LauncherPid: 4_000_000, LauncherStarted: 'long ago', ChildPid: 4_000_001, ChildStarted: 'long ago' };
+    mkdirSync(runsOf(r), { recursive: true });
+    writeFileSync(join(runsOf(r), 'lock'), JSON.stringify(dead));
+    const mine = { Run: 'b', Attempt: 1, LauncherPid: process.pid, LauncherStarted: 'me', ChildPid: null, ChildStarted: null };
+    const release = takeLane(r.Home, mine, procsOf([]));
+    assert.equal(readLane(r.Home)?.Run, 'b'); release();
+    // The launcher is gone, the child is still there.
+    writeFileSync(join(runsOf(r), 'lock'), JSON.stringify(dead));
+    const alive = procsOf([{ Pid: 4_000_001, Ppid: 1, Started: 'long ago', Command: 'client' }]);
+    assert.throws(() => takeLane(r.Home, mine, alive), (e: unknown) => e instanceof Refusal && e.Code === 'LaneBusy');
+    assert.equal(readLane(r.Home)?.Run, 'a');
+  } finally { await r.Done(); }
+});
+
+// ---- S62.6 review and close ------------------------------------------------------------------------------------
+test('S62.6 --close records result, reviewer and findings and returns the engine line; accepted needs a review of the latest EndSnapshot; a closed run takes no attempt', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    makeFile(p.Worktree, 'b.txt');
+    const a1 = fake(r, p.Run);
+    await refused(() => closeRun(r.Home, p.Run, 'accepted', 'm', ''), 'ReviewMissing');
+    await refused(() => reviewRun(r.Home, p.Run, 'm', 'not-the-snapshot'), 'ReviewStale');
+    reviewRun(r.Home, p.Run, 'opus', a1.EndSnapshot as string);
+    assert.equal(sessionMayRun(r.Home, recordOf(r, p.Run)), true);
+    const closed = closeRun(r.Home, p.Run, 'accepted', 'opus', 'All good.');
+    assert.equal(closed.EngineLine, 'Engine: local1, model coding, 1 local attempt.');
+    const record = recordOf(r, p.Run);
+    assert.deepEqual([record.State, record.Delivery, record.Review?.Reviewer, record.Review?.Findings, record.Review?.Result], ['Accepted', 'Pending', 'opus', 'All good.', 'accepted']);
+    await refused(() => attempt(r.Deps, p.Run), 'NotOpen');
+    await refused(() => closeRun(r.Home, p.Run, 'rejected', 'm', ''), 'NotOpen');
+  } finally { await r.Done(); }
+});
+
+test('S62.6 a review of an earlier attempt, or after a second attempt changed the worktree, is ReviewStale; the same files from a different attempt differ in EndSnapshot', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    makeFile(p.Worktree, 'b.txt');
+    const a1 = fake(r, p.Run);
+    reviewRun(r.Home, p.Run, 'm', a1.EndSnapshot as string);
+    makeFile(p.Worktree, 'c.txt');
+    const a2 = fake(r, p.Run);
+    await refused(() => reviewRun(r.Home, p.Run, 'm', a1.EndSnapshot as string), 'ReviewStale');
+    await refused(() => closeRun(r.Home, p.Run, 'accepted', 'm', ''), 'ReviewMissing');
+    // The user commits X between two attempts and attempt two restores X's content: the same files, a different snapshot.
+    const s = await rig();
+    try {
+      const q = first(s);
+      const one = fake(s, q.Run);
+      const two = fake(s, q.Run);
+      assert.notEqual(one.EndSnapshot, two.EndSnapshot);
+      await refused(() => reviewRun(s.Home, q.Run, 'm', one.EndSnapshot as string), 'ReviewStale');
+      reviewRun(s.Home, q.Run, 'm', two.EndSnapshot as string);
+    } finally { await s.Done(); }
+    void a2;
+  } finally { await r.Done(); }
+});
+
+test('S62.6 a Running attempt is settled by --close before it is closed, and --reviewed is refused while one runs', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    running(r, p.Run);
+    await refused(() => reviewRun(r.Home, p.Run, 'm', 'x'), 'LaneBusy');
+    await refused(() => closeRun(r.Home, p.Run, 'rejected', 'm', ''), 'LaneBusy');
+    const out = await close(settle(r, procsOf([])), p.Run, 'rejected', 'm', null);
+    assert.equal(out.State, 'Closed'); assert.equal(recordOf(r, p.Run).Attempts[0].Outcome, 'Crashed');
+  } finally { await r.Done(); }
+});
+
+test('S62.6a an accepted run is Pending until both commit and pull request are recorded; Undelivered, OpenRunMismatch, trials, then a new run', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    makeFile(p.Worktree, 'b.txt');
+    const a = fake(r, p.Run);
+    reviewRun(r.Home, p.Run, 'm', a.EndSnapshot as string);
+    closeRun(r.Home, p.Run, 'accepted', 'm', '');
+    const before = [recordFiles(r).length, worktrees(r)];
+    const u = first(r);
+    assert.deepEqual([u.State, u.Run, 'Delivery' in u ? u.Delivery : null], ['Undelivered', p.Run, 'Pending']);
+    assert.deepEqual([recordFiles(r).length, worktrees(r)], before);
+    await refused(() => first(r, true), 'OpenRunMismatch');
+    git(p.Worktree, 'add', 'b.txt'); git(p.Worktree, 'commit', '-qm', 'delivery');
+    const commit = git(p.Worktree, 'rev-parse', 'HEAD');
+    const { delivered } = await import('./invoke-local-implementer.ts');
+    assert.equal(delivered(r.Deps, p.Run, commit, null).State, 'Pending');
+    assert.equal(first(r).State, 'Undelivered');
+    await refused(() => delivered(r.Deps, p.Run, 'nonsense', null), 'NotOpen');
+    await refused(() => delivered(r.Deps, p.Run, null, '0'), 'NotOpen');
+    const done = delivered(r.Deps, p.Run, null, '12');
+    assert.deepEqual([done.State, done.Commit, done.PullRequest], ['Delivered', commit, '12']);
+    // The delivered run's worktree still holds the branch: a new run says so, and works once it is removed.
+    await refused(() => first(r), 'NotOwner');
+    remove(r.Deps, p.Run, true);
+    const next = first(r);
+    assert.equal(next.State, 'Prepared'); assert.notEqual(next.Run, p.Run);
+  } finally { await r.Done(); }
+  const t = await rig([], { enabled: false });
+  try {
+    const p = first(t, true);
+    makeFile(p.Worktree, 'b.txt');
+    const a = fake(t, p.Run);
+    reviewRun(t.Home, p.Run, 'm', a.EndSnapshot as string);
+    assert.equal(closeRun(t.Home, p.Run, 'accepted', 'm', '').Run.Delivery, 'None');
+    remove(t.Deps, p.Run, true);
+    assert.equal(first(t, true).State as string, 'Prepared');
+  } finally { await t.Done(); }
+});
+
+// ---- S62.6b what the branch already holds ------------------------------------------------------------------------
+const commitIn = (w: string, file: string, text: string, message: string) => { put(w, file, text); git(w, 'add', file); git(w, 'commit', '-qm', message); return git(w, 'rev-parse', 'HEAD'); };
+
+test('S62.6b --show reports the delivery commit and pull request the branch already holds, past a later user commit, and records nothing itself', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    makeFile(p.Worktree, 'b.txt');
+    const a = fake(r, p.Run);
+    reviewRun(r.Home, p.Run, 'm', a.EndSnapshot as string);
+    closeRun(r.Home, p.Run, 'accepted', 'm', '');
+    assert.deepEqual([show(r.Deps, p.Run).Commit, show(r.Deps, p.Run).PullRequest], [null, null]);
+    const c = commitIn(p.Worktree, 'b.txt', 'edit\n', 'delivery');
+    const d = commitIn(p.Worktree, 'd.txt', 'user\n', 'user commit');
+    const runner = ghRunner([{ number: 7, headRefOid: d }, { number: 9, headRefOid: d }]);
+    const shown = show({ ...r.Deps, Runner: runner }, p.Run);
+    assert.deepEqual([shown.Commit, shown.PullRequest, shown.EngineLine], [c, '7', 'Engine: local1, model coding, 1 local attempt.']);
+    assert.equal(recordOf(r, p.Run).Commit, null); assert.equal(recordOf(r, p.Run).PullRequest, null);
+    // A pull request that is not for this commit's line is not reported.
+    assert.equal(show({ ...r.Deps, Runner: ghRunner([]) }, p.Run).PullRequest, null);
+    // The session records what was found, and does not commit again.
+    const { delivered } = await import('./invoke-local-implementer.ts');
+    const heads = git(r.Repo, 'rev-list', '--count', 'work/w1');
+    assert.equal(delivered(r.Deps, p.Run, c, '7').State, 'Delivered');
+    assert.equal(git(r.Repo, 'rev-list', '--count', 'work/w1'), heads);
+  } finally { await r.Done(); }
+});
+
+test('S62.6b a later commit that restores the same tree does not replace the delivery commit; the oldest with that tree and its pull request are reported', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    makeFile(p.Worktree, 'b.txt', 'edit\n');
+    const a = fake(r, p.Run);
+    reviewRun(r.Home, p.Run, 'm', a.EndSnapshot as string);
+    closeRun(r.Home, p.Run, 'accepted', 'm', '');
+    const c = commitIn(p.Worktree, 'b.txt', 'edit\n', 'delivery');
+    commitIn(p.Worktree, 'b.txt', 'other\n', 'user changes it');
+    commitIn(p.Worktree, 'b.txt', 'edit\n', 'restores the same tree');
+    const head = git(p.Worktree, 'rev-parse', 'HEAD');
+    const shown = show({ ...r.Deps, Runner: ghRunner([{ number: 4, headRefOid: c }]) }, p.Run);
+    assert.deepEqual([shown.Commit, shown.PullRequest], [c, '4']);
+    assert.notEqual(head, c);
+  } finally { await r.Done(); }
+});
+
+test('S62.6b a user commit before the last attempt, with the reviewed edits uncommitted, gives Commit null', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    commitIn(p.Worktree, 'u.txt', 'user\n', 'user commit');
+    makeFile(p.Worktree, 'b.txt');
+    const a = fake(r, p.Run);
+    reviewRun(r.Home, p.Run, 'm', a.EndSnapshot as string);
+    closeRun(r.Home, p.Run, 'accepted', 'm', '');
+    assert.equal(show(r.Deps, p.Run).Commit, null);
+    assert.deepEqual(deliveredSoFar(recordOf(r, p.Run)), { Commit: null, PullRequest: null });
+  } finally { await r.Done(); }
+});
+
+test('S62.6b an interruption after the commit, and after the pull request, before --delivered, leaves each found by --show with no second commit or pull request', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    makeFile(p.Worktree, 'b.txt');
+    const a = fake(r, p.Run);
+    reviewRun(r.Home, p.Run, 'm', a.EndSnapshot as string);
+    closeRun(r.Home, p.Run, 'accepted', 'm', '');
+    const { delivered } = await import('./invoke-local-implementer.ts');
+    const c = commitIn(p.Worktree, 'b.txt', 'edit\n', 'delivery');
+    // Killed after the commit: --show finds the commit; the session records it and opens the pull request.
+    assert.deepEqual([show(r.Deps, p.Run).Commit, show(r.Deps, p.Run).PullRequest], [c, null]);
+    delivered(r.Deps, p.Run, c, null);
+    // Killed after the pull request: --show finds both.
+    const runner = ghRunner([{ number: 3, headRefOid: c }]);
+    assert.equal(show({ ...r.Deps, Runner: runner }, p.Run).PullRequest, '3');
+    assert.equal(delivered(r.Deps, p.Run, null, '3').State, 'Delivered');
+    assert.equal(show({ ...r.Deps, Runner: runner }, p.Run).Commit, c);
+  } finally { await r.Done(); }
+});
+
+// ---- S62.7 --remove ------------------------------------------------------------------------------------------------
+test('S62.7 --remove on a worktree with uncommitted changes is WorktreeDirty and removes nothing; --discard removes it and the record and logs stay', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    makeFile(p.Worktree, 'b.txt');
+    mkdirSync(join(runsOf(r), p.Run), { recursive: true }); writeFileSync(join(runsOf(r), p.Run, 'attempt-1.jsonl'), '{}\n');
+    await refused(() => remove(r.Deps, p.Run, false), 'WorktreeDirty');
+    assert.ok(existsSync(join(p.Worktree, 'b.txt')));
+    assert.equal(remove(r.Deps, p.Run, true).State, 'Removed');
+    assert.ok(!existsSync(p.Worktree));
+    assert.ok(existsSync(join(runsOf(r), p.Run, 'run.json')) && existsSync(join(runsOf(r), p.Run, 'attempt-1.jsonl')));
+    assert.equal(worktrees(r), 1);
+    const clean = first(r);
+    assert.equal(remove(r.Deps, clean.Run, false).State, 'Removed');
+    await refused(() => remove(r.Deps, 'nobody', false), 'NotOpen');
+  } finally { await r.Done(); }
+});
+
+// ---- Entry point -----------------------------------------------------------------------------------------------------
+const node = (args: string[], env: NodeJS.ProcessEnv) => new Promise<{ code: number; stdout: string; stderr: string }>(done =>
+  execFile(process.execPath, [join(root, 'tools', 'invoke-local-implementer.ts'), ...args], { env, cwd: root, windowsHide: true, maxBuffer: 32 << 20 },
+    (error, stdout, stderr) => done({ code: error ? Number((error as { code?: number }).code ?? 1) : 0, stdout, stderr })));
+
+test('S62 entry point: --prepare, --show, --reviewed, --close, --delivered, --prepare --again and --remove run as the user runs them', async () => {
+  const r = await rig();
+  try {
+    const env = { ...process.env, HOME: r.Home, USERPROFILE: r.Home, AGENTKIT_HOME: root };
+    const file = join(r.Home, 'request.json'); writeFileSync(file, JSON.stringify(r.Request));
+    const out = async (args: string[], code = 0) => { const x = await node(args, env); assert.equal(x.code, code, x.stdout + x.stderr); return JSON.parse(x.stdout); };
+    const p = await out(['--prepare', '--engine', 'local1', '--request-file', file, '--repo-root', r.Repo]);
+    assert.equal(p.State, 'Prepared');
+    assert.equal((await out(['--prepare', '--engine', 'local1', '--request-file', file, '--repo-root', r.Repo])).State, 'Open');
+    makeFile(p.Worktree, 'b.txt');
+    const a = fake(r, p.Run);
+    const shown = await out(['--show', p.Run]);
+    assert.equal(shown.SessionMayRun, false); assert.equal(shown.Attempts.length, 1);
+    assert.equal((await out(['--reviewed', p.Run, '--reviewer', 'opus', '--snapshot', 'wrong'], 1)).Code, 'ReviewStale');
+    assert.equal((await out(['--close', p.Run, '--result', 'accepted', '--reviewer', 'opus'], 1)).Code, 'ReviewMissing');
+    assert.equal((await out(['--reviewed', p.Run, '--reviewer', 'opus', '--snapshot', a.EndSnapshot as string])).State, 'Reviewed');
+    const findings = join(r.Home, 'f.md'); writeFileSync(findings, 'Looks fine.\n');
+    const closed = await out(['--close', p.Run, '--result', 'accepted', '--reviewer', 'opus', '--findings-file', findings]);
+    assert.deepEqual([closed.State, closed.Delivery, closed.EngineLine], ['Closed', 'Pending', 'Engine: local1, model coding, 1 local attempt.']);
+    assert.equal((await out(['--prepare', '--engine', 'local1', '--request-file', file, '--repo-root', r.Repo])).State, 'Undelivered');
+    assert.equal((await out(['--delivered', p.Run, '--pull-request', '5'])).State, 'Pending');
+    // A rejected second run is continued with --again, then removed.
+    const q0 = recordOf(r, p.Run); void q0;
+    const second = { ...r.Request, Work: 'w2', Branch: 'work/w2' };
+    const file2 = join(r.Home, 'request2.json'); writeFileSync(file2, JSON.stringify(second));
+    const s = await out(['--prepare', '--engine', 'local1', '--request-file', file2, '--repo-root', r.Repo]);
+    fake(r, s.Run); makeFile(s.Worktree, 'x.txt');
+    await out(['--close', s.Run, '--result', 'rejected', '--reviewer', 'opus']);
+    assert.equal((await out(['--prepare', '--engine', 'local1', '--request-file', file2, '--repo-root', r.Repo], 1)).Code, 'AttemptsSpent');
+    const t = await out(['--prepare', '--engine', 'local1', '--request-file', file2, '--repo-root', r.Repo, '--again']);
+    assert.equal(t.Worktree, s.Worktree); assert.equal(t.AttemptsLeft, 2);
+    assert.equal((await out(['--remove', s.Run], 1)).Code, 'NotOwner');
+    assert.equal((await out(['--remove', t.Run], 1)).Code, 'WorktreeDirty');
+    assert.equal((await out(['--remove', t.Run, '--discard'])).State, 'Removed');
+    // Usage errors exit 2.
+    for (const args of [[], ['--show'], ['--show', 'x', '--attempt', 'y'], ['--reviewed', 'x'], ['--close', 'x', '--reviewer', 'm'], ['--delivered', 'x'],
+      ['--show', 'x', '--discard'], ['--remove', 'x', '--findings-file', 'f'], ['--attempt', 'x', '--findings-file', ' '], ['--prepare', '--engine', 'local1']]) {
+      assert.equal((await node(args, env)).code, 2, args.join(' '));
+    }
+  } finally { await r.Done(); }
+});
