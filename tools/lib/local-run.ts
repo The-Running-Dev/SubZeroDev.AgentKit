@@ -101,7 +101,7 @@ export function withDescendants(procs: Proc[], roots: Proc[]): Proc[] {
   const seen = new Map<number, Proc>(roots.map(p => [p.Pid, p]));
   for (let grew = true; grew;) {
     grew = false;
-    for (const p of procs) if (!seen.has(p.Pid) && seen.has(p.Ppid) && p.Pid !== process.pid) { seen.set(p.Pid, p); grew = true; }
+    for (const p of procs) if (!seen.has(p.Pid) && seen.has(p.Ppid) && p.Pid !== process.pid && p.Started >= seen.get(p.Ppid)!.Started) { seen.set(p.Pid, p); grew = true; }
   }
   return [...seen.values()];
 }
