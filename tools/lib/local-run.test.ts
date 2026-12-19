@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { changedBetween, ignoredFiles, listProcesses, otherCheckouts, refsOf, restoreHead, snapshotFiles } from './local-run.ts';
+import { changedBetween, ignoredFiles, listProcesses, otherCheckouts, refsOf, restoreHead, snapshotFiles, withDescendants } from './local-run.ts';
 import type { Attempt, RunRecord } from './local-run.ts';
 
 const git = (cwd: string, ...args: string[]) =>
@@ -75,4 +75,23 @@ test('a change under an ignored path shows as ignored:<path> although the snapsh
   writeFileSync(join(worktree, 'node_modules', 'dep.js'), 'changed text\n');
   writeFileSync(join(worktree, 'node_modules', 'new.js'), 'x\n');
   assert.deepEqual(changedBetween(before, { ...snapshotFiles(worktree), ...ignoredFiles(worktree) }), ['ignored:node_modules/dep.js', 'ignored:node_modules/new.js']);
+});
+
+test('withDescendants properly filters descendants by start time', () => {
+  // Create four processes:
+  // - Root process with Pid 10000001 (started at 2026-01-01T00:00:10.000Z)
+  // - Real child with Ppid 10000001, started after root (2026-01-01T00:00:20.000Z)
+  // - Grandchild with Ppid 10000002 (child's Pid), started after child (2026-01-01T00:00:30.000Z)
+  // - Unrelated process with Ppid 10000001, started before root (2026-01-01T00:00:05.000Z) - this should be filtered out
+  const root = { Pid: 10000001, Ppid: 1, Started: '2026-01-01T00:00:10.000Z', Command: 'root' };
+  const child = { Pid: 10000002, Ppid: 10000001, Started: '2026-01-01T00:00:20.000Z', Command: 'child' };
+  const grandchild = { Pid: 10000003, Ppid: 10000002, Started: '2026-01-01T00:00:30.000Z', Command: 'grandchild' };
+  const unrelated = { Pid: 10000004, Ppid: 10000001, Started: '2026-01-01T00:00:05.000Z', Command: 'unrelated' };
+
+  const procs = [root, child, grandchild, unrelated];
+  const result = withDescendants(procs, [root]);
+
+  // Should return root, child, and grandchild (not the unrelated process that started before its parent)
+  const resultPids = result.map(p => p.Pid).sort();
+  assert.deepEqual(resultPids, [10000001, 10000002, 10000003]);
 });
