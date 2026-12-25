@@ -7,7 +7,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { git, put, removeTree, temp } from './lib/fixtures.ts';
 import * as gate from './lib/skill-gate.ts';
-import { captureDirectory, captureGit, checkCollisions, gitEnvironment, LIMITS, Refusal } from './lib/skill-snapshot.ts';
+import { inspectSnapshot } from './lib/skill-inspect.ts';
+import { captureDirectory, captureGit, checkCollisions, gitEnvironment, LIMITS, Refusal, safeRepositoryUrl } from './lib/skill-snapshot.ts';
 
 const script = resolve(dirname(fileURLToPath(import.meta.url)), 'skill-intake.ts');
 const SKILL = '---\nname: sample\ndescription: A sample.\n---\n# Sample\n\nRead [the reference](docs/reference.md).\n';
@@ -229,4 +230,86 @@ it('the command line refuses bad arguments with exit 2 and refusals with exit 1'
   assert.equal(missing.json.Code, 'NotFound');
   assert.deepEqual(cli(base, 'list').json, { State: 'Listed', Skills: [] });
   assert.equal(existsSync(join(base, 'home')), false);
+});
+
+const inspect = (files: Record<string, string>) => inspectSnapshot({
+  skillId: 'ext/sample', source: { kind: 'directory', path: 'x' }, executables: [], digest: '',
+  files: new Map(Object.entries({ 'SKILL.md': '# X\n', ...files }).map(([path, text]) => [path, Buffer.from(text)])),
+});
+const blocked = (files: Record<string, string>) => inspect(files).findings.filter(f => f.severity === 'Blocking').map(f => f.code);
+
+it('a candidate repository cannot redirect the capture or name a file for Git to read', base => {
+  const { root, commit } = repository(base, { 'SKILL.md': SKILL });
+  const bare = join(base, 'bare');
+  git(base, 'clone', '-q', '--bare', root, bare);
+  assert.equal(captureGit(bare, commit, '.').digest, captureGit(root, commit, '.').digest);
+  const broken = join(base, 'broken').replaceAll('\\', '/');
+  writeFileSync(broken, 'not a configuration [\n');
+  writeFileSync(join(root, '.git', 'config'), `${readFileSync(join(root, '.git', 'config'), 'utf8')}[include]\n\tpath = ${broken}\n`);
+  assert.equal(captureGit(root, commit, '.').snapshot.files.length, 1);
+  writeFileSync(join(root, '.git', 'objects', 'info', 'alternates'), '//unreachable.invalid/share\n');
+  refused('LinkRejected', () => captureGit(root, commit, '.'));
+  const pointer = folder(base, { '.git': 'gitdir: //unreachable.invalid/share\n' }, 'pointer');
+  refused('LinkRejected', () => captureGit(pointer, commit, '.'));
+});
+
+it('a remote address is kept only when nothing in it can be a credential', () => {
+  for (const url of [
+    'codecommit::https://user:FAKE@host.invalid/r', 'https:/user:FAKE@host.invalid/r', 'user:FAKE@host.invalid:r',
+    'https://user:part/FAKE@host.invalid/r', 'https://user:FAKE%40host.invalid/r', 'file://user:FAKE@host.invalid/r', 'x::FAKE',
+  ]) assert.doesNotMatch(String(safeRepositoryUrl(url)), /FAKE|user/, url);
+  assert.equal(safeRepositoryUrl('git@host.invalid:o/r.git'), 'git@host.invalid:o/r.git');
+  assert.equal(safeRepositoryUrl('https://user:FAKE@host.invalid/o/r?t=FAKE#FAKE'), 'https://host.invalid/o/r');
+});
+
+it('a Git tree holding one name twice is refused, not read in part', base => {
+  const { root } = repository(base, { 'SKILL.md': SKILL });
+  const one = tree(root, [['100644', 'one.md', blob(root, '1\n')]]), two = tree(root, [['100644', 'two.md', blob(root, '2\n')]]);
+  refused('PathCollision', () => captureGit(root, commitTree(root, tree(root, [['40000', 'd', one], ['40000', 'd', two]])), '.'));
+});
+
+it('hostile input is inspected in bounded time, and endless lists are cut and block', () => {
+  const started = performance.now();
+  for (const text of ['`'.repeat(200_000), '['.repeat(200_000), '](<'.repeat(70_000), `${'`a'.repeat(100_000)}\n`, `${'~~~\n'.repeat(50_000)}`, `[a]: ${'b'.repeat(200_000)} c`]) inspect({ 'a.md': text });
+  inspect({ 'requirements.txt': `${' #'.repeat(100_000)}\r.` });
+  inspect({ 'SKILL.md': `---\nallowed-tools: '${"'".repeat(200_001)}\n---\n` });
+  const urls = inspect({ 'a.md': Array.from({ length: 30_000 }, (_, i) => `https://example.invalid/${i}`).join('\n') });
+  assert.equal(urls.dependencies.length, 1000);
+  assert.ok(urls.findings.some(f => f.code === 'TooManyItems' && f.severity === 'Blocking'));
+  const tools = inspect({ 'SKILL.md': `---\nallowed-tools: [${'a,'.repeat(100_000)}a]\n---\n` });
+  assert.equal(tools.capabilities.requested.length, 1000);
+  assert.ok(performance.now() - started < 30_000); // clock-ok: the old patterns took minutes, so the bound has a wide margin and a timeout would name nothing
+});
+
+it('no spelling of a capability declaration is read past', () => {
+  for (const matter of [
+    '"allowed\\x2dtools": Bash', '? allowed-tools\n: Bash', '!!str allowed-tools: Bash', '&a allowed-tools: Bash',
+    'description: y\rallowed-tools: Bash', '"h\\u006foks": x', '<<: *other', '{allowed-tools: Bash}', 'a: "open\nallowed-tools: Bash"',
+    'description: |\n  text\nallowed-tools: Bash', 'metadata:\n  tools: Bash', '- allowed-tools: Bash',
+  ]) assert.notDeepEqual(blocked({ 'SKILL.md': `---\n${matter}\n---\n# X\n` }), [], matter);
+  assert.deepEqual(blocked({ 'SKILL.md': '---\nallowed-tools: Bash\n' }), ['MalformedFrontMatter', 'UnsupportedCapability']);
+  const plain = inspect({
+    'SKILL.md': '---\nname: x\ndescription: >\n  Use when: asked.\n\n  Always.\nmetadata:\n  version: "1.0"\n  tags: [a, b]\nsummary: a long line\n  continued here\n---\n# X\n',
+    'agents/openai.yaml': 'interface:\n  display_name: "X"\n  short_description: "Y: z"\n',
+  });
+  assert.deepEqual(plain.findings.filter(f => f.severity === 'Blocking'), []);
+  assert.equal(plain.frontMatter!.name, 'x');
+  const declared = inspect({ 'agents/openai.yaml': 'dependencies:\n  tools:\n    - type: "mcp"\n      value: "github"\n' });
+  assert.deepEqual(declared.findings.filter(f => f.severity === 'Blocking').map(f => f.code), ['UnsupportedCapability']);
+});
+
+it('a reference outside the skill is found however the link is written', () => {
+  for (const text of [
+    '[a\nb](../../out.md)', '[![b](https://example.invalid/b.svg)](../../out.md)', '[see [this]](../../out.md)', '[a\\]b](../../out.md)',
+    '[a](../../out.md\n"title")', '> [x]: ../../out.md', '- [x]: <../../out.md>', '[x]:\n  ../../out.md', '[a\nb]: ../../out.md', '[a\\\\]: ../../out.md',
+    '<a href="../../out.md">a</a>', "<img src='../../out.md'>", '\\`[a](../../out.md)\\`', '```a``` and [a](../../out.md) and ```b```',
+    '# a ` b\n[a](../../out.md) `', '| ` a | [a](../../out.md) | ` |', '<!--\n```\n-->\n[a](../../out.md)\n```\n', '> ```\n[a](../../out.md)\n```\n',
+  ]) assert.ok(blocked({ 'a.md': text }).includes('OutsideReference'), text);
+  assert.deepEqual(blocked({ 'a.md': '```md\n[a](../../out.md)\n```\n\nWrite `[a](../../out.md)`.\n\n[^1]: a footnote.\n' }), []);
+});
+
+it('a dependency list is recognised by what tools read it from', () => {
+  for (const path of ['dev-requirements.txt', 'requirements/base.txt', 'constraints.txt', 'environment.yml', 'pylock.toml', 'pylock.dev.toml', 'deno.json', 'jsr.json', 'pubspec.yaml']) {
+    assert.ok(blocked({ [path]: 'a\n' }).includes('DependencyManifest'), path);
+  }
 });

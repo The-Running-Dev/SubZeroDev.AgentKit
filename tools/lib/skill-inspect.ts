@@ -4,11 +4,14 @@ import { isUtf8 } from 'node:buffer';
 import { posix } from 'node:path';
 import { sha256 } from './skill-snapshot.ts';
 import type { Source } from './skill-snapshot.ts';
+import { linkTargets, readFrontMatter } from './skill-markdown.ts';
 
 export const POLICY_VERSION = 1;
 export const APPROVABLE_MODES = ['reference-only'] as const;
 export const APPROVABLE_CAPABILITIES = ['read-candidate'] as const;
 const PER_CODE_PER_FILE = 5;
+// Lists a candidate can grow without limit are cut here, and the report then blocks.
+const MAX_ITEMS = 1000;
 
 export type Severity = 'Informational' | 'Warning' | 'High' | 'Blocking';
 export type Certainty = 'verified' | 'inferred' | 'unknown';
@@ -31,7 +34,10 @@ export interface Report {
 const TEXT_EXTENSIONS = new Set(['.md', '.markdown', '.txt', '.json', '.yaml', '.yml', '.toml', '.csv']);
 const TEXT_NAMES = new Set(['license', 'copying', 'notice', 'readme', 'authors', 'changelog']);
 const SCRIPT_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.tsx', '.jsx', '.py', '.sh', '.bash', '.zsh', '.fish', '.ps1', '.psm1', '.psd1', '.bat', '.cmd', '.rb', '.pl', '.php', '.lua', '.go', '.rs', '.java', '.cs', '.swift', '.r', '.vbs', '.wsf']);
-const MANIFESTS = new Set(['package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', 'pnpm-lock.yaml', 'pyproject.toml', 'poetry.lock', 'pipfile', 'pipfile.lock', 'cargo.toml', 'cargo.lock', 'go.mod', 'go.sum', 'gemfile', 'gemfile.lock', 'composer.json', 'composer.lock']);
+const MANIFESTS = new Set(['package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', 'pnpm-lock.yaml', 'pyproject.toml', 'poetry.lock', 'pipfile', 'pipfile.lock', 'cargo.toml', 'cargo.lock', 'go.mod', 'go.sum', 'gemfile', 'gemfile.lock', 'composer.json', 'composer.lock',
+  'environment.yml', 'environment.yaml', 'deno.json', 'deno.jsonc', 'jsr.json', 'pubspec.yaml', 'package.yaml', 'chart.yaml', 'bower.json', 'vcpkg.json', 'conanfile.txt', 'galaxy.yml', 'mise.toml']);
+// pip reads any name, so a requirements list is told by its path.
+const isRequirements = (path: string) => /\.txt$/i.test(path) && /requirements|constraints/i.test(path);
 const HOST_FILES = new Set(['.mcp.json', 'mcp.json', 'plugin.json', 'marketplace.json', 'hooks.json', 'settings.json', 'settings.local.json', '.gitattributes', '.npmrc']);
 const HOST_DIRECTORIES = new Set(['.claude', '.claude-plugin', '.codex', '.github', '.githooks', 'hooks']);
 
@@ -66,30 +72,35 @@ function lineOf(starts: number[], index: number): number {
   return low + 1;
 }
 const excerpt = (text: string) => text.length > 120 ? `${text.slice(0, 117)}...` : text;
-/** Markdown with fenced blocks and code spans blanked, same length, so links inside them are not read as links. */
-function withoutCode(text: string): string {
-  const blank = (s: string) => s.replace(/[^\n]/g, ' ');
-  return text.replace(/^([ \t]*)(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^\1\2[`~]*[ \t]*$|(?![\s\S]))/gm, blank).replace(/`[^`\n]*`/g, blank);
-}
-
 export function inspectSnapshot(input: InspectionInput): Report {
   const { files } = input;
   const found: Omit<Finding, 'id'>[] = [];
-  const counts = new Map<string, number>();
+  const counts = new Map<string, { n: number; last: Omit<Finding, 'id'> | null }>();
   const add = (code: string, severity: Severity, certainty: Certainty, path: string, line: number | null, message: string, text?: string) => {
-    const key = `${code}\0${path}`, n = (counts.get(key) ?? 0) + 1;
-    counts.set(key, n);
+    const key = `${code}\0${path}`, count = counts.get(key) ?? { n: 0, last: null };
+    counts.set(key, count);
     // A blocker or High finding is never dropped silently: the last kept one says there are more.
-    if (n > PER_CODE_PER_FILE) {
-      const last = found.findLast(f => f.code === code && f.path === path)!;
-      if (!last.message.endsWith('(more in this file)')) last.message += ' (more in this file)';
+    if (++count.n > PER_CODE_PER_FILE) {
+      if (count.n === PER_CODE_PER_FILE + 1) count.last!.message += ' (more in this file)';
       return;
     }
-    found.push({ code, severity, certainty, path, line, message, ...(text === undefined ? {} : { excerpt: excerpt(text) }) });
+    count.last = { code, severity, certainty, path, line, message, ...(text === undefined ? {} : { excerpt: excerpt(text) }) };
+    found.push(count.last);
   };
   const requested: Report['capabilities']['requested'] = [], inferred: Capability[] = [];
   const dependencies: Dependency[] = [], unresolved = new Set<string>(), uninspected: string[] = [];
-  const infer = (name: string, path: string, line: number | null) => { if (!inferred.some(c => c.name === name && c.path === path)) inferred.push({ name, path, line }); };
+  const seen = new Set<string>(), full = new Set<string>();
+  const infer = (name: string, path: string, line: number | null) => {
+    const key = `infer\0${name}\0${path}`;
+    if (!seen.has(key)) { seen.add(key); inferred.push({ name, path, line }); }
+  };
+  const room = (list: string, size: number, path: string) => {
+    if (size < MAX_ITEMS) return true;
+    if (!full.has(list)) { full.add(list); add('TooManyItems', 'Blocking', 'verified', path, null, `More than ${MAX_ITEMS} ${list}; the rest are not listed.`); }
+    return false;
+  };
+  const depend = (item: Dependency) => { if (room('dependencies', dependencies.length, item.declaredIn)) dependencies.push(item); };
+  const unresolve = (path: string, what: string) => { if (!unresolved.has(what) && room('unresolved items', unresolved.size, path)) unresolved.add(what); };
   const directories = new Set<string>();
   for (const path of files.keys()) for (let dir = posix.dirname(path); dir !== '.'; dir = posix.dirname(dir)) directories.add(dir);
   let frontMatter: Record<string, string> | null = null;
@@ -99,7 +110,7 @@ export function inspectSnapshot(input: InspectionInput): Report {
     const name = posix.basename(path).toLowerCase(), extension = posix.extname(name);
     const segments = path.toLowerCase().split('/');
     const text = isUtf8(bytes) && !bytes.includes(0) ? bytes.toString('utf8') : null;
-    const manifest = MANIFESTS.has(name) || /^requirements.*\.txt$/.test(name);
+    const manifest = MANIFESTS.has(name) || /^pylock(\..*)?\.toml$/.test(name) || isRequirements(path);
     const hostFile = HOST_FILES.has(name) || /^\.env(\.|$)/.test(name) || segments.slice(0, -1).some(s => HOST_DIRECTORIES.has(s));
     const script = SCRIPT_EXTENSIONS.has(extension);
     const markdown = extension === '.md' || extension === '.markdown';
@@ -129,7 +140,7 @@ export function inspectSnapshot(input: InspectionInput): Report {
         const line = lineOf(starts, match.index);
         add(indicator.code, indicator.severity, 'inferred', path, line, indicator.message, match[0]);
         if (indicator.capability) infer(indicator.capability, path, line);
-        if (indicator.code === 'DownloadExecute') unresolved.add(`${path}:${line}: content fetched at run time was not inspected`);
+        if (indicator.code === 'DownloadExecute') unresolve(path, `${path}:${line}: content fetched at run time was not inspected`);
       }
     }
     for (const match of text.replace(/^\ufeff/, ' ').matchAll(HIDDEN)) {
@@ -139,46 +150,52 @@ export function inspectSnapshot(input: InspectionInput): Report {
     for (const match of text.matchAll(/\bhttps?:\/\/[^\s<>()"'`\]]+/gi)) {
       const line = lineOf(starts, match.index);
       add('ExternalReference', 'Informational', 'verified', path, line, 'Refers to content outside the snapshot.', match[0]);
-      if (!dependencies.some(d => d.relation === 'remote' && d.name === match[0] && d.declaredIn === path)) dependencies.push({ name: excerpt(match[0]), version: null, relation: 'remote', declaredIn: path, line, inspected: false });
+      const key = `remote\0${path}\0${match[0]}`;
+      if (!seen.has(key)) { seen.add(key); depend({ name: excerpt(match[0]), version: null, relation: 'remote', declaredIn: path, line, inspected: false }); }
     }
 
     // Requested capabilities: declarations in front matter or invocation metadata. All are refused.
-    let declarations = '';
-    let offset = 0;
+    let block: string[] | null = null;
+    let first = 1;
     if (markdown) {
-      const head = /^\ufeff?---[ \t]*\r?\n/.exec(text);
-      if (head) {
-        const close = /^(---|\.\.\.)[ \t]*\r?$/m.exec(text.slice(head[0].length));
-        if (!close) add('MalformedFrontMatter', 'Blocking', 'verified', path, 1, 'Front matter is not closed.');
-        declarations = close ? text.slice(head[0].length, head[0].length + close.index) : text.slice(head[0].length);
-        offset = head[0].length;
-        if (path === 'SKILL.md') {
-          frontMatter = {};
-          for (const line of declarations.split(/\r?\n/)) { const pair = /^([\w-]+):[ \t]*(.*)$/.exec(line); if (pair) frontMatter[pair[1]] = excerpt(pair[2]); }
-        }
+      const lines = text.replace(/^\ufeff/, '').split('\n');
+      if (lines[0].startsWith('---')) {
+        const close = lines.findIndex((l, i) => i > 0 && /^---[ \t]*\r?$/.test(l));
+        if (!/^---[ \t]*\r?$/.test(lines[0]) || close < 0) add('MalformedFrontMatter', 'Blocking', 'verified', path, 1, 'Front matter is not delimited by --- lines.');
+        block = lines.slice(1, close < 0 ? undefined : close);
+        first = 2;
       }
-    } else if (segments.at(-2) === 'agents' && /\.ya?ml$/.test(name)) declarations = text;
-    for (const match of declarations.matchAll(/(?<=^|[{,\n])[ \t-]*["']?(allowed[-_]?tools|tools|permissions|hooks|mcp[-_]?servers)["']?[ \t]*:[ \t]*([^\n]*(?:\n[ \t]+[^\n]*)*)/gi)) {
-      const key = match[1].toLowerCase().replace(/[-_]/g, ''), line = lineOf(starts, offset + match.index);
-      const values = key === 'hooks' ? ['hook-registration'] : key === 'mcpservers' ? ['mcp-access'] : key === 'permissions' ? ['permissions']
-        : match[2].split(/[,\n[\]{}]/).map(v => v.replace(/^[\s\-"']+|["'\s]+$/g, '')).filter(Boolean).map(v => `tool:${excerpt(v)}`);
-      for (const value of values.length ? values : ['tool:unspecified']) requested.push({ name: value, path, line, decision: 'Denied' });
-      add('UnsupportedCapability', 'Blocking', 'verified', path, line, `Asks for '${match[1]}'; only read-candidate can be granted.`);
+    } else if (segments.at(-2) === 'agents' && /\.ya?ml$/.test(name)) {
+      block = text.replace(/^\ufeff/, '').split('\n');
+      if (/^---[ \t]*\r?$/.test(block[0])) { block.shift(); first = 2; }
+    }
+    if (block) {
+      const matter = readFrontMatter(block);
+      if (matter.malformed !== null) add('MalformedFrontMatter', 'Blocking', 'verified', path, first + matter.malformed, 'Front matter is not in the plain form the gate reads.');
+      if (markdown && path === 'SKILL.md') frontMatter = Object.fromEntries(matter.top.map(([key, value]) => [key, excerpt(value)]));
+      for (const declaration of matter.declarations) {
+        const key = declaration.key.toLowerCase().replace(/[-_]/g, ''), line = first + declaration.line;
+        const values = key === 'hooks' ? ['hook-registration'] : key === 'mcpservers' ? ['mcp-access'] : key === 'permissions' ? ['permissions']
+          : declaration.values.map(v => `tool:${excerpt(v)}`);
+        for (const value of values.length ? values : ['tool:unspecified']) {
+          if (room('requested capabilities', requested.length, path)) requested.push({ name: value, path, line, decision: 'Denied' });
+        }
+        add('UnsupportedCapability', 'Blocking', 'verified', path, line, `Asks for '${declaration.key}'; only read-candidate can be granted.`);
+      }
     }
 
     if (markdown) {
-      const prose = withoutCode(text);
-      for (const match of prose.matchAll(/!?\[[^\]\n]*\]\(\s*<?([^)\s>]+)>?[^)\n]*\)|^[ \t]*\[[^\]\n]+\]:[ \t]*<?([^\s>]+)/gm)) {
-        const target = match[1] ?? match[2], line = lineOf(starts, match.index);
-        if (target.startsWith('#') || /^(https?|mailto):/i.test(target)) continue;
-        let file = target.replace(/[#?].*$/, '');
+      for (const { target, index } of linkTargets(text)) {
+        const line = lineOf(starts, index);
+        if (!target || target.startsWith('#') || /^(https?|mailto):/i.test(target)) continue;
+        let file = target.replace(/[#?][^]*$/, '');
         try { file = decodeURIComponent(file); } catch { /* Kept as written. */ }
         const joined = posix.join(posix.dirname(path), file).replace(/\/$/, '');
         if (/^([a-z][a-z0-9+.-]*:|\/)/i.test(file) || file.includes('\\') || joined === '..' || joined.startsWith('../')) {
           add('OutsideReference', 'Blocking', 'verified', path, line, 'Refers to a file outside the skill.', target);
         } else if (joined !== '.' && !files.has(joined) && !directories.has(joined)) {
           add('MissingReference', 'Blocking', 'verified', path, line, 'Refers to a file the snapshot does not hold.', target);
-          unresolved.add(`${joined}: referenced by ${path} and not supplied`);
+          unresolve(path, `${excerpt(joined)}: referenced by ${path} and not supplied`);
         }
       }
       for (const match of text.matchAll(/^[ \t]*(```|~~~)[ \t]*(sh|bash|zsh|shell|console|powershell|pwsh|ps1|cmd|bat)\b/gim)) {
@@ -191,12 +208,12 @@ export function inspectSnapshot(input: InspectionInput): Report {
     if (manifest) {
       add('DependencyManifest', 'Blocking', 'verified', path, null, 'Needs dependencies the gate does not install or activate.');
       infer('install-dependencies', path, null);
-      readManifest(path, name, text, dependencies, unresolved, (line, message) => add('InstallHook', 'High', 'verified', path, line, message));
+      readManifest(path, name, text, depend, what => unresolve(path, what), (line, message) => add('InstallHook', 'High', 'verified', path, line, message));
     }
   }
 
   if (!files.has('SKILL.md')) add('NoSkillFile', 'Blocking', 'verified', 'SKILL.md', null, 'There is no SKILL.md at the root.');
-  for (const item of dependencies) if (item.relation !== 'remote') unresolved.add(`${item.name}${item.version ? `@${item.version}` : ''}: source not supplied (${item.declaredIn})`);
+  for (const item of dependencies) if (item.relation !== 'remote') unresolve(item.declaredIn, `${item.name}${item.version ? `@${item.version}` : ''}: source not supplied (${item.declaredIn})`);
 
   found.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : (a.line ?? 0) - (b.line ?? 0) || (a.code < b.code ? -1 : a.code > b.code ? 1 : 0));
   const findings = found.map((f, i) => ({ id: `F${i + 1}`, ...f }));
@@ -218,21 +235,21 @@ export function inspectSnapshot(input: InspectionInput): Report {
   };
 }
 
-function readManifest(path: string, name: string, text: string, dependencies: Dependency[], unresolved: Set<string>, hook: (line: number | null, message: string) => void): void {
+function readManifest(path: string, name: string, text: string, depend: (item: Dependency) => void, unresolve: (what: string) => void, hook: (line: number | null, message: string) => void): void {
   const declare = (dep: string, version: unknown, relation: Dependency['relation'], line: number | null) =>
-    dependencies.push({ name: excerpt(dep), version: typeof version === 'string' ? excerpt(version) : null, relation, declaredIn: path, line, inspected: false });
-  if (/^requirements.*\.txt$/.test(name)) {
+    depend({ name: excerpt(dep), version: typeof version === 'string' ? excerpt(version) : null, relation, declaredIn: path, line, inspected: false });
+  if (isRequirements(path)) {
     text.split(/\r?\n/).forEach((raw, i) => {
-      const line = raw.replace(/(^|\s)#.*$/, '').trim();
+      const line = raw.replace(/(^|\s)#[^]*$/, '').trim();
       const match = /^([A-Za-z0-9][\w.-]*)(.*)$/.exec(line);
       if (match) declare(match[1], match[2].trim() || null, 'direct', i + 1);
-      else if (line) unresolved.add(`${path}:${i + 1}: requirement not parsed`);
+      else if (line) unresolve(`${path}:${i + 1}: requirement not parsed`);
     });
     return;
   }
-  if (!['package.json', 'package-lock.json', 'npm-shrinkwrap.json'].includes(name)) { unresolved.add(`${path}: dependency closure not parsed`); return; }
+  if (!['package.json', 'package-lock.json', 'npm-shrinkwrap.json'].includes(name)) { unresolve(`${path}: dependency closure not parsed`); return; }
   let data: Record<string, any>;
-  try { data = JSON.parse(text.replace(/^\ufeff/, '')); } catch { unresolved.add(`${path}: not valid JSON`); return; }
+  try { data = JSON.parse(text.replace(/^\ufeff/, '')); } catch { unresolve(`${path}: not valid JSON`); return; }
   if (name === 'package.json') {
     for (const key of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
       for (const [dep, version] of Object.entries(data?.[key] ?? {})) declare(dep, version, 'direct', null);

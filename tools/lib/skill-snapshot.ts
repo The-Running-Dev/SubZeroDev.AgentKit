@@ -3,9 +3,11 @@
 import { isUtf8 } from 'node:buffer';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { resolveExecutable } from './executable.ts';
+import { removePath } from './held-files.ts';
 
 export const LIMITS = { Files: 256, FileBytes: 1024 * 1024, TotalBytes: 10 * 1024 * 1024, Depth: 16, PathLength: 400, Directories: 512 } as const;
 export const FINGERPRINT_VERSION = 1;
@@ -121,6 +123,8 @@ export function verifySnapshot(snapshot: unknown, digest: string): Map<string, B
 }
 
 // --- Git: objects only. No checkout, hooks, filters, transport or replacement objects. ---
+// Git never runs inside the candidate: its configuration and redirections could name another host.
+// It runs in an empty directory of ours that borrows only the candidate's object files.
 
 /** A built environment: no user or system configuration and nothing of the caller's credentials. */
 export function gitEnvironment(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
@@ -133,21 +137,65 @@ export function gitEnvironment(env: NodeJS.ProcessEnv = process.env): Record<str
 }
 const HARDENING = ['-c', 'protocol.allow=never', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false'];
 
-function git(repository: string, args: string[], input?: string) {
+interface Store { directory: string; objects: string }
+
+function git(store: Store, args: string[], input?: string) {
   const executable = resolveExecutable('git');
-  const result = spawnSync(executable.command, [...executable.args, '-C', repository, ...HARDENING, ...args], {
-    env: gitEnvironment(), input, maxBuffer: 2 * LIMITS.TotalBytes + 8 * 1024 * 1024, windowsHide: true, timeout: 60_000,
+  const result = spawnSync(executable.command, [...executable.args, `--git-dir=${store.directory}`, ...HARDENING, ...args], {
+    cwd: store.directory, env: { ...gitEnvironment(), GIT_OBJECT_DIRECTORY: store.objects },
+    input, maxBuffer: 2 * LIMITS.TotalBytes + 8 * 1024 * 1024, windowsHide: true, timeout: 60_000,
   });
   if (result.error) refuse('Unreadable', `git could not be run: ${result.error.message}`);
   return result;
 }
 
+const statIfPresent = (path: string) => {
+  try { return lstatSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
+};
+
+/** The candidate's object files and configuration file. Anything that redirects elsewhere is refused. */
+function locateStore(repository: string): { objects: string; config: string } {
+  const dot = join(repository, '.git');
+  const gitDirectory = statIfPresent(dot) ? dot : repository;
+  const objects = join(gitDirectory, 'objects');
+  for (const path of [gitDirectory, objects]) {
+    const found = statIfPresent(path);
+    if (!found) refuse('NotFound', `No Git object store at ${path}. Give the repository that holds the objects.`);
+    if (!found!.isDirectory()) refuse('LinkRejected', `Redirected Git directory: ${path}. Give the repository that holds the objects.`);
+  }
+  const walk = (directory: string) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) refuse('LinkRejected', `Link in the object store: ${join(directory, entry.name)}`);
+      if (entry.isDirectory()) walk(join(directory, entry.name));
+    }
+  };
+  walk(objects);
+  for (const path of [join(gitDirectory, 'commondir'), join(objects, 'info', 'alternates'), join(objects, 'info', 'http-alternates')]) {
+    if (statIfPresent(path)) refuse('LinkRejected', `Borrows another object store: ${path}`);
+  }
+  const config = join(gitDirectory, 'config');
+  if (statIfPresent(config) && !statIfPresent(config)!.isFile()) refuse('LinkRejected', `Not a regular file: ${config}`);
+  return { objects, config };
+}
+
+/** An empty Git directory of ours, so no candidate configuration applies to any Git process. */
+function emptyGitDirectory(idLength: number): string {
+  const directory = mkdtempSync(join(tmpdir(), 'skill-intake-git-'));
+  mkdirSync(join(directory, 'objects'));
+  mkdirSync(join(directory, 'refs'));
+  writeFileSync(join(directory, 'HEAD'), 'ref: refs/heads/main\n');
+  writeFileSync(join(directory, 'config'), idLength === 64
+    ? '[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectformat = sha256\n'
+    : '[core]\n\trepositoryformatversion = 0\n\tbare = true\n');
+  return directory;
+}
+
 interface GitObject { type: string; bytes: Buffer }
 /** Reads objects and checks each one hashes to the name asked for, so the commit id pins the bytes. */
-function readObjects(repository: string, ids: string[], limit: number): GitObject[] {
+function readObjects(store: Store, ids: string[], limit: number): GitObject[] {
   if (!ids.length) return [];
   const batch = (mode: string) => {
-    const result = git(repository, ['cat-file', mode], ids.map(id => `${id}\n`).join(''));
+    const result = git(store, ['cat-file', mode], ids.map(id => `${id}\n`).join(''));
     if (result.status !== 0) refuse('Unreadable', `git cat-file failed: ${result.stderr.toString('utf8').trim()}`);
     return result.stdout;
   };
@@ -179,37 +227,65 @@ function readObjects(repository: string, ids: string[], limit: number): GitObjec
 interface TreeEntry { mode: string; name: string; id: string }
 function parseTree(bytes: Buffer, idBytes: number): TreeEntry[] {
   const entries: TreeEntry[] = [];
+  // A repeated name would let one directory hide another behind the same path.
+  const names = new Set<string>();
   for (let at = 0; at < bytes.length;) {
     const space = bytes.indexOf(32, at), nul = bytes.indexOf(0, space + 1);
     if (space < 0 || nul < 0 || nul + 1 + idBytes > bytes.length) refuse('Unreadable', 'Malformed Git tree.');
     const raw = bytes.subarray(space + 1, nul);
     if (!isUtf8(raw)) refuse('UnsafePath', 'A file name is not UTF-8.');
-    entries.push({ mode: bytes.subarray(at, space).toString('latin1'), name: raw.toString('utf8'), id: bytes.subarray(nul + 1, nul + 1 + idBytes).toString('hex') });
+    const name = raw.toString('utf8');
+    if (names.has(name)) refuse('PathCollision', `A Git tree holds one name twice: ${JSON.stringify(name)}`);
+    names.add(name);
+    entries.push({ mode: bytes.subarray(at, space).toString('latin1'), name, id: bytes.subarray(nul + 1, nul + 1 + idBytes).toString('hex') });
     at = nul + 1 + idBytes;
   }
   return entries;
 }
 
-/** The origin URL local configuration claims, without credentials. A claim, not proof. */
-function claimedRepository(repository: string): string | null {
-  const result = git(repository, ['config', '--local', '--get', 'remote.origin.url']);
-  const url = result.status === 0 ? result.stdout.toString('utf8').trim() : '';
-  if (!url) return null;
-  return /^[a-z][a-z0-9+.-]*:\/\//i.test(url) ? url.replace(/^([^/]*\/\/)[^/]*@/, '$1').replace(/[?#].*$/, '') : url;
+/** A remote address with nothing that could be a credential, or null. Only forms understood whole are kept. */
+export function safeRepositoryUrl(url: string): string | null {
+  if (/[\s\\\p{Cc}\p{Cf}]/u.test(url)) return null;
+  if (/^git@[A-Za-z0-9.-]+:[A-Za-z0-9._~/-]+$/.test(url)) return url;
+  let parsed: URL;
+  try { parsed = new URL(url); } catch { return null; }
+  // An '@' left in the path means the address did not split where it was meant to.
+  if (!['http:', 'https:', 'ssh:', 'git:'].includes(parsed.protocol) || !parsed.host || /@|%40/i.test(parsed.pathname)) return null;
+  return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+}
+
+/** The origin URL the candidate's configuration claims. A claim, not proof; included files are not read. */
+function claimedRepository(store: Store, config: string): string | null {
+  if (!statIfPresent(config)) return null;
+  const result = git(store, ['config', '--file', config, '--no-includes', '--get', 'remote.origin.url']);
+  return result.status === 0 ? safeRepositoryUrl(result.stdout.toString('utf8').trim()) : null;
 }
 
 export function captureGit(repository: string, commit: string, path: string): Capture {
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) refuse('NotACommit', '--commit takes a full commit id in lowercase hex.');
-  const root = resolve(repository);
   const relative = path === '.' ? '' : path.replace(/\/$/, '');
   if (relative) checkRelativePath(relative);
+  let directory: string | undefined;
+  try {
+    const { objects, config } = locateStore(resolve(repository));
+    directory = emptyGitDirectory(commit.length);
+    return readCommit({ directory, objects }, config, commit, relative);
+  } catch (error) {
+    if (error instanceof Refusal) throw error;
+    return refuse('Unreadable', (error as Error).message);
+  } finally {
+    if (directory) removePath(directory, { Recursive: true, Force: true });
+  }
+}
+
+function readCommit(store: Store, config: string, commit: string, relative: string): Capture {
   const idBytes = commit.length / 2;
-  const [head] = readObjects(root, [commit], LIMITS.FileBytes);
+  const [head] = readObjects(store, [commit], LIMITS.FileBytes);
   if (head.type !== 'commit') refuse('NotACommit', `${commit} is a ${head.type}, not a commit.`);
   const top = /^tree ([0-9a-f]+)\n/.exec(head.bytes.toString('latin1'));
   if (!top) refuse('Unreadable', 'Malformed commit.');
   let treeId = top![1];
-  const readTree = (ids: string[]) => readObjects(root, ids, LIMITS.FileBytes).map(object => {
+  const readTree = (ids: string[]) => readObjects(store, ids, LIMITS.FileBytes).map(object => {
     if (object.type !== 'tree') refuse('Unreadable', 'Expected a Git tree.');
     return parseTree(object.bytes, idBytes);
   });
@@ -243,12 +319,12 @@ export function captureGit(repository: string, commit: string, path: string): Ca
     if (blobs.length > LIMITS.Files) refuse('LimitExceeded', `More than ${LIMITS.Files} files.`);
     level = next;
   }
-  const objects = readObjects(root, blobs.map(b => b.id), LIMITS.FileBytes);
+  const objects = readObjects(store, blobs.map(b => b.id), LIMITS.FileBytes);
   const entries = blobs.map((blob, i) => {
     if (objects[i].type !== 'blob') refuse('Unreadable', `Expected a file: ${blob.path}`);
     return { path: blob.path, bytes: objects[i].bytes, executable: blob.executable };
   });
-  return assemble({ kind: 'git', repository: claimedRepository(root), commit, path: relative || '.' }, entries);
+  return assemble({ kind: 'git', repository: claimedRepository(store, config), commit, path: relative || '.' }, entries);
 }
 
 // --- Directory: a fresh copy of regular files, never through a link. ---
