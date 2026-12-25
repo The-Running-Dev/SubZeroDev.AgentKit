@@ -1393,3 +1393,58 @@ or replaces it, and only the assignment that holds the identifier clears it.
   Claude Code reports, but no long conversation has been tried.
 - Whether the user's gateway answers `POST /v1/messages` for its local routes. The live trial, or
   the engine's qualification, settles it.
+
+## Round 2026-12-25 — Skill Intake: third-party skills are inspected before anything uses them
+
+The brief is the user's handoff of 2026-12-23. Inspection produces evidence, approval grants a
+bounded scope, and neither is a sandbox.
+
+### Data model
+
+One data file per snapshot holds the inventory and the bytes, so no name a candidate chose is ever
+created on disk and no host loader can find a `SKILL.md`. Candidate, report, review, receipt,
+revocation and active pointer are small JSON files; `design/20-contract.md` § *Round 2026-12-25*
+has them.
+
+### Module boundaries
+
+`lib/skill-snapshot.ts` captures and fingerprints. `lib/skill-inspect.ts` turns a snapshot into a
+report and is a pure function. `lib/skill-gate.ts` owns the state folder. `skill-intake.ts` is the
+command line and the only place that prompts.
+
+### Control flow
+
+stage → inspect → review → approve → activate → read. Each step re-reads the stored bytes and
+derives the report again, so a stored report is never trusted on its own. Git input is read with
+`rev-parse`, `cat-file` and `ls-tree` in a built environment with no user or system configuration,
+no transport and no replacement objects.
+
+### Failure modes
+
+Capture fails whole. Publication is a temporary file and a rename. A lock left by a dead process is
+removed by the operator, never by the kit.
+
+### Concurrency and ordering
+
+One lock per skill covers approve, activate and revoke. Readers take none: they verify the bytes
+they return.
+
+### Alternatives considered
+
+- **Restore the companion narrowing-only validator of issue #408.** Rejected: it checked
+  authorization wording in companion files, which no longer exist; it never controlled third-party
+  skills. Its principle stays: outside content cannot widen authority.
+- **Store snapshots as file trees.** Rejected: path, case and link hazards on write and on every
+  later read, for no gain.
+- **A `--yes` or a confirmation variable for automation.** Rejected: an agent could approve.
+- **An AI review step.** Rejected for now: it needs its own containment, and a clean result would
+  change nothing the gate does.
+- **Sandboxed execution of skill scripts.** Deferred: nothing in the kit can restrict network,
+  files and credentials on all three systems.
+- **Detect alternate data streams.** Not done: Node cannot list them. Only the main stream is
+  captured, so their content never enters a snapshot.
+
+### Open questions
+
+- Whether real skills declare tool lists often enough that refusing every tool request is too
+  strict. Use will show it.

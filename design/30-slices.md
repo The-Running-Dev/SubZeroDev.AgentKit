@@ -1072,6 +1072,62 @@ Acceptance:
   - S65.5 Each fault the trial finds in the kit has a regression test against the stand-in.
 Out of scope: judging the model; switching an engine on; watching outbound connections.
 
+## S66 — A third-party skill can be quarantined and inspected
+
+Status: todo
+Delivers: A user captures a skill from a local Git object store or a directory and gets a
+deterministic report of what is in it, without anything from it running.
+Touches: `tools/skill-intake.ts`, `tools/lib/skill-snapshot.ts`, `tools/lib/skill-inspect.ts`.
+Depends on: none
+Acceptance:
+  - S66.1 Both inputs give the same fingerprint for the same bytes; Git input is read as objects only,
+    with no checkout, hook, filter, fetch or replacement object.
+  - S66.2 Unsafe paths, links, hardlinks, collisions, submodules, LFS pointers, missing objects and
+    exceeded limits are refused, and nothing is stored.
+  - S66.3 The report lists files, dependencies, requested and inferred capabilities, findings with
+    file and line, completeness, limitations and eligibility; binary, script, hook, manifest,
+    unsupported-capability and missing-reference findings are blockers.
+  - S66.4 Injection, fabricated-approval and download-and-run text in a candidate is reported and has
+    no other effect.
+  - S66.5 Control and direction characters from a candidate reach the terminal only escaped.
+Out of scope: review, approval, activation, retrieval.
+
+## S67 — An inspected skill can be approved, activated, verified and revoked
+
+Status: todo
+Delivers: A user records a review, approves one exact snapshot at a terminal, activates it as
+reference material, reads it back verified, and can revoke it.
+Touches: `tools/lib/skill-gate.ts`, `tools/skill-intake.ts`.
+Depends on: S66
+Acceptance:
+  - S67.1 Approval needs a current review, no blocker and typed confirmation at a terminal; without
+    a terminal nothing is written, and no flag or variable stands in for one.
+  - S67.2 A changed snapshot, report, review, scope or policy version refuses activation and reading.
+  - S67.3 Only mode `reference-only` with capability `read-candidate` is accepted; anything else is refused.
+  - S67.4 A failed or interrupted activation keeps the previous one; a lock or a foreign file at the
+    destination is left as it is and the command fails.
+  - S67.5 A revoked snapshot cannot be approved, activated or read, in this process or a later one.
+  - S67.6 `read` returns only bytes it has verified in the same read, labelled untrusted.
+Out of scope: running anything; native host registration; comparing revisions.
+
+## S68 — An update is compared, and the policy says so
+
+Status: todo
+Delivers: A user sees what a new revision changes before approving it again, and every agent in a
+kit repository reads the third-party skill rule.
+Touches: `tools/lib/skill-gate.ts`, `AGENTS.shared.md`, `INSTALL.md`, `README.md`, `docs/skill-security.md`.
+Depends on: S67
+Acceptance:
+  - S68.1 `diff` shows added, changed and removed files and changes in dependencies, capabilities,
+    provenance, revision and policy version, and writes nothing.
+  - S68.2 A new upstream commit or a moved tag changes nothing approved or active until a new approval
+    and activation.
+  - S68.3 `AGENTS.shared.md` and `INSTALL.md` carry the third-party rule and the scope exclusion.
+  - S68.4 `docs/skill-security.md` states the commands and the limits, including that a terminal does
+    not identify a human and that there is no sandbox.
+  - S68.5 The installer and the kit's own update path leave the skill-intake state unchanged.
+Out of scope: an isolated runtime; AI-assisted review; fetching remote sources.
+
 ## Landed
 
 | Slice | Name | Issue | Criteria | Body complete at |
