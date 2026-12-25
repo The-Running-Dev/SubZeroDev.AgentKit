@@ -40,7 +40,7 @@ export const digestOf = (value: unknown) => sha256(canonicalJson(value));
 
 const DEVICE = /^(con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])$/i;
 // Characters no supported file system takes safely, and invisible ones that would mislead a review.
-const UNSAFE = /[\u0000-\u001f\u007f-\u009f\\:<>"|?*\ufffd\p{Cf}]/u;
+const UNSAFE = /[\u0000-\u001f\u007f-\u009f\\:<>"|?*\ufffd\u2028\u2029\p{Cf}\p{Default_Ignorable_Code_Point}]/u;
 
 export function checkRelativePath(path: string): void {
   const bad = (why: string) => refuse('UnsafePath', `${why}: ${JSON.stringify(path)}`);

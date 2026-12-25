@@ -21,7 +21,7 @@ export const COMMANDS: Record<string, (keyof typeof options)[]> = {
 class Usage extends Error {}
 
 /** JSON with every control, direction and invisible character escaped, so candidate text cannot drive a terminal. */
-export const safeJson = (value: unknown) => JSON.stringify(value).replace(/[\u007f-\u009f\u2028\u2029]|\p{Cf}/gu,
+export const safeJson = (value: unknown) => JSON.stringify(value).replace(/[\u007f-\u009f\u2028\u2029]|[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu,
   found => [...Array(found.length).keys()].map(i => `\\u${found.charCodeAt(i).toString(16).padStart(4, '0')}`).join(''));
 
 function parse(args: string[]): { command: string; values: Values } {

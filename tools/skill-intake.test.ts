@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { git, put, removeTree, temp } from './lib/fixtures.ts';
 import * as gate from './lib/skill-gate.ts';
+import { safeJson } from './skill-intake.ts';
 import { inspectSnapshot } from './lib/skill-inspect.ts';
 import { captureDirectory, captureGit, checkCollisions, gitEnvironment, LIMITS, Refusal, safeRepositoryUrl } from './lib/skill-snapshot.ts';
 
@@ -312,4 +313,33 @@ it('a dependency list is recognised by what tools read it from', () => {
   for (const path of ['dev-requirements.txt', 'requirements/base.txt', 'constraints.txt', 'environment.yml', 'pylock.toml', 'pylock.dev.toml', 'deno.json', 'jsr.json', 'pubspec.yaml']) {
     assert.ok(blocked({ [path]: 'a\n' }).includes('DependencyManifest'), path);
   }
+});
+
+it('files that steer a host or a developer tool are host configuration', () => {
+  for (const path of ['CLAUDE.md', 'AGENTS.md', '.vscode/tasks.json', 'gemini-extension.json', 'agents/a.toml', '.pre-commit-config.yaml', 'lefthook.yml', '.cursor/rules.md', '.husky/pre-commit']) {
+    assert.ok(blocked({ [path]: 'a\n' }).includes('HostConfiguration'), path);
+  }
+});
+
+it('staging the same bytes with an executable file takes the stricter record', base => {
+  const home = join(base, 'home');
+  const first = gate.stage(home, 'ext/sample', captureDirectory(folder(base, VALID)));
+  gate.inspect(home, 'ext/sample', first.Digest);
+  const { root } = repository(base, VALID);
+  git(root, 'update-index', '--chmod=+x', 'docs/reference.md');
+  git(root, 'commit', '-qm', 'executable');
+  const again = gate.stage(home, 'ext/sample', captureGit(root, git(root, 'rev-parse', 'HEAD'), '.'));
+  assert.deepEqual([again.Digest, again.AlreadyStaged, again.Source.kind], [first.Digest, true, 'git']);
+  assert.deepEqual(gate.list(home).map(s => s.State), ['Staged']);
+  assert.deepEqual(codes(gate.inspect(home, 'ext/sample', first.Digest), 'Blocking'), ['ExecutableBit']);
+  assert.equal(gate.stage(home, 'ext/sample', captureDirectory(join(base, 'candidate'))).Source.kind, 'git');
+});
+
+it('invisible characters are reported and printed only escaped', base => {
+  for (const hidden of ['\ufe0f', '\u{e0101}', '\u3164', '\u034f', '\u061c', '\u180e', '\u206a', '\u2028', '\ufff9']) {
+    assert.ok(inspect({ 'a.md': `a${hidden}b\n` }).findings.some(f => f.code === 'HiddenCharacters'), hidden.codePointAt(0)!.toString(16));
+    assert.doesNotMatch(safeJson(`a${hidden}b`), /[\p{Default_Ignorable_Code_Point}\p{Cf}\u2028]/u);
+  }
+  assert.ok(!inspect({ 'a.md': 'Done \u2764\ufe0f\n' }).findings.some(f => f.code === 'HiddenCharacters'));
+  refused('UnsafePath', () => captureGit(base, 'a'.repeat(40), 'a\u3164b'));
 });

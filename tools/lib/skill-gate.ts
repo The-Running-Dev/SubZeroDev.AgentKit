@@ -55,16 +55,21 @@ export function loadCandidate(home: string, skillId: string, digest: string): { 
   return { source: record.source, executables: record.executables, snapshot: record.snapshot, files: verifySnapshot(record.snapshot, digest) };
 }
 
-/** Stores a capture. The same bytes staged again keep the first record, so an approval still holds. */
+/**
+ * Stores a capture. The same bytes staged again keep the first record, so an approval still holds, unless this capture marks
+ * a file executable that the record does not: then the record takes the new source and the report is derived again.
+ */
 export function stage(home: string, skillId: string, capture: Capture) {
   const path = candidatePath(home, skillId, capture.digest);
   const result = { SkillId: skillId, Digest: capture.digest, Files: capture.snapshot.files.length };
-  if (stat(path)) return { State: 'Staged', ...result, AlreadyStaged: true, Source: loadCandidate(home, skillId, capture.digest).source };
+  const stored = stat(path) ? loadCandidate(home, skillId, capture.digest) : undefined;
+  if (stored && capture.executables.every(file => stored.executables.includes(file))) return { State: 'Staged', ...result, AlreadyStaged: true, Source: stored.source };
+  if (stored) removePath(reportPath(home, skillId, capture.digest), { Force: true });
   writeRecord(path, {
     schemaVersion: 1, kind: 'agentkit-skill-candidate', skillId, snapshotDigest: capture.digest,
-    source: capture.source, executables: capture.executables, snapshot: capture.snapshot,
+    source: capture.source, executables: [...new Set([...stored?.executables ?? [], ...capture.executables])].sort(), snapshot: capture.snapshot,
   });
-  return { State: 'Staged', ...result, AlreadyStaged: false, Source: capture.source };
+  return { State: 'Staged', ...result, AlreadyStaged: Boolean(stored), Source: capture.source };
 }
 
 export function buildReport(home: string, skillId: string, digest: string): Report {

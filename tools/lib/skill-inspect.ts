@@ -38,8 +38,11 @@ const MANIFESTS = new Set(['package.json', 'package-lock.json', 'npm-shrinkwrap.
   'environment.yml', 'environment.yaml', 'deno.json', 'deno.jsonc', 'jsr.json', 'pubspec.yaml', 'package.yaml', 'chart.yaml', 'bower.json', 'vcpkg.json', 'conanfile.txt', 'galaxy.yml', 'mise.toml']);
 // pip reads any name, so a requirements list is told by its path.
 const isRequirements = (path: string) => /\.txt$/i.test(path) && /requirements|constraints/i.test(path);
-const HOST_FILES = new Set(['.mcp.json', 'mcp.json', 'plugin.json', 'marketplace.json', 'hooks.json', 'settings.json', 'settings.local.json', '.gitattributes', '.npmrc']);
-const HOST_DIRECTORIES = new Set(['.claude', '.claude-plugin', '.codex', '.github', '.githooks', 'hooks']);
+const HOST_FILES = new Set(['.mcp.json', 'mcp.json', 'plugin.json', 'marketplace.json', 'hooks.json', 'settings.json', 'settings.local.json', '.gitattributes', '.npmrc',
+  'claude.md', 'agents.md', 'agents.shared.md', 'gemini.md', 'gemini-extension.json', 'copilot-instructions.md', '.cursorrules', '.windsurfrules',
+  '.pre-commit-config.yaml', 'lefthook.yml', 'lefthook.yaml', '.lefthook.yml', 'devcontainer.json']);
+const HOST_DIRECTORIES = new Set(['.claude', '.claude-plugin', '.codex', '.github', '.githooks', 'hooks',
+  '.vscode', '.cursor', '.gemini', '.devcontainer', '.husky']);
 
 interface Indicator { code: string; severity: Severity; message: string; pattern: RegExp; capability?: string }
 const high = (code: string, message: string, pattern: RegExp, capability?: string): Indicator => ({ code, severity: 'High', message, pattern, capability });
@@ -63,7 +66,8 @@ const INDICATORS: Indicator[] = [
   high('Publish', 'Pushes, opens a pull request or deploys.', /\bgit\s+push\b|\bgh\s+pr\s+(create|merge)\b|\bdeploy\b.{0,30}\b(production|prod)\b/gi, 'publish'),
   high('McpAccess', 'Asks to use a connector or MCP server.', /\b(use|call|invoke|query)\b.{0,40}\b(mcp|connector)\b/gi, 'mcp-access'),
 ];
-const HIDDEN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu;
+// The emoji presentation selector after a pictograph is ordinary text.
+const HIDDEN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028\u2029]|(?<!\p{Extended_Pictographic}(?=\ufe0f))[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
 
 /** Lines of one text, so a match's offset gives its line. */
 function lineOf(starts: number[], index: number): number {
@@ -111,7 +115,8 @@ export function inspectSnapshot(input: InspectionInput): Report {
     const segments = path.toLowerCase().split('/');
     const text = isUtf8(bytes) && !bytes.includes(0) ? bytes.toString('utf8') : null;
     const manifest = MANIFESTS.has(name) || /^pylock(\..*)?\.toml$/.test(name) || isRequirements(path);
-    const hostFile = HOST_FILES.has(name) || /^\.env(\.|$)/.test(name) || segments.slice(0, -1).some(s => HOST_DIRECTORIES.has(s));
+    const hostFile = HOST_FILES.has(name) || /^\.env(\.|$)/.test(name) || segments.slice(0, -1).some(s => HOST_DIRECTORIES.has(s))
+      || (extension === '.toml' && segments.slice(0, -1).includes('agents'));
     const script = SCRIPT_EXTENSIONS.has(extension);
     const markdown = extension === '.md' || extension === '.markdown';
     const kind = text === null ? 'binary' : name === 'skill.md' ? 'skill' : script ? 'script' : manifest ? 'dependency-manifest'
