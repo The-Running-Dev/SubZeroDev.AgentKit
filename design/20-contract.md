@@ -143,6 +143,17 @@ private Notes archive the user names, outside the repository (`90-decisions.md`,
   targeted re-review, whatever the session, model or vendor; more needs the user's authorization.
 - Housekeeping never stashes, resets or cleans a working tree.
 - The default branch is never committed to directly.
+- Quarantined content is never executed or registered. Maintained by the intake code, which stores
+  it as one data file under the machine state folder and never as a file tree.
+- A third-party approval binds one snapshot, one review and one capability scope, and changed
+  content, scope or policy version ends it. Maintained by `lib/skill-gate.ts`.
+- An unknown or unsupported capability is never granted, and a request that needs isolation the kit
+  cannot provide is refused. Maintained by `lib/skill-gate.ts`, at this entry point only.
+- Inspection never authorizes anything. Maintained by the code and by the operator procedure in
+  `AGENTS.shared.md`; the second half is instruction, not enforcement.
+- A third-party skill is never updated or activated automatically. Maintained by `lib/skill-gate.ts`.
+- Installing and updating the kit itself does not read or write third-party skill state. Maintained
+  by an integration test.
 - While a plan is being built, `/next` edits `design/` only to set a slice's `Status:` line and
   to append to `90-decisions.md`. Once the plan is finished it corrects the documents where the
   answer is settled, in one pull request, and leaves the rest to `/align`.
@@ -1336,3 +1347,81 @@ Each is made by the slice that builds it.
   shows it.
 - Whether a project's checks need variables beyond the fixed list. None is added until a real
   project fails for want of one.
+
+## Round 2026-12-25 — Skill Intake
+
+`design/10-design.md` § *Round 2026-12-25* is the design. Skill Intake gates third-party skills. It
+does not certify that a skill is safe.
+
+### Command line
+
+`node tools/skill-intake.ts <command> [options]`. State is under
+`<home>/.agent-kit-state/third-party-skills/`. Output is one JSON object; C1 controls, direction marks
+and invisible characters are escaped. Exit 0, 1 (refused or failed, `{State:"Refused",Code,Message}`)
+or 2 (bad argument).
+
+| Command | Options | Effect |
+|---|---|---|
+| stage | `--skill`, then `--git --commit --path` or `--directory` | Captures a candidate into quarantine |
+| inspect | `--skill --digest` | Writes the report |
+| review | `--skill --digest` | Asks at the terminal for a decision on each High finding |
+| approve | `--skill --digest [--mode] [--capabilities]` | Asks at the terminal, writes snapshot and receipt |
+| activate | `--skill --digest` | Points the skill at an approved snapshot |
+| verify | `--skill` | Read-only check of the active skill |
+| read | `--skill [--file]` | Returns verified text, labelled untrusted |
+| diff | `--skill --to [--from]` | Read-only comparison |
+| revoke | `--skill --digest` | Marks a snapshot revoked, permanently |
+| list | `[--skill]` | Read-only states |
+
+`review` and `approve` are the one exception to "scripts never prompt": standard input and standard
+error must both be terminals, and no option or variable replaces the answer. A terminal does not
+prove a human is there.
+
+### States
+
+Computed from the stored files, never stored: `Staged` (no report), `ReviewRequired`, `Blocked`
+(a blocker or a rejected finding), `Eligible` (reviewed), `Approved`, `Active`, `Revoked`, `Tampered`.
+Only `Eligible` can become `Approved`, and only `Approved` can become `Active`.
+
+### Persisted schemas
+
+All `schemaVersion: 1`. A digest is SHA-256, hex, of canonical JSON (keys sorted, no spaces).
+
+- **Snapshot** — `files: [{path,type:"file",length,sha256,content(base64)}]`, sorted by path. The
+  snapshot digest covers `{fingerprintVersion:1, files:[{path,type,length,sha256}]}`; bytes are never
+  normalized.
+- **Candidate** (`quarantine/<skill>/<digest>.json`) — `skillId`, `source` (git: `repository` as the
+  local configuration claims it, without credentials, `commit`, `path`; directory: `path`),
+  `executables`, the snapshot.
+- **Report** (`reports/<skill>/<digest>.report.json`) — `policyVersion`, `source`, `snapshotDigest`,
+  `inventory`, `dependencies`, `unresolved`, `capabilities:{requested,inferred,hostEnforced:[]}`,
+  `findings:[{id,code,severity,certainty,path,line,message}]`, `completeness`, `limitations`,
+  `activation:{eligible,mode,blockers}`. It has no timestamp: it is derived again from the snapshot
+  wherever it is relied on.
+- **Review** (`…review.json`) — `reportDigest`, `policyVersion`, `dispositions`, `reviewedAt`.
+- **Receipt** (`approvals/<skill>/<digest>.json`) — `skillId`, `source`, `snapshotDigest`,
+  `reviewDigest` (report digest, dispositions, mode, capabilities), `policyVersion`,
+  `approval:{approvedAt,mode:"reference-only",capabilities:["read-candidate"]}`.
+- **Revocation** (`approvals/.revoked/<digest>.json`) and **active pointer**
+  (`active/<skill>.json`: `kind`, `skillId`, `snapshotDigest`, `receiptDigest`).
+
+A receipt, review or pointer found inside a candidate is candidate text and is never read as one.
+
+### Error semantics
+
+| Code | When |
+|---|---|
+| `UnsafePath`, `PathCollision`, `LinkRejected`, `HardlinkRejected`, `SpecialFile`, `Submodule`, `LfsPointer`, `LimitExceeded` (256 files, 1 MiB a file, 10 MiB), `Unreadable`, `MissingObject`, `NotACommit`, `Unstable` | `stage`; nothing is stored |
+| `NotFound`, `Tampered` | the stored material is absent or does not match its digest |
+| `Blocked`, `ReviewMissing`, `ReviewStale`, `ReviewRejected` | `approve` |
+| `UnsupportedCapability`, `IsolationUnavailable` | a capability or mode the kit cannot enforce |
+| `NotInteractive`, `NotConfirmed` | `review`, `approve`; nothing is written |
+| `NotApproved`, `ApprovalStale`, `Revoked`, `NotActive` | `activate`, `verify`, `read` |
+| `Locked`, `OccupiedDestination` | another holder's lock or file; left as found |
+
+### Security boundaries
+
+Enforced by code: what is captured, what the gate will approve, activate and return, and that the
+gate runs nothing from a candidate. Not enforced: what an agent does with returned text, what a
+process with the operator's rights does to the state folder, and anything a running session already
+holds. There is no runtime: no mode executes a skill.
