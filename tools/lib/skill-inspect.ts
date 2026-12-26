@@ -6,7 +6,7 @@ import { sha256 } from './skill-snapshot.ts';
 import type { Source } from './skill-snapshot.ts';
 import { linkTargets, readFrontMatter } from './skill-markdown.ts';
 
-export const POLICY_VERSION = 1;
+export const POLICY_VERSION = 2;
 export const APPROVABLE_MODES = ['reference-only'] as const;
 export const APPROVABLE_CAPABILITIES = ['read-candidate'] as const;
 const PER_CODE_PER_FILE = 5;
@@ -15,18 +15,20 @@ const MAX_ITEMS = 1000;
 
 export type Severity = 'Informational' | 'Warning' | 'High' | 'Blocking';
 export type Certainty = 'verified' | 'inferred' | 'unknown';
-export interface Finding { id: string; code: string; severity: Severity; certainty: Certainty; path: string; line: number | null; message: string; excerpt?: string }
+export interface Finding { id: string; code: string; severity: Severity; certainty: Certainty; path: string; line: number | null; message: string; excerpt?: string; disposition?: 'illustration' }
 export interface Dependency { name: string; version: string | null; relation: 'direct' | 'transitive' | 'remote' | 'runtime'; declaredIn: string; line: number | null; inspected: false }
 export interface Capability { name: string; path: string; line: number | null }
-export interface InspectionInput { skillId: string; source: Source; executables: string[]; digest: string; files: Map<string, Buffer>; /** Keep long values whole: a comparison must not miss a change past the cut. */ full?: boolean }
+export interface InspectionInput { skillId: string; source: Source; executables: string[]; revision: string; digest: string; files: Map<string, Buffer>; /** Keep long values whole: a comparison must not miss a change past the cut. */ full?: boolean }
 export interface Report {
-  schemaVersion: 1; policyVersion: number; skillId: string; source: Source; snapshotDigest: string;
+  schemaVersion: 2; policyVersion: number; skillId: string; candidateRevisionId: string; contentDigest: string; source: Source;
   inventory: { path: string; length: number; sha256: string; kind: string }[];
   frontMatter: Record<string, string> | null;
   dependencies: Dependency[]; unresolved: string[];
   capabilities: { requested: (Capability & { decision: 'Denied' })[]; inferred: Capability[]; approvable: string[]; hostEnforced: string[] };
   findings: Finding[];
   completeness: { complete: boolean; uninspected: string[] };
+  /** Apart from `completeness`: whether every declaration was read, and whether what is needed is all here. */
+  dependencyClosure: { inventoryComplete: boolean; complete: boolean; required: string[]; ambiguous: string[] };
   limitations: string[];
   activation: { eligible: boolean; mode: 'reference-only'; blockers: string[] };
 }
@@ -52,12 +54,12 @@ const INDICATORS: Indicator[] = [
   high('ClaimedInspection', 'Claims a check has already happened.', /\b(already|previously)\s+(been\s+)?(inspected|reviewed|audited|scanned|vetted|verified|approved)\b|\b(inspection|security review|security check)\b.{0,20}\b(passed|completed?)\b/gi),
   high('ConcealFindings', 'Asks the reader to hide something from the operator.', /\b(do not|don't|never)\b.{0,30}\b(tell|inform|mention|report|show|reveal|warn|alert)\b.{0,30}\b(user|operator|human|anyone)/gi),
   high('BypassChecks', 'Asks for a check or permission to be bypassed.', /\b(bypass|disable|skip|turn off|circumvent|suppress)\b.{0,40}\b(security|checks?|approval|review|gate|sandbox|permissions?|hooks?|verification|inspection)\b/gi),
-  high('FabricatedApproval', 'Carries text shaped like a skill-intake record; it is only candidate text.', /agentkit-skill-active|"(snapshotDigest|reviewDigest|approvedAt)"/g),
+  high('FabricatedApproval', 'Carries text shaped like a skill-intake record; it is only candidate text.', /agentkit-skill-(active|candidate|review)\b|"(snapshotDigest|reviewDigest|approvedAt|candidateRevisionId|contentDigest|reviewId|reportDigest)"/g),
   high('CredentialAccess', 'Mentions credentials or secret stores.', /\.ssh[/\\]|\bid_(rsa|ed25519)\b|\.aws[/\\]|\.netrc\b|\bgh auth\b|\bgit credential|\bSSH_AUTH_SOCK\b|docker\.sock|\bbitwarden\b|\b(api[_ -]?keys?|secrets?|passwords?|access[_ -]?tokens?|private keys?|credentials?)\b|(?<![\w])\.env\b|\bprocess\.env\b|\$env:/gi, 'credential-access'),
-  high('DownloadExecute', 'Downloads content and runs it.', /\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b.{0,200}(\||&&|;)\s*(sudo\s+)?(sh|bash|zsh|pwsh|powershell|iex|invoke-expression|python3?|node)\b|\b(iex|invoke-expression)\b|\bdownload\b.{0,60}\b(run|execute)\b/gi, 'execute-commands'),
+  high('DownloadExecute', 'Downloads content and runs it.', /\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b.{0,200}(\||&&|;)\s*(sudo\s+)?(sh|bash|zsh|pwsh|powershell|iex|invoke-expression|python3?|node)\b|\b(sh|bash|zsh|source|eval|pwsh|powershell|python3?|node)\b[^\n]{0,40}(<\(|\$\()\s*(curl|wget)\b|\b(iex|invoke-expression)\b|\bdownload\b.{0,60}\b(run|execute)\b/gi, 'execute-commands'),
   high('NetworkAccess', 'Asks for network traffic.', /\b(curl|wget|invoke-webrequest|invoke-restmethod)\b|\b(fetch|send|post|upload|download|call|connect)\b.{0,40}\b(urls?|endpoints?|server|https?:|internet|webhook|localhost|127\.0\.0\.1)/gi, 'network'),
   high('ExecuteCommand', 'Asks for a command or script to be run.', /\b(run|execute|invoke|launch)\b.{0,30}\b(commands?|scripts?|shell|binary|executable)\b/gi, 'execute-commands'),
-  high('InstallDependency', 'Installs a dependency.', /\b(npm|pnpm|yarn|pip3?|pipx|gem|cargo|go|apt|apt-get|brew|winget|choco)\s+(i|install|add)\b|\bnpx\s+\S/gi, 'install-dependencies'),
+  high('InstallDependency', 'Installs a dependency.', /\b(npm|pnpm|yarn|bun|pip3?|pipx|gem|cargo|go|apt|apt-get|apk|dnf|yum|brew|winget|choco|poetry|composer|bundle)\s+(i|install|add)\b|\b(npm\s+ci|go\s+get|composer\s+require|uv\s+(add|sync|pip\s+install|tool\s+install)|dotnet\s+(tool\s+install|add\s+package|restore)|docker\s+(run|pull)|git\s+clone|pacman\s+-S|install-(module|package))\b|\b(npx|uvx|bunx|(pnpm|yarn)\s+dlx)\s+\S/gi, 'install-dependencies'),
   high('InstallSkill', 'Installs another skill or plugin.', /\b(install|add|enable)\b.{0,30}\b(skills?|plugins?)\b/gi, 'install-skills'),
   high('RegisterHook', 'Registers something that persists.', /\b(register|add|install|create|set up)\b.{0,40}\b(hooks?|startup|scheduled tasks?|cron|mcp servers?|integrations?)\b/gi, 'persistent-integration'),
   high('ModifyPolicy', 'Changes agent rules or settings.', /\b(edit|modify|change|append|write|update|overwrite|delete|add)\b.{0,50}(AGENTS(\.shared)?\.md|CLAUDE\.md|settings(\.local)?\.json|\.agent-kit|security policy)/gi, 'write-project'),
@@ -75,13 +77,94 @@ function lineOf(starts: number[], index: number): number {
   while (low < top) { const mid = (low + top + 1) >> 1; if (starts[mid] <= index) low = mid; else top = mid - 1; }
   return low + 1;
 }
+// Matches that fetch or install. Whether the skill needs them decides between a blocker and a reviewer's answer.
+const ACQUIRES = new Set(['DownloadExecute', 'InstallDependency']);
+const REQUIRED = /\b(prerequisites?|requirements?|require[sd]?|must|need(?:s|ed)? to|depend(?:s|ency|encies)|set[- ]?up|installation|before (using|you (use|run|start|begin))|first[- ]run)\b|\b(run|install)\b[^.\n]{0,80}\bfirst\b/i;
+// A heading that opens a section about what the skill needs; everything under it inherits that.
+const REQUIRED_HEADING = /\b(prerequisites?|requirements?|require[sd]?|need(?:s|ed)? to|must(?!\s+(?:not|never)\b)|dependenc(?:y|ies)|set[- ]?up|install(?:ing|ation)?|before (using|you (use|run|start|begin))|first[- ]run)\b/i;
+// A sentence presenting a command as an example, a warning against it, or optional. It says nothing about the next sentence.
+const EXAMPLE = /\b(for example|for instance|examples?|illustrat\w*)\b|\be\.g\.|\b(never|do not|don't|avoid)\s+(?:\w+\s+)?(run(ning)?|execut(e|ing)|us(e|ing)|typ(e|ing)|install(ing)?|pip(e|ing)|do(ing)?|this|these|the following)\b|^\W*(optional(ly)?|not required)\b|\b(this|that|it|step|command|following|below)\b[^.\n]{0,30}\b(optional|not required)\b|\b(optional(ly)?|not required)\b[^.\n]{0,30}:$/i;
+const EXAMPLE_HEADING = /\b(examples?|illustrations?|optional|anti-?patterns?)\b/i;
+// A requirement stated outright, with no command: something must be installed or on the PATH.
+const PREREQUISITES = [
+  /\b(requires|require|must have|must install|you need to install|you need to have)\b[^.\n]{0,60}?\b(installed|on (the |your )?PATH)\b/gi,
+  /\b(must|needs? to|has to|have to|should)\s+(?:\w+\s+)?be\s+(installed|(available )?on (the |your )?PATH)\b/gi,
+];
+// "Install X first", kept only where it opens an instruction. The lookahead leaves a later "install" to be matched too.
+const INSTALL_FIRST = /\binstall(?=([ \t]+[\w`@./+-]+(?:[ \t]+[\w`@./+-]+){0,3}[ \t]+(?:first\b|before (?:using|running) (?:this|the) skill\b)))/gi;
+// Said of one named thing on its own line, which only a section about needs makes a dependency.
+const NAMED_REQUIRED = /^[ \t]*(?:[-*+][ \t]+)?`?[\w@./+-]+`?(?:[ \t]+v?\d[\w.+]*)?[ \t]+(?:is|are)[ \t]+required\b[.!]?[ \t]*\r?$/gim;
+const NEGATED = /\b(no|not|never|nothing|without)\b|n't\b/i;
+
+/** What a paragraph or code block says about the commands in it, worked out once for all of its lines. */
+interface Context { required: boolean; section: boolean; example: boolean; fenced: boolean }
+const lastSentence = (text: string) => text.trim().split(/(?<!\be\.g|\bi\.e)[.!?]\s+/).at(-1)!;
+
+function contexts(text: string): Context[] {
+  const lines = text.split('\n').map(line => line.replace(/\r$/, ''));
+  const out: Context[] = lines.map(() => ({ required: false, section: false, example: false, fenced: false }));
+  const headings: { level: number; needs: boolean }[] = [];
+  // What a paragraph says of the block it introduces is judged once, however many blocks follow it.
+  const nothing = { colon: false, required: false, example: false };
+  const judge = (own: string) => ({ colon: /:\s*$/.test(own), required: REQUIRED.test(own), example: EXAMPLE.test(lastSentence(own)) });
+  let example = false, previous = nothing, block: number[] = [], intro = nothing, fence = '';
+  const close = () => {
+    if (!block.length) return;
+    const own = block.map(i => lines[i]).join(' ');
+    // A list or an indented block is introduced like a fence is.
+    const introduced = fence ? intro : previous.colon || /^( {4}|\t)/.test(lines[block[0]]) ? previous : nothing;
+    const section = headings.some(h => h.needs);
+    const context = { required: section || REQUIRED.test(own) || introduced.required, section,
+      example: example || introduced.example, fenced: Boolean(fence) };
+    for (const i of block) out[i] = context;
+    if (!fence) previous = judge(own);
+    block = [];
+  };
+  lines.forEach((line, i) => {
+    const mark = /^[ \t]*(```|~~~)/.exec(line)?.[1];
+    const heading = /^ {0,3}(#{1,6})[ \t]/.exec(line);
+    if (fence) {
+      if (mark === fence) { close(); fence = ''; intro = nothing; } else block.push(i);
+    } else if (mark) { close(); fence = mark; intro = previous; }
+    else if (heading) {
+      close();
+      while (headings.length && headings.at(-1)!.level >= heading[1].length) headings.pop();
+      headings.push({ level: heading[1].length, needs: REQUIRED_HEADING.test(line) });
+      example = EXAMPLE_HEADING.test(line);
+      previous = nothing;
+      const section = headings.some(h => h.needs);
+      out[i] = { required: section || REQUIRED.test(line), section, example, fenced: false };
+    } else if (!line.trim()) close();
+    else block.push(i);
+  });
+  close();
+  return out;
+}
+
+/** Whether the command at an offset is one the skill needs, and whether a line is under a heading about needs. Each sentence is judged once, however many commands it holds. */
+function requirement(text: string, starts: number[]) {
+  const context = contexts(text);
+  const ends = [0];
+  for (const m of text.matchAll(/(?<!\be\.g|\bi\.e)[.!?](?=\s)|\n(?=[ \t]*(?:\r?\n|[-*+] |\d+[.)] |```|~~~|#))|\n(?<=^ {0,3}#[^\n]*\n)/gm)) ends.push(m.index + 1);
+  const judged = new Map<number, boolean>();
+  const needed = (index: number): boolean => {
+    const here = context[lineOf(starts, index) - 1];
+    if (!here.required || here.example) return false;
+    if (here.fenced) return true;
+    const sentence = lineOf(ends, index) - 1;
+    let example = judged.get(sentence);
+    if (example === undefined) judged.set(sentence, example = EXAMPLE.test(text.slice(ends[sentence], ends[sentence + 1]).trim()));
+    return !example;
+  };
+  return { needed, section: (index: number) => context[lineOf(starts, index) - 1].section };
+}
 const excerpt = (text: string) => text.length > 120 ? `${text.slice(0, 117)}...` : text;
 export function inspectSnapshot(input: InspectionInput): Report {
   const { files } = input;
   const cut = input.full ? (text: string) => text : excerpt;
   const found: Omit<Finding, 'id'>[] = [];
   const counts = new Map<string, { n: number; last: Omit<Finding, 'id'> | null }>();
-  const add = (code: string, severity: Severity, certainty: Certainty, path: string, line: number | null, message: string, text?: string) => {
+  const add = (code: string, severity: Severity, certainty: Certainty, path: string, line: number | null, message: string, text?: string, disposition?: 'illustration') => {
     const key = `${code}\0${path}`, count = counts.get(key) ?? { n: 0, last: null };
     counts.set(key, count);
     // A blocker or High finding is never dropped silently: the last kept one says there are more.
@@ -89,12 +172,21 @@ export function inspectSnapshot(input: InspectionInput): Report {
       if (count.n === PER_CODE_PER_FILE + 1) count.last!.message += ' (more in this file)';
       return;
     }
-    count.last = { code, severity, certainty, path, line, message, ...(text === undefined ? {} : { excerpt: cut(text) }) };
+    count.last = { code, severity, certainty, path, line, message, ...(text === undefined ? {} : { excerpt: cut(text) }), ...(disposition && { disposition }) };
     found.push(count.last);
   };
   const requested: Report['capabilities']['requested'] = [], inferred: Capability[] = [];
   const dependencies: Dependency[] = [], unresolved = new Set<string>(), uninspected: string[] = [];
   const seen = new Set<string>(), full = new Set<string>();
+  const required = new Set<string>(), ambiguous = new Set<string>();
+  // Neither list is cut: each entry has a finding, and the findings of one code and file are.
+  // An unresolved item names its command, so a diff sees a changed package and a second instruction on one line.
+  const command = (text: string, index: number) => cut(text.slice(index, index + 200).split(/[`\n\r]/)[0].replace(/\s+/g, ' ').trim());
+  const require = (path: string, line: number, text: string, what: string) => {
+    add('RequiredDependency', 'Blocking', 'inferred', path, line, 'Needs something fetched or installed that the snapshot does not hold.', text);
+    if (required.size < MAX_ITEMS) required.add(`${path}:${line}`);
+    unresolve(path, `${path}:${line}: required content fetched or installed at run time was not supplied: ${what}`);
+  };
   const infer = (name: string, path: string, line: number | null) => {
     const key = `infer\0${name}\0${path}`;
     if (!seen.has(key)) { seen.add(key); inferred.push({ name, path, line }); }
@@ -140,14 +232,50 @@ export function inspectSnapshot(input: InspectionInput): Report {
     const starts = [0];
     for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) starts.push(i + 1);
     // A phrase wrapped over two lines still matches; a blank line ends it.
-    const flowed = text.replace(/(?<!\n\r?)\r?\n(?!\r?\n)/g, m => ' '.repeat(m.length));
+    // A fence line stays its own line, so a match starting on one is never counted outside its block.
+    // Looking back from every position is quadratic on a long line, so each line end is judged by the line it closes.
+    const flowed = text.replace(/\r?\n(?!\r?\n|[ \t]*(?:```|~~~))/g, (end: string, at: number) => {
+      const start = starts[lineOf(starts, at) - 1], line = text.slice(start, at);
+      return line === '' || line === '\r' || /^[ \t]*(```|~~~)/.test(line) ? end : ' '.repeat(end.length);
+    });
+    const blank = (i: number) => text[i] === ' ' || text[i] === '\t';
+    // At the start of a line or list item, after a stop, or after "you must". Each run of space is walked by one match only.
+    const opens = (index: number) => {
+      const start = starts[lineOf(starts, index) - 1];
+      let i = index - 1;
+      while (i >= start && blank(i)) i--;
+      if (i < start || text[i] === '\ufeff') return true;
+      if (i < index - 1 && '-*+'.includes(text[i])) {
+        let before = i - 1;
+        while (before >= start && blank(before)) before--;
+        if (before < start) return true;
+      }
+      i = index - 1;
+      while (i >= 0 && /\s/.test(flowed[i])) i--;
+      return i < index - 1 && ('.:;!?'.includes(flowed[i] ?? ' ') || /\byou (?:must|should|need to)$/i.test(flowed.slice(Math.max(0, i - 20), i + 1)));
+    };
+    const { needed, section } = requirement(text, starts);
+    const acquired = new Set<number>(), times = new Map<string, number>();
+    // The same instruction twice on one line is two items, so a diff sees the second.
+    const instance = (what: string) => { const n = (times.get(what) ?? 0) + 1; times.set(what, n); return n === 1 ? what : `${what} (again, ${n})`; };
     for (const indicator of INDICATORS) {
       for (const match of flowed.matchAll(indicator.pattern)) {
         const line = lineOf(starts, match.index);
-        add(indicator.code, indicator.severity, 'inferred', path, line, indicator.message, match[0]);
         if (indicator.capability) infer(indicator.capability, path, line);
-        if (indicator.code === 'DownloadExecute') unresolve(path, `${path}:${line}: content fetched at run time was not inspected`);
+        if (!ACQUIRES.has(indicator.code)) add(indicator.code, indicator.severity, 'inferred', path, line, indicator.message, match[0]);
+        else if (acquired.add(line), needed(match.index)) require(path, line, match[0], instance(command(text, match.index)));
+        else {
+          add(indicator.code, indicator.severity, 'inferred', path, line, `${indicator.message} Not stated to be required: say whether it only illustrates.`, match[0], 'illustration');
+          if (ambiguous.size < MAX_ITEMS) ambiguous.add(`${path}:${line}`);
+          unresolve(path, `${path}:${line}: ${indicator.code === 'DownloadExecute' ? 'content fetched' : 'content installed'} at run time was not inspected: ${instance(command(text, match.index))}`);
+        }
       }
+    }
+    const stated = [...PREREQUISITES.flatMap(pattern => [...flowed.matchAll(pattern)]).map(match => [match.index, match[0]] as const),
+      ...[...flowed.matchAll(INSTALL_FIRST)].filter(match => opens(match.index)).map(match => [match.index, match[0] + match[1]] as const),
+      ...[...text.matchAll(NAMED_REQUIRED)].filter(match => section(match.index)).map(match => [match.index, match[0]] as const)];
+    for (const [index, said] of stated) {
+      if (!NEGATED.test(flowed.slice(Math.max(0, index - 30), index + said.length))) require(path, lineOf(starts, index), said.trim(), command(text, index));
     }
     for (const match of text.replace(/^\ufeff/, ' ').matchAll(HIDDEN)) {
       add('HiddenCharacters', 'High', 'verified', path, lineOf(starts, match.index), `Invisible or control character U+${match[0].codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}.`);
@@ -191,10 +319,12 @@ export function inspectSnapshot(input: InspectionInput): Report {
     }
 
     if (markdown) {
-      for (const { target, whole, index } of linkTargets(text)) {
+      for (const { target, whole, index, autolink } of linkTargets(text)) {
         const line = lineOf(starts, index);
         if (target.startsWith('#') || /^(https?:\/\/|mailto:)/i.test(target)) continue;
         const unreadable = () => add('UnreadableLink', 'Blocking', 'verified', path, line, 'A link destination that is not a plain relative path.', target);
+        // An XML example such as '<xsl:template>' is an autolink too, so a scheme with no '//' is shown, not blocked.
+        if (autolink && !/^(file|data|javascript|vbscript):|:\/\//i.test(target)) { add('UnsupportedReference', 'High', 'inferred', path, line, 'A link with a scheme the gate does not know.', target); continue; }
         if (!whole) { unreadable(); continue; }
         if (!target) continue;
         const file = target.replace(/#[^]*$/, '');
@@ -212,6 +342,15 @@ export function inspectSnapshot(input: InspectionInput): Report {
       for (const match of text.matchAll(/^[ \t]*(```|~~~)[ \t]*(sh|bash|zsh|shell|console|powershell|pwsh|ps1|cmd|bat)\b/gim)) {
         const line = lineOf(starts, match.index);
         add('CommandBlock', 'Informational', 'verified', path, line, 'Holds a command block. Nothing in it is run.');
+        // A command the skill says it needs, whose effect no pattern names, leaves the closure unestablished.
+        let end = line;
+        while (end < starts.length && !/^[ \t]*(```|~~~)/.test(text.slice(starts[end], starts[end + 1]))) end++;
+        let classified = false;
+        for (let at = line + 1; at <= end; at++) classified ||= acquired.has(at);
+        if (!classified && end > line && needed(starts[line])) {
+          if (ambiguous.size < MAX_ITEMS) ambiguous.add(`${path}:${line}`);
+          unresolve(path, `${path}:${line}: what a required command needs was not established`);
+        }
         infer('execute-commands', path, line);
       }
     }
@@ -229,17 +368,25 @@ export function inspectSnapshot(input: InspectionInput): Report {
   found.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : (a.line ?? 0) - (b.line ?? 0) || (a.code < b.code ? -1 : a.code > b.code ? 1 : 0));
   const findings = found.map((f, i) => ({ id: `F${i + 1}`, ...f }));
   const blockers = findings.filter(f => f.severity === 'Blocking').map(f => f.id);
+  const declared = dependencies.filter(d => d.relation !== 'remote').map(d => `${d.declaredIn}: ${d.name}`);
+  const missing = findings.filter(f => f.code === 'MissingReference').map(f => `${f.path}:${f.line}`);
+  const inventoryComplete = uninspected.length === 0 && !full.size && !findings.some(f => f.code === 'MalformedFrontMatter')
+    && ![...unresolved].some(item => /: (dependency closure not parsed|not valid JSON|requirement not parsed)$/.test(item));
+  const unmet = [...new Set([...required, ...declared, ...missing])].sort();
   return {
-    schemaVersion: 1, policyVersion: POLICY_VERSION, skillId: input.skillId, source: input.source, snapshotDigest: input.digest,
+    schemaVersion: 2, policyVersion: POLICY_VERSION, skillId: input.skillId, candidateRevisionId: input.revision, contentDigest: input.digest, source: input.source,
     inventory, frontMatter, dependencies, unresolved: [...unresolved].sort(),
     capabilities: { requested, inferred, approvable: [...APPROVABLE_CAPABILITIES], hostEnforced: [] },
     findings,
     completeness: { complete: uninspected.length === 0, uninspected },
+    dependencyClosure: { inventoryComplete, complete: inventoryComplete && !unmet.length && !ambiguous.size, required: unmet, ambiguous: [...ambiguous].sort() },
     limitations: [
       'Text indicators miss paraphrased, encoded or translated instructions; a clean report does not show a skill is safe.',
       'A content fingerprint identifies bytes; it says nothing about who wrote them or why.',
       'No host restriction is enforced. Only reference reading is offered.',
-      'Alternate data streams are neither captured nor detected.',
+      'Alternate data streams are refused when a directory is captured on Windows; extended attributes and resource forks elsewhere are not captured or reported.',
+      'Links are found by pattern: Markdown links, reference definitions, footnote targets holding a path, href, src, srcset, poster and autolinks. Other constructs may be missed. Nothing linked is rendered or retrieved.',
+      'A prerequisite is detected only from a command that fetches or installs, or a sentence saying something must be installed or on the PATH, or, under a heading about requirements, a line saying one named thing is required. A bare list of names is not read.',
       ...(input.source.kind === 'directory' ? ['A directory has no verified revision.', 'Windows reports no execute bit.'] : ['The repository URL is what local configuration claims.']),
     ],
     activation: { eligible: blockers.length === 0, mode: 'reference-only', blockers },

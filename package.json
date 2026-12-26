@@ -1,8 +1,10 @@
 {
   "name": "agentkit",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "engines": { "node": ">=22.18" },
+  "engines": {
+    "node": ">=22.18"
+  },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "check:no-runtime-dependencies": "node tools/test-no-runtime-dependencies.ts",

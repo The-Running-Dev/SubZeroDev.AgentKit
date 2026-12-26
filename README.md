@@ -287,7 +287,7 @@ It is optional. Run it when the design is expensive to get wrong.
 
 ## Third-party skills
 
-A skill somebody else wrote is untrusted until inspected. `node tools/skill-intake.ts` captures it into quarantine, reports on it, and after your approval at a terminal returns its text for reference. It runs nothing from the skill, installs nothing into a host and certifies nothing as safe. The commands and limits are in [docs/skill-security.md](docs/skill-security.md).
+A skill somebody else wrote is untrusted until inspected. `node tools/skill-intake.ts` captures it into quarantine, reports on it, and after your approval at a terminal returns its text for reference. It runs nothing from the skill, installs nothing into a host and certifies nothing as safe; approved text is still untrusted. Approvals made before this version are not honoured: run `migrate`, then review and approve again. The commands and limits are in [docs/skill-security.md](docs/skill-security.md).
 
 ## Rate-limit budget
 

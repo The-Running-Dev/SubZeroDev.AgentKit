@@ -1397,21 +1397,33 @@ or replaces it, and only the assignment that holds the identifier clears it.
 ## Round 2026-12-25 — Skill Intake: third-party skills are inspected before anything uses them
 
 The brief is the user's handoff of 2026-12-23. Inspection produces evidence, approval grants a
-bounded scope, and neither is a sandbox.
+bounded scope, and neither is a sandbox. S69 hardened authorization and integrity; this section
+describes the result.
 
 ### Data model
 
-One data file per snapshot holds the inventory and the bytes, so no name a candidate chose is ever
-created on disk and no host loader can find a `SKILL.md`. Candidate, report, review, receipt,
-revocation and active pointer are small JSON files; `design/20-contract.md` § *Round 2026-12-25*
-has them.
+Three identities, never interchanged:
+
+- **Content digest** — the bytes: paths, types, lengths and hashes. It answers "are these the same
+  files", and revocation is keyed by it.
+- **Candidate revision id** — one captured candidate: skill id, content digest, executable marks,
+  source kind, claimed repository, commit and path. Candidate, report, review and approval are keyed
+  by it. A directory's place on the host is not part of it. A candidate record is never rewritten.
+- **Review id** — one review generation. An approval names it, so a later review that decides
+  anything differently ends the approval for good.
+
+One snapshot file per content digest holds the inventory and the bytes, so no name a candidate chose
+is ever created on disk and no host loader can find a `SKILL.md`. Candidate, report, review,
+approval, revocation and active pointer are small JSON files; `design/20-contract.md` § *Round
+2026-12-25* has them.
 
 ### Module boundaries
 
 `lib/skill-snapshot.ts` captures and fingerprints. `lib/skill-inspect.ts` turns a snapshot into a
 report and is a pure function; `lib/skill-markdown.ts` reads links and front matter for it.
-`lib/skill-gate.ts` owns the state folder. `skill-intake.ts` is the command line and the only place
-that prompts.
+`lib/skill-state.ts` owns the state folder: where it is, that it is private, record publication and
+locks. `lib/skill-gate.ts` decides what may be written there. `skill-intake.ts` is the command line
+and the only place that prompts.
 
 ### Control flow
 
@@ -1422,15 +1434,25 @@ configuration, no transport and no replacement objects. Git runs in an empty dir
 that borrows only the candidate's object files; the kit parses trees itself and checks that each
 object hashes to its name.
 
+A dependency the reader would have to fetch or install is not part of what was inspected. Where the
+text says it is required, the candidate is blocked. Where that cannot be told, the reviewer records
+whether the command is an illustration; anything else blocks.
+
 ### Failure modes
 
-Capture fails whole. Publication is a temporary file and a rename. A lock left by a dead process is
-removed by the operator, never by the kit.
+Capture fails whole, including a source reached through a link. Publication is a temporary file and a
+rename. A damaged or foreign record is left as found and reported with its path; recovering is the
+operator's act, and a report recreated over a lost one needs a new review. A lock left by a dead
+process is removed by the operator, never by the kit. State that another account could read or
+change is refused, not repaired.
 
 ### Concurrency and ordering
 
-One lock per skill covers approve, activate and revoke. Readers take none: they verify the bytes
-they return.
+Two locks: one per skill for every command that writes that skill's records, and one per content
+digest for approve, activate and revoke, so a revocation under any skill id excludes them all. A
+command takes the skill lock before the digest lock and never holds two of either, and no lock is
+held while a person is being asked. Readers take none: they verify the bytes they return and look for
+the revocation last.
 
 ### Alternatives considered
 
@@ -1444,8 +1466,11 @@ they return.
   change nothing the gate does.
 - **Sandboxed execution of skill scripts.** Deferred: nothing in the kit can restrict network,
   files and credentials on all three systems.
-- **Detect alternate data streams.** Not done: Node cannot list them. Only the main stream is
-  captured, so their content never enters a snapshot.
+- **One identity for bytes and for a captured candidate.** Rejected: a second capture of the same
+  bytes then has to rewrite the first, under an approval that covered it.
+- **A revocation per candidate revision.** Rejected: the same bytes would come back under another
+  commit or skill id.
+- **A lock or database service.** Rejected: two lock files with one order do it, with no dependency.
 
 ### Open questions
 
