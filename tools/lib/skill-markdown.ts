@@ -14,11 +14,18 @@ export interface Link {
 type Destination = Omit<Link, 'index'>;
 
 const MARKDOWN = /\]\([ \t\n\v\f\r]*/g;
-const HTML = /(?<!\w)(href|src|srcset|poster)[ \t\n\f\r]*=[ \t\n\f\r]*/gi;
+// '>' counts as space around '=': a block quote's marker can fall on either side.
+const HTML = /(?<!\w)(href|src|srcset|poster)[ \t\n\f\r>]*=[ \t\n\f\r>]*/gi;
 /** A control character that ends a destination for one renderer and not for another. */
 const CONTROL = /^[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const FILE_AUTOLINK = /<(?=file:)/gi;
 const ANGLE = /^<((?:[^<>\n\\]|\\.)*)>/;
+/** More ']:' than this on one line are reported instead of read, which keeps a line's cost linear. */
+const MAX_DEFINITIONS = 32;
+const SPACE = /[ \t\v\f\r]*/y;
+const DEFINED = /<((?:[^<>\\]|\\.)*)>|([^\t\n\v\f\r ]{1,1025})/y;
+/** What may follow a definition's destination: nothing, or a title. */
+const ENDED = /[ \t\v\f\r]*$|[ \t\v\f]+["'(]/y;
 
 /** A bare Markdown destination: it ends at ASCII space, a control character, or the ')' that closes the link. One that ends at any other control character is not whole. */
 function bare(text: string, from: number): Destination {
@@ -38,8 +45,8 @@ function markdownDestination(text: string, from: number): Destination {
   return angle ? { target: angle[1], whole: true } : bare(text, from);
 }
 
-/** An attribute value, trimmed and joined the way a browser reads a URL. */
-function attribute(text: string, from: number): Destination {
+/** An attribute value, trimmed and joined the way a browser reads a URL. A line break separates in a list of addresses. */
+function attribute(text: string, from: number, list: boolean): Destination {
   const slice = text.slice(from, from + MAX_TARGET + 2);
   let value: string, whole: boolean;
   if (slice[0] === '"' || slice[0] === "'") {
@@ -48,9 +55,9 @@ function attribute(text: string, from: number): Destination {
     whole = end >= 0;
   } else {
     value = /^[^\t\n\f\r >]*/.exec(slice)![0];
-    whole = value.length <= MAX_TARGET;
+    whole = value.length > 0 && value.length <= MAX_TARGET;
   }
-  return { target: value.replace(/[\t\r\n]/g, '').replace(/^[\u0000- ]+|[\u0000- ]+$/g, ''), whole };
+  return { target: value.replace(/[\t\r\n]/g, list ? ' ' : '').replace(/^[\u0000- ]+|[\u0000- ]+$/g, ''), whole };
 }
 
 /**
@@ -66,29 +73,46 @@ export function linkTargets(text: string): Link[] {
     return found.length <= MAX_LINKS;
   };
   // Only the opener is matched, so one destination never hides another that starts inside it.
-  for (const [opener, read] of [[MARKDOWN, markdownDestination], [HTML, attribute], [FILE_AUTOLINK, bare]] as const) {
+  for (const opener of [MARKDOWN, HTML, FILE_AUTOLINK]) {
     for (const match of prose.matchAll(opener)) {
-      const { target, whole } = read(prose, match.index + match[0].length);
-      // 'srcset' lists several addresses, each followed by its size.
-      const targets = match[1]?.toLowerCase() === 'srcset' ? target.split(',').map(one => one.trim().split(' ')[0]) : [target];
-      for (const one of targets) if (!add({ target: one, whole }, match.index)) return found;
+      const from = match.index + match[0].length, list = match[1]?.toLowerCase() === 'srcset';
+      const { target, whole } = opener === HTML ? attribute(prose, from, list) : opener === MARKDOWN ? markdownDestination(prose, from) : bare(prose, from);
+      // 'srcset' lists several addresses, each followed by its size. A browser may read a comma that no space
+      // follows, or one written as a character reference, as part of an address, so neither is split here.
+      const unsplit = list && (!whole || /,(?![ \f]|$)|&(?!amp;)(#|[a-z][a-z\d]*;)/i.test(target));
+      const targets = unsplit ? ['srcset ' + target] : list ? target.split(',').map(one => one.trim().split(/[ \f]+/)[0]) : [target];
+      for (const one of targets) if (!add({ target: one, whole: whole && !unsplit }, match.index)) return found;
     }
   }
   const lines = prose.split('\n');
   for (let i = 0, at = 0; i < lines.length; at += lines[i].length + 1, i++) {
-    const escaped = lines[i].replace(/\\./g, '__'), close = escaped.indexOf(']:');
-    if (close < 0) continue;
-    const label = escaped.slice(0, close).replace(/^(?:[ \t]*(?:>|[-*+]|\d{1,9}[.)]))*[ \t]*/, '');
-    // One '[' at the start, or none when the label began on an earlier line.
-    if (label.includes(']') || label.lastIndexOf('[') > 0) continue;
-    let rest = lines[i].slice(close + 2);
-    if (!/[^ \t\r]/.test(rest)) rest = (lines[i + 1] ?? '').replace(/^[ \t>]*/, '');
-    const match = /^[ \t]*(?:<((?:[^<>\\]|\\.)*)>|([^\t\n\v\f\r ]+))(?=[ \t\r]*$|[ \t]+["'(])/.exec(rest);
-    if (!match) continue;
-    const target = match[1] ?? match[2];
-    // '[^' is a footnote where footnotes are supported and a link where they are not: a path is read either way.
-    if (label.startsWith('[^') && !target.includes('/')) continue;
-    if (!add({ target: target.slice(0, MAX_TARGET), whole: target.length <= MAX_TARGET }, at)) break;
+    const escaped = lines[i].replace(/\\./g, '__');
+    // Every ']:' is read, whatever stands before it: a list, quote, footnote or definition list can hold one.
+    for (let close = escaped.indexOf(']:'), seen = 0; close >= 0; close = escaped.indexOf(']:', close + 2)) {
+      if (++seen > MAX_DEFINITIONS) {
+        if (!add({ target: '', whole: false }, at)) return found;
+        break;
+      }
+      let rest = lines[i];
+      SPACE.lastIndex = close + 2;
+      SPACE.exec(rest);
+      let from = SPACE.lastIndex;
+      if (from >= rest.length) {
+        rest = (lines[i + 1] ?? '').replace(/^[ \t\v\f>]*/, '');
+        from = 0;
+      }
+      DEFINED.lastIndex = from;
+      const match = DEFINED.exec(rest);
+      if (!match) continue;
+      const target = match[1] ?? match[2];
+      ENDED.lastIndex = DEFINED.lastIndex;
+      // A destination cut off at the limit is reported, whatever follows it.
+      if ((match[2]?.length ?? 0) <= MAX_TARGET && !ENDED.test(rest)) continue;
+      // '[^' is a footnote where footnotes are supported and a link where they are not: a path is read either way.
+      const open = escaped.lastIndexOf('[', close);
+      if (open >= 0 && escaped[open + 1] === '^' && !target.includes('/')) continue;
+      if (!add({ target: target.slice(0, MAX_TARGET), whole: target.length <= MAX_TARGET }, at)) return found;
+    }
   }
   return found;
 }

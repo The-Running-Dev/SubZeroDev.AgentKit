@@ -331,6 +331,18 @@ it('a relative link that is not a plain path blocks', () => {
     const found = blocked({ ...inside, 'a.md': text });
     assert.ok(found.includes('UnreadableLink') || found.includes('OutsideReference'), JSON.stringify(text.slice(0, 80)));
   }
+  for (const text of [
+    '> <a href=\n> "../../out.md">x</a>', '> <a href\n> ="../../out.md">x</a>', '> <img src=\n> "../../out.md">', '<a href=',
+    '[^1]: [x]: ../../out.md\n\nsee [^1] [x]', 'term\n:   [x]: ../../out.md\n\n[x]', '[x]:\f../../out.md\n\n[x]', '[x]: ../../out.md\f\n\n[x]',
+    '<img srcset="https://example.invalid/a.png,../../out.md 1x">', '<img srcset="https://example.invalid/a.png&#44; ../../out.md">',
+    '<img srcset="https://example.invalid/a.png 1x, ' + ' '.repeat(1100) + '../../out.md 2x">', '[a]: b '.repeat(40),
+  ]) {
+    const found = blocked({ ...inside, 'a.md': text });
+    assert.ok(found.includes('UnreadableLink') || found.includes('OutsideReference'), JSON.stringify(text.slice(0, 80)));
+  }
+  assert.notDeepEqual(blocked({ 'a/b/c/n.md': '<img srcset="../../x.md,y/../../../out.md 1x">\n', 'a/x.md': 'x\n', 'a/out.md': 'x\n' }), []);
+  assert.notDeepEqual(blocked({ 'docs/n.md': '<img srcset="../..\n1x">\n', '..1x/k.md': 'x\n' }), []);
+  assert.deepEqual(blocked({ ...inside, 'a.md': '<img srcset="docs/a.md 1x,\n out.md 2x, https://example.invalid/a?b=1&amp;c=2 3x">\n' }), []);
   assert.deepEqual(blocked({ ...inside, 'a.md': '[a](./docs/a.md#B%20c?d) [b](docs/) <img srcset="docs/a.md 1x, out.md 2x">\n' }), []);
 });
 
