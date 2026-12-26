@@ -109,6 +109,7 @@ test('releases only a version that is raised past every release', () => {
   for (const [tags, version, refusal, state] of [
     [['v1.0.0'], '1.0.0', 'VersionAlreadyReleased', 'Skipped'],
     [['v1.10.0'], '1.9.0', 'VersionNotNewer', 'Refused'],
+    [['v1.0.0', 'v1.1.0'], '1.0.0', 'VersionNotNewer', 'Refused'],
     [[], '1.0', 'VersionInvalid', 'Refused'],
   ] as const) {
     const s = setup({ tags: [...tags], version }), gh = fakeGh();

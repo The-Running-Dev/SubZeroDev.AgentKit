@@ -124,7 +124,7 @@ export function publishRelease(input: ReleaseInput = {}, runner: Runner = run): 
   const version = versionTag(root);
   if (!version.Tag) return end('Refused', 'VersionInvalid', version.Detail);
   result.Tag = version.Tag;
-  if (tags.includes(result.Tag)) return end('Refused', 'VersionAlreadyReleased', `${result.Tag} is already released; raise 'version' in package.json to release.`);
+  if (tags[0] === result.Tag) return end('Refused', 'VersionAlreadyReleased', `${result.Tag} is already released; raise 'version' in package.json to release.`);
   if (stableTags([...tags, result.Tag])[0] !== result.Tag) return end('Refused', 'VersionNotNewer', `${result.Tag} is not newer than ${tags[0]}.`);
   result.PreviousTag = tags[0] ?? '';
   const verify = verifyState(runner, repository, result.HeadSha, input.workflow);
