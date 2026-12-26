@@ -1409,15 +1409,18 @@ has them.
 ### Module boundaries
 
 `lib/skill-snapshot.ts` captures and fingerprints. `lib/skill-inspect.ts` turns a snapshot into a
-report and is a pure function. `lib/skill-gate.ts` owns the state folder. `skill-intake.ts` is the
-command line and the only place that prompts.
+report and is a pure function; `lib/skill-markdown.ts` reads links and front matter for it.
+`lib/skill-gate.ts` owns the state folder. `skill-intake.ts` is the command line and the only place
+that prompts.
 
 ### Control flow
 
 stage → inspect → review → approve → activate → read. Each step re-reads the stored bytes and
 derives the report again, so a stored report is never trusted on its own. Git input is read with
-`rev-parse`, `cat-file` and `ls-tree` in a built environment with no user or system configuration,
-no transport and no replacement objects.
+`cat-file` (and `config --file` for the claimed remote) in a built environment with no user or system
+configuration, no transport and no replacement objects. Git runs in an empty directory of the kit's
+that borrows only the candidate's object files; the kit parses trees itself and checks that each
+object hashes to its name.
 
 ### Failure modes
 

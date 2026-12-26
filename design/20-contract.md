@@ -1365,8 +1365,8 @@ or 2 (bad argument).
 |---|---|---|
 | stage | `--skill`, then `--git --commit --path` or `--directory` | Captures a candidate into quarantine |
 | inspect | `--skill --digest` | Writes the report |
-| review | `--skill --digest` | Asks at the terminal for a decision on each High finding |
-| approve | `--skill --digest [--mode] [--capabilities]` | Asks at the terminal, writes snapshot and receipt |
+| review | `--skill --digest` | Asks at the terminal for `accept` or `reject` on each High finding |
+| approve | `--skill --digest [--mode] [--capabilities]` | Asks for the first twelve characters of the digest, writes snapshot and receipt |
 | activate | `--skill --digest` | Points the skill at an approved snapshot |
 | verify | `--skill` | Read-only check of the active skill |
 | read | `--skill [--file]` | Returns verified text, labelled untrusted |
@@ -1378,33 +1378,69 @@ or 2 (bad argument).
 error must both be terminals, and no option or variable replaces the answer. A terminal does not
 prove a human is there.
 
+A skill id is `name` or `group/name` in lowercase letters, digits, `.`, `_` and `-`; on disk `<skill>`
+is `name` or `group~name`.
+
+`diff` compares `--to` with `--from`, or with the active snapshot when `--from` is not given. It
+derives both reports and writes nothing. It returns `Revoked`, `Files`, `Dependencies`, `Unresolved`,
+`Executables`, `Capabilities`, `Provenance`, `Revision`, `PolicyVersion` and `Complete`, which is
+false when a list may be partial. An approved older side is described by its receipt.
+
 ### States
 
-Computed from the stored files, never stored: `Staged` (no report), `ReviewRequired`, `Blocked`
-(a blocker or a rejected finding), `Eligible` (reviewed), `Approved`, `Active`, `Revoked`, `Tampered`.
-Only `Eligible` can become `Approved`, and only `Approved` can become `Active`.
+Computed from the stored files, never stored: `Staged` (no report, or one from another policy
+version), `ReviewRequired`, `Blocked` (a blocker or a rejected finding), `Eligible` (reviewed,
+including an approval that no longer matches), `Approved`, `Active`, `Revoked`, `Tampered` (a stored
+file differs, or one it stands on is gone). Only `Eligible` can become `Approved`, and only `Approved`
+can become `Active`.
+
+### What blocks
+
+Any `Blocking` finding makes a snapshot ineligible:
+
+- a file that is not UTF-8 text of an allowed type (`.md`, `.markdown`, `.txt`, `.json`, `.yaml`,
+  `.yml`, `.toml`, `.csv`, or an extensionless licence or readme name), a script, a `#!` line or an
+  executable bit;
+- `.gitmodules`, a dependency manifest, or a file that steers a host or developer tool (such as
+  `CLAUDE.md`, `AGENTS.md`, `.env`, `.vscode/` or hook configuration);
+- front matter that is not the plain form the gate reads, or any declared tool or capability;
+- a link that leaves the skill, names a file the snapshot does not hold, or is not read;
+- no `SKILL.md` at the root, or more than 1000 dependencies, unresolved items or requested
+  capabilities.
+
+Links are Markdown links and reference definitions, `href`, `src`, `srcset`, `poster` and `<file:`
+autolinks, inside code as well as prose. Other HTML attributes are not read. A `#` link and an
+`http`, `https` or `mailto` address are passed over. Any other destination must be a relative path of
+ASCII letters, digits, `_ . / -`, then an optional `#` part. One over 1024 characters is not read, nor
+is anything past 10,000 links or a line with more than 32 `]:`.
 
 ### Persisted schemas
 
 All `schemaVersion: 1`. A digest is SHA-256, hex, of canonical JSON (keys sorted, no spaces).
 
-- **Snapshot** — `files: [{path,type:"file",length,sha256,content(base64)}]`, sorted by path. The
-  snapshot digest covers `{fingerprintVersion:1, files:[{path,type,length,sha256}]}`; bytes are never
-  normalized.
-- **Candidate** (`quarantine/<skill>/<digest>.json`) — `skillId`, `source` (git: `repository` as the
-  local configuration claims it, without credentials, `commit`, `path`; directory: `path`),
-  `executables`, the snapshot.
-- **Report** (`reports/<skill>/<digest>.report.json`) — `policyVersion`, `source`, `snapshotDigest`,
-  `inventory`, `dependencies`, `unresolved`, `capabilities:{requested,inferred,hostEnforced:[]}`,
-  `findings:[{id,code,severity,certainty,path,line,message}]`, `completeness`, `limitations`,
+- **Snapshot** (`snapshots/<skill>/<digest>.json`, written by `approve`) —
+  `files: [{path,type:"file",length,sha256,content(base64)}]`, sorted by path. The snapshot digest
+  covers `{fingerprintVersion:1, files:[{path,type,length,sha256}]}`; bytes are never normalized.
+- **Candidate** (`quarantine/<skill>/<digest>.json`) — `kind`, `skillId`, `snapshotDigest`, `source`
+  (git: `repository`, `commit`, `path`; directory: `path`), `executables`, the snapshot. `repository`
+  is what the local configuration claims: an `http`, `https`, `ssh` or `git` address without user,
+  query or fragment, or `git@host:path`; any other form is null.
+- **Report** (`reports/<skill>/<digest>.report.json`) — `policyVersion`, `skillId`, `source`,
+  `snapshotDigest`, `inventory`, `frontMatter`, `dependencies`, `unresolved`,
+  `capabilities:{requested,inferred,approvable,hostEnforced:[]}`,
+  `findings:[{id,code,severity,certainty,path,line,message,excerpt?}]`, `completeness`, `limitations`,
   `activation:{eligible,mode,blockers}`. It has no timestamp: it is derived again from the snapshot
   wherever it is relied on.
-- **Review** (`…review.json`) — `reportDigest`, `policyVersion`, `dispositions`, `reviewedAt`.
+- **Review** (`…review.json`) — `kind`, `reportDigest`, `policyVersion`, `dispositions`, `reviewedAt`.
 - **Receipt** (`approvals/<skill>/<digest>.json`) — `skillId`, `source`, `snapshotDigest`,
   `reviewDigest` (report digest, dispositions, mode, capabilities), `policyVersion`,
-  `approval:{approvedAt,mode:"reference-only",capabilities:["read-candidate"]}`.
-- **Revocation** (`approvals/.revoked/<digest>.json`) and **active pointer**
-  (`active/<skill>.json`: `kind`, `skillId`, `snapshotDigest`, `receiptDigest`).
+  `approval:{approvedAt,mode:"reference-only",capabilities:["read-candidate"]}`. `activate`, `verify`
+  and `read` derive the report again and require the review and receipt to match it.
+- **Revocation** (`approvals/.revoked/<digest>.json`: `snapshotDigest`, `skillId`, `revokedAt`) — keyed
+  by the digest alone, so the same bytes are revoked under every skill id.
+- **Active pointer** (`active/<skill>.json`: `kind`, `skillId`, `snapshotDigest`, `receiptDigest`).
+- **Lock** (`locks/<skill>.lock`) — taken by `approve`, `activate` and `revoke`; no command takes one
+  over.
 
 A receipt, review or pointer found inside a candidate is candidate text and is never read as one.
 
@@ -1412,12 +1448,12 @@ A receipt, review or pointer found inside a candidate is candidate text and is n
 
 | Code | When |
 |---|---|
-| `UnsafePath`, `PathCollision`, `LinkRejected`, `HardlinkRejected`, `SpecialFile`, `Submodule`, `LfsPointer`, `LimitExceeded` (256 files, 1 MiB a file, 10 MiB), `Unreadable`, `MissingObject`, `NotACommit`, `Unstable` | `stage`; nothing is stored |
+| `UnsafePath`, `PathCollision`, `LinkRejected` (also a Git directory that borrows another store: linked worktree, alternates, `.git` file), `HardlinkRejected`, `SpecialFile`, `Submodule`, `LfsPointer`, `LimitExceeded` (256 files, 1 MiB a file, 10 MiB, 512 directories, depth 16, 400 characters a path, 255 bytes a name), `Unreadable`, `MissingObject`, `NotACommit`, `Unstable` | `stage`; nothing is stored |
 | `NotFound`, `Tampered` | the stored material is absent or does not match its digest |
 | `Blocked`, `ReviewMissing`, `ReviewStale`, `ReviewRejected` | `approve` |
 | `UnsupportedCapability`, `IsolationUnavailable` | a capability or mode the kit cannot enforce |
 | `NotInteractive`, `NotConfirmed` | `review`, `approve`; nothing is written |
-| `NotApproved`, `ApprovalStale`, `Revoked`, `NotActive` | `activate`, `verify`, `read` |
+| `NotApproved`, `ApprovalStale`, `Revoked`, `NotActive` | `activate`, `verify`, `read`; `NotActive` also `diff` without `--from` |
 | `Locked`, `OccupiedDestination` | another holder's lock or file; left as found |
 
 ### Security boundaries
