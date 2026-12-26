@@ -127,7 +127,7 @@ export function updateNotice(root: string, home: string, env = process.env, runn
     if (requested === 'latest stable') {
       targetName = stableTags(git(['ls-remote', '--tags', '--refs', 'origin']).split(/\r?\n/).map(l => l.split(/\s+/, 2)[1]?.replace(/^refs\/tags\//, '') || ''))[0] || '';
       if (targetName) { git(['fetch', '--quiet', 'origin', `+refs/tags/${targetName}:refs/tags/${targetName}`], 60000); target = git(['rev-parse', '--verify', `refs/tags/${targetName}^{commit}`]); }
-    } else if (version && !version.startsWith('-') && !/^[0-9a-f]{7,40}$/i.test(version) && !/^v\d+\.\d+\.\d+/.test(version)) {
+    } else if (version && !version.startsWith('-') && !/^[0-9a-f]{7,40}$/i.test(version) && !stableTags([version]).length) {
       git(['fetch', '--quiet', 'origin', `+refs/heads/${version}:refs/remotes/origin/${version}`], 60000);
       targetName = `origin/${version}`; target = git(['rev-parse', '--verify', `refs/remotes/origin/${version}^{commit}`]); upgradeArgs = ['--version', version];
     }
