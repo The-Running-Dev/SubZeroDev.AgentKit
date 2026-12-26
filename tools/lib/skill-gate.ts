@@ -322,13 +322,14 @@ export function diff(home: string, skillId: string, to: string, from?: string) {
   const decided = receipt ?? readRecord(reportPath(home, skillId, base));
   return {
     State: 'Compared', SkillId: skillId, From: base, To: to,
+    Revoked: { From: Boolean(stat(revocationPath(home, base))), To: Boolean(stat(revocationPath(home, to))) },
     Files: {
       Added: files.Added.map(f => f.path),
       Changed: after.inventory.filter(f => hashes.has(f.path) && hashes.get(f.path) !== f.sha256).map(f => f.path),
       Removed: files.Removed.map(f => f.path),
     },
     Dependencies: delta(before.dependencies, after.dependencies, dependency),
-    Unresolved: delta(before.unresolved, after.unresolved, item => item),
+    Unresolved: delta(before.unresolved, after.unresolved, item => item.replace(/:\d+: /, ': ')),
     Executables: changed(receipt ? [] : executables(base), executables(to)),
     Capabilities: {
       Requested: delta(before.capabilities.requested, after.capabilities.requested, capability),

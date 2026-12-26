@@ -9,7 +9,7 @@ A gate for skills somebody else wrote. It captures a candidate, reports on it, r
 
 ## What can be approved
 
-A self-contained set of text files, read back as reference. Nothing is installed into a host, registered as a command or run. A report blocks, among other things: scripts, binaries and executable files, dependency manifests, submodules, host configuration, files the skill names and does not supply, links it cannot read plainly, and requested tool access. There is no other mode: asking for one, or for a capability beyond `read-candidate`, is refused.
+A self-contained set of text files, read back as reference. Nothing is installed into a host, registered as a command or run. A report blocks, among other things: scripts, binaries and executable files, dependency manifests, submodules, host configuration, files a Markdown link points to and the skill does not supply, links it cannot read plainly, and requested tool access. There is no other mode: asking for one, or for a capability beyond `read-candidate`, is refused.
 
 ## Using it
 
@@ -40,7 +40,7 @@ node tools/skill-intake.ts list [--skill <owner/name>]
 An approval covers one snapshot. A new upstream commit or a moved tag changes nothing approved or active.
 
 1. Get the new revision yourself and `stage` it under the same skill name.
-2. `diff --skill <owner/name> --to <new digest>` compares it with the active snapshot: files added, changed and removed, and changes in dependencies, capabilities, executable files, provenance, revision and policy version. It writes nothing. Name `--from` when nothing is active. `Complete: false` means a list could not be read in full, so read the changed files yourself.
+2. `diff --skill <owner/name> --to <new digest>` compares it with the active snapshot: files added, changed and removed, and changes in dependencies, capabilities, executable files, provenance, revision, revocation and policy version. It writes nothing. Name `--from` when nothing is active. `Complete: false` means a list could not be read in full, so read the changed files yourself. A commit that changes no byte keeps the first staged revision.
 3. `inspect`, `review`, `approve` and `activate` the new snapshot. Until then, and if any step fails, the old one stays active.
 
 One exception: staging the same bytes with a file newly marked executable changes the stored snapshot itself. An approval of it stops verifying and reading, the snapshot stays blocked, and `diff` shows the file under `Executables`.
