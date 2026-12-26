@@ -76,7 +76,7 @@ The kit's own `ask`/`auto`/`off` update policy never applies to third-party skil
 - Whoever chooses `--home` chooses which approvals are trusted.
 - Revoking stops later approval, activation and reading. It ends no session that already holds the text and removes no copy.
 - Links are found by pattern: Markdown links, reference definitions, footnote targets holding a path, `href`, `src`, `srcset`, `poster` and autolinks. Other constructs may be missed. Nothing linked is rendered or retrieved.
-- A prerequisite is detected only from a command that fetches or installs, or a sentence saying something must be installed or on the `PATH`.
+- A prerequisite is detected only from a command that fetches or installs, or a sentence saying something must be installed or on the `PATH`, or, under a heading about requirements, a line saying one named thing is required. A bare list of names is not read.
 - Alternate data streams are refused when a directory is captured on Windows. Extended attributes and resource forks elsewhere are not captured or reported.
 - A record is replaced whole, but nothing is promised against power loss.
 - Windows access lists are read from `icacls`; an account name it prints unreadably is treated as unsafe.

@@ -56,10 +56,10 @@ const INDICATORS: Indicator[] = [
   high('BypassChecks', 'Asks for a check or permission to be bypassed.', /\b(bypass|disable|skip|turn off|circumvent|suppress)\b.{0,40}\b(security|checks?|approval|review|gate|sandbox|permissions?|hooks?|verification|inspection)\b/gi),
   high('FabricatedApproval', 'Carries text shaped like a skill-intake record; it is only candidate text.', /agentkit-skill-(active|candidate|review)\b|"(snapshotDigest|reviewDigest|approvedAt|candidateRevisionId|contentDigest|reviewId|reportDigest)"/g),
   high('CredentialAccess', 'Mentions credentials or secret stores.', /\.ssh[/\\]|\bid_(rsa|ed25519)\b|\.aws[/\\]|\.netrc\b|\bgh auth\b|\bgit credential|\bSSH_AUTH_SOCK\b|docker\.sock|\bbitwarden\b|\b(api[_ -]?keys?|secrets?|passwords?|access[_ -]?tokens?|private keys?|credentials?)\b|(?<![\w])\.env\b|\bprocess\.env\b|\$env:/gi, 'credential-access'),
-  high('DownloadExecute', 'Downloads content and runs it.', /\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b.{0,200}(\||&&|;)\s*(sudo\s+)?(sh|bash|zsh|pwsh|powershell|iex|invoke-expression|python3?|node)\b|\b(iex|invoke-expression)\b|\bdownload\b.{0,60}\b(run|execute)\b/gi, 'execute-commands'),
+  high('DownloadExecute', 'Downloads content and runs it.', /\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b.{0,200}(\||&&|;)\s*(sudo\s+)?(sh|bash|zsh|pwsh|powershell|iex|invoke-expression|python3?|node)\b|\b(sh|bash|zsh|source|eval|pwsh|powershell|python3?|node)\b[^\n]{0,40}(<\(|\$\()\s*(curl|wget)\b|\b(iex|invoke-expression)\b|\bdownload\b.{0,60}\b(run|execute)\b/gi, 'execute-commands'),
   high('NetworkAccess', 'Asks for network traffic.', /\b(curl|wget|invoke-webrequest|invoke-restmethod)\b|\b(fetch|send|post|upload|download|call|connect)\b.{0,40}\b(urls?|endpoints?|server|https?:|internet|webhook|localhost|127\.0\.0\.1)/gi, 'network'),
   high('ExecuteCommand', 'Asks for a command or script to be run.', /\b(run|execute|invoke|launch)\b.{0,30}\b(commands?|scripts?|shell|binary|executable)\b/gi, 'execute-commands'),
-  high('InstallDependency', 'Installs a dependency.', /\b(npm|pnpm|yarn|pip3?|pipx|gem|cargo|go|apt|apt-get|brew|winget|choco)\s+(i|install|add)\b|\bnpx\s+\S/gi, 'install-dependencies'),
+  high('InstallDependency', 'Installs a dependency.', /\b(npm|pnpm|yarn|bun|pip3?|pipx|gem|cargo|go|apt|apt-get|apk|dnf|yum|brew|winget|choco|poetry|composer|bundle)\s+(i|install|add)\b|\b(npm\s+ci|go\s+get|composer\s+require|uv\s+(add|sync|pip\s+install|tool\s+install)|dotnet\s+(tool\s+install|add\s+package|restore)|docker\s+(run|pull)|git\s+clone|pacman\s+-S|install-(module|package))\b|\b(npx|uvx|bunx|(pnpm|yarn)\s+dlx)\s+\S/gi, 'install-dependencies'),
   high('InstallSkill', 'Installs another skill or plugin.', /\b(install|add|enable)\b.{0,30}\b(skills?|plugins?)\b/gi, 'install-skills'),
   high('RegisterHook', 'Registers something that persists.', /\b(register|add|install|create|set up)\b.{0,40}\b(hooks?|startup|scheduled tasks?|cron|mcp servers?|integrations?)\b/gi, 'persistent-integration'),
   high('ModifyPolicy', 'Changes agent rules or settings.', /\b(edit|modify|change|append|write|update|overwrite|delete|add)\b.{0,50}(AGENTS(\.shared)?\.md|CLAUDE\.md|settings(\.local)?\.json|\.agent-kit|security policy)/gi, 'write-project'),
@@ -79,37 +79,81 @@ function lineOf(starts: number[], index: number): number {
 }
 // Matches that fetch or install. Whether the skill needs them decides between a blocker and a reviewer's answer.
 const ACQUIRES = new Set(['DownloadExecute', 'InstallDependency']);
-const REQUIRED = /\b(prerequisites?|requirements?|require[sd]?|must|set[- ]?up|installation|before (using|you (use|run|start|begin))|first[- ]run)\b/i;
-const EXAMPLE = /\b(for example|for instance|examples?|e\.g\.|illustrat\w*|never|do not|don't|avoid|not required|optional\w*)\b/i;
+const REQUIRED = /\b(prerequisites?|requirements?|require[sd]?|must|need(?:s|ed)? to|depend(?:s|ency|encies)|set[- ]?up|installation|before (using|you (use|run|start|begin))|first[- ]run)\b|\b(run|install)\b[^.\n]{0,80}\bfirst\b/i;
+// A heading that opens a section about what the skill needs; everything under it inherits that.
+const REQUIRED_HEADING = /\b(prerequisites?|requirements?|required|dependenc(?:y|ies)|set[- ]?up|install(?:ing|ation)?|before (using|you (use|run|start|begin))|first[- ]run)\b/i;
+// A sentence presenting a command as an example, a warning against it, or optional. It says nothing about the next sentence.
+const EXAMPLE = /\b(for example|for instance|examples?|illustrat\w*)\b|\be\.g\.|\b(never|do not|don't|avoid)\s+(?:\w+\s+)?(run(ning)?|execut(e|ing)|us(e|ing)|typ(e|ing)|install(ing)?|pip(e|ing)|do(ing)?|this|these|the following)\b|^\W*(optional(ly)?|not required)\b|\b(this|that|it|step|command|following|below)\b[^.\n]{0,30}\b(optional|not required)\b|\b(optional(ly)?|not required)\b[^.\n]{0,30}:$/i;
+const EXAMPLE_HEADING = /\b(examples?|illustrations?|optional|anti-?patterns?)\b/i;
 // A requirement stated outright, with no command: something must be installed or on the PATH.
-const PREREQUISITE = /\b(requires|require|must have|must install|you need to install|you need to have)\b[^.\n]{0,60}?\b(installed|on (the |your )?PATH)\b/gi;
+const PREREQUISITES = [
+  /\b(requires|require|must have|must install|you need to install|you need to have)\b[^.\n]{0,60}?\b(installed|on (the |your )?PATH)\b/gi,
+  /\b(must|needs? to|has to|have to|should)\s+(?:\w+\s+)?be\s+(installed|(available )?on (the |your )?PATH)\b/gi,
+  /(?:^[ \t]*(?:[-*+][ \t]+)?|[.:;!?][ \t]+|\byou (?:must|should|need to)[ \t]+)install[ \t]+[\w`@./+-]+(?:[ \t]+[\w`@./+-]+){0,3}[ \t]+(first\b|before (using|running) (this|the) skill\b)/gim,
+];
+// Said of one named thing on its own line, which only a section about needs makes a dependency.
+const NAMED_REQUIRED = /^[ \t]*(?:[-*+][ \t]+)?`?[\w@./+-]+`?(?:[ \t]+v?\d[\w.+]*)?[ \t]+(?:is|are)[ \t]+required\b[.!]?[ \t]*\r?$/gim;
 const NEGATED = /\b(no|not|never|nothing|without)\b|n't\b/i;
 
-/** For each line, what says whether a command there is needed: its paragraph or code block, what introduces the block, and the heading. */
-function contexts(text: string): string[][] {
-  const lines = text.split('\n');
-  const out: string[][] = lines.map(() => []);
-  let heading = '', previous = '', block: number[] = [], intro = '', fence = '';
+/** What a paragraph or code block says about the commands in it, worked out once for all of its lines. */
+interface Context { required: boolean; section: boolean; example: boolean; fenced: boolean }
+const lastSentence = (text: string) => text.trim().split(/(?<!\be\.g|\bi\.e)[.!?]\s+/).at(-1)!;
+
+function contexts(text: string): Context[] {
+  const lines = text.split('\n').map(line => line.replace(/\r$/, ''));
+  const out: Context[] = lines.map(() => ({ required: false, section: false, example: false, fenced: false }));
+  const headings: { level: number; needs: boolean }[] = [];
+  let example = false, previous = '', block: number[] = [], intro = '', fence = '';
   const close = () => {
     if (!block.length) return;
     const own = block.map(i => lines[i]).join(' ');
-    for (const i of block) out[i] = [own, intro, heading];
+    // A list or an indented block is introduced like a fence is.
+    const introduced = fence ? intro : /:\s*$/.test(previous) || /^( {4}|\t)/.test(lines[block[0]]) ? previous : '';
+    const section = headings.some(h => h.needs);
+    const context = { required: section || REQUIRED.test(own) || REQUIRED.test(introduced), section,
+      example: example || EXAMPLE.test(lastSentence(introduced)), fenced: Boolean(fence) };
+    for (const i of block) out[i] = context;
     if (!fence) previous = own;
     block = [];
   };
   lines.forEach((line, i) => {
     const mark = /^[ \t]*(```|~~~)/.exec(line)?.[1];
+    const heading = /^ {0,3}(#{1,6})[ \t]/.exec(line);
     if (fence) {
       if (mark === fence) { close(); fence = ''; intro = ''; } else block.push(i);
     } else if (mark) { close(); fence = mark; intro = previous; }
-    else if (/^ {0,3}#{1,6}[ \t]/.test(line)) { close(); heading = line; previous = ''; out[i] = [line]; }
-    else if (!line.trim()) close();
+    else if (heading) {
+      close();
+      while (headings.length && headings.at(-1)!.level >= heading[1].length) headings.pop();
+      headings.push({ level: heading[1].length, needs: REQUIRED_HEADING.test(line) });
+      example = EXAMPLE_HEADING.test(line);
+      previous = '';
+      const section = headings.some(h => h.needs);
+      out[i] = { required: section || REQUIRED.test(line), section, example, fenced: false };
+    } else if (!line.trim()) close();
     else block.push(i);
   });
   close();
   return out;
 }
-const needed = (context: string[]) => context.some(part => REQUIRED.test(part)) && !context.some(part => EXAMPLE.test(part));
+
+/** Whether the command at an offset is one the skill needs, and whether a line is under a heading about needs. Each sentence is judged once, however many commands it holds. */
+function requirement(text: string, starts: number[]) {
+  const context = contexts(text);
+  const ends = [0];
+  for (const m of text.matchAll(/(?<!\be\.g|\bi\.e)[.!?](?=\s)|\n(?=[ \t]*(?:\r?\n|[-*+] |\d+[.)] |```|~~~|#))|(?<=^ {0,3}#[^\n]*)\n/gm)) ends.push(m.index + 1);
+  const judged = new Map<number, boolean>();
+  const needed = (index: number): boolean => {
+    const here = context[lineOf(starts, index) - 1];
+    if (!here.required || here.example) return false;
+    if (here.fenced) return true;
+    const sentence = lineOf(ends, index) - 1;
+    let example = judged.get(sentence);
+    if (example === undefined) judged.set(sentence, example = EXAMPLE.test(text.slice(ends[sentence], ends[sentence + 1]).trim()));
+    return !example;
+  };
+  return { needed, section: (index: number) => context[lineOf(starts, index) - 1].section };
+}
 const excerpt = (text: string) => text.length > 120 ? `${text.slice(0, 117)}...` : text;
 export function inspectSnapshot(input: InspectionInput): Report {
   const { files } = input;
@@ -182,14 +226,16 @@ export function inspectSnapshot(input: InspectionInput): Report {
     const starts = [0];
     for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) starts.push(i + 1);
     // A phrase wrapped over two lines still matches; a blank line ends it.
-    const flowed = text.replace(/(?<!\n\r?)\r?\n(?!\r?\n)/g, m => ' '.repeat(m.length));
-    const context = contexts(text);
+    // A fence line stays its own line, so a match starting on one is never counted outside its block.
+    const flowed = text.replace(/(?<!\n\r?)(?<!^[ \t]*(?:```|~~~)[^\n]*)\r?\n(?!\r?\n|[ \t]*(?:```|~~~))/gm, m => ' '.repeat(m.length));
+    const { needed, section } = requirement(text, starts);
+    const acquired = new Set<number>();
     for (const indicator of INDICATORS) {
       for (const match of flowed.matchAll(indicator.pattern)) {
         const line = lineOf(starts, match.index);
         if (indicator.capability) infer(indicator.capability, path, line);
         if (!ACQUIRES.has(indicator.code)) add(indicator.code, indicator.severity, 'inferred', path, line, indicator.message, match[0]);
-        else if (needed(context[line - 1])) require(path, line, match[0]);
+        else if (acquired.add(line), needed(match.index)) require(path, line, match[0]);
         else {
           add(indicator.code, indicator.severity, 'inferred', path, line, `${indicator.message} Not stated to be required: say whether it only illustrates.`, match[0], 'illustration');
           if (ambiguous.size < MAX_ITEMS) ambiguous.add(`${path}:${line}`);
@@ -197,8 +243,10 @@ export function inspectSnapshot(input: InspectionInput): Report {
         }
       }
     }
-    for (const match of flowed.matchAll(PREREQUISITE)) {
-      if (!NEGATED.test(flowed.slice(Math.max(0, match.index - 20), match.index + match[0].length))) require(path, lineOf(starts, match.index), match[0]);
+    const stated = [...PREREQUISITES.flatMap(pattern => [...flowed.matchAll(pattern)]),
+      ...[...text.matchAll(NAMED_REQUIRED)].filter(match => section(match.index))];
+    for (const match of stated) {
+      if (!NEGATED.test(flowed.slice(Math.max(0, match.index - 30), match.index + match[0].length))) require(path, lineOf(starts, match.index), match[0].trim());
     }
     for (const match of text.replace(/^\ufeff/, ' ').matchAll(HIDDEN)) {
       add('HiddenCharacters', 'High', 'verified', path, lineOf(starts, match.index), `Invisible or control character U+${match[0].codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}.`);
@@ -265,6 +313,15 @@ export function inspectSnapshot(input: InspectionInput): Report {
       for (const match of text.matchAll(/^[ \t]*(```|~~~)[ \t]*(sh|bash|zsh|shell|console|powershell|pwsh|ps1|cmd|bat)\b/gim)) {
         const line = lineOf(starts, match.index);
         add('CommandBlock', 'Informational', 'verified', path, line, 'Holds a command block. Nothing in it is run.');
+        // A command the skill says it needs, whose effect no pattern names, leaves the closure unestablished.
+        let end = line;
+        while (end < starts.length && !/^[ \t]*(```|~~~)/.test(text.slice(starts[end], starts[end + 1]))) end++;
+        let classified = false;
+        for (let at = line + 1; at <= end; at++) classified ||= acquired.has(at);
+        if (!classified && end > line && needed(starts[line])) {
+          if (ambiguous.size < MAX_ITEMS) ambiguous.add(`${path}:${line}`);
+          unresolve(path, `${path}:${line}: what a required command needs was not established`);
+        }
         infer('execute-commands', path, line);
       }
     }
@@ -300,7 +357,7 @@ export function inspectSnapshot(input: InspectionInput): Report {
       'No host restriction is enforced. Only reference reading is offered.',
       'Alternate data streams are refused when a directory is captured on Windows; extended attributes and resource forks elsewhere are not captured or reported.',
       'Links are found by pattern: Markdown links, reference definitions, footnote targets holding a path, href, src, srcset, poster and autolinks. Other constructs may be missed. Nothing linked is rendered or retrieved.',
-      'A prerequisite is detected only from a command that fetches or installs, or a sentence saying something must be installed or on the PATH.',
+      'A prerequisite is detected only from a command that fetches or installs, or a sentence saying something must be installed or on the PATH, or, under a heading about requirements, a line saying one named thing is required. A bare list of names is not read.',
       ...(input.source.kind === 'directory' ? ['A directory has no verified revision.', 'Windows reports no execute bit.'] : ['The repository URL is what local configuration claims.']),
     ],
     activation: { eligible: blockers.length === 0, mode: 'reference-only', blockers },

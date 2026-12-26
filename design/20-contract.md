@@ -1437,11 +1437,15 @@ Any `Blocking` finding makes a revision ineligible, and no review overrides one:
   capabilities.
 
 **Commands that fetch or install.** `DownloadExecute` and `InstallDependency` matches are
-`RequiredDependency` (`Blocking`) when the paragraph holding the command, the one introducing its
-code block, or the nearest heading says it is required (prerequisite, requirement, required, must,
-setup, installation, before using, first run) and does not present it as an example or a warning
-against it. A sentence saying something must be installed or be on the PATH is
-`RequiredDependency` too, unless it is negated. Otherwise the finding is `High` with `disposition: "illustration"`: the reviewer types
+`RequiredDependency` (`Blocking`) when the paragraph or code block holding the command, what
+introduces that block, or a heading it sits under says it is required (prerequisite, requirement,
+required, must, need to, dependency, setup, installation, before using, first run). It is not, when
+the sentence introducing the command, or its nearest heading, presents it as an example, a warning
+against it or optional; no other sentence cancels a requirement. A sentence saying something must
+be installed or be on the PATH, or to install something first, is `RequiredDependency` too, unless
+it is negated, and so is a line under a heading about requirements saying one named thing is
+required. A required shell block that no pattern recognises is listed as unresolved and leaves
+`dependencyClosure.complete` false. Otherwise the finding is `High` with `disposition: "illustration"`: the reviewer types
 `illustrative`, `required` or `reject`, and only `illustrative` leaves the revision eligible. The
 answer is bound to that report and authorizes no execution. An ordinary URL is neither.
 
