@@ -4,6 +4,8 @@ You are an agent. The normal case: you are working **in the kit** and have been 
 
 **Most repositories never need this procedure.** `/interview`, `/design`, `/plan`, `/next` and `/fix` each run `tools/ensure-project-files.ts`, which creates what that command needs — the design documents it writes, the pointer section, the `commit-msg` hook — where each is absent, and leaves anything already there alone. A repository with no agent instructions of its own is set up by its first command. This procedure is for the case that needs judgement: a target that already has `AGENTS.md`/`CLAUDE.md`, issue templates, a `design/` or a `commit-msg` hook of its own.
 
+This procedure reconciles AgentKit-owned artifacts with a target repository. It does not install or authorize third-party skills. Third-party skill intake follows [the separate security gate](docs/skill-security.md). Preserve existing install behavior.
+
 **Installing is a reconciliation, not a copy.** A target repository that already has agent instructions has them for a reason, and those reasons are usually better informed than this kit's defaults — they were written against a real codebase. Where the kit and the target disagree, that is a finding to report, not a file to overwrite.
 
 The kit's own `AGENTS.shared.md` binds you while you do this — staging by named path above all. This procedure adds its own rules on top: read completely before editing, write nothing in phases 0–2, and present the decisions one at a time for sign-off (phase 3).

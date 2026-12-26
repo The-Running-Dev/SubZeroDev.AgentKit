@@ -11,6 +11,7 @@ export const options = {
   home: { type: 'string' }, skill: { type: 'string' }, digest: { type: 'string' },
   git: { type: 'string' }, commit: { type: 'string' }, path: { type: 'string' }, directory: { type: 'string' },
   mode: { type: 'string' }, capabilities: { type: 'string' }, file: { type: 'string' },
+  from: { type: 'string' }, to: { type: 'string' },
 } as const;
 type Values = ReturnType<typeof parseOptions<typeof options>>;
 
@@ -22,6 +23,7 @@ export const COMMANDS: Record<string, (keyof typeof options)[]> = {
   activate: ['skill', 'digest'],
   verify: ['skill'],
   read: ['skill', 'file'],
+  diff: ['skill', 'from', 'to'],
   revoke: ['skill', 'digest'],
   list: ['skill'],
 };
@@ -55,6 +57,7 @@ function parse(args: string[]): { command: string; values: Values } {
     if (command !== 'list') requiredOption(values.skill, 'skill');
     if (values.skill) checkSkillId(values.skill);
     if (COMMANDS[command].includes('digest')) requiredOption(values.digest, 'digest');
+    if (command === 'diff') requiredOption(values.to, 'to');
     if (command === 'stage') {
       if (!values.git === !values.directory) throw new Usage('Give either --git or --directory.');
       if (values.git) { requiredOption(values.commit, 'commit'); requiredOption(values.path, 'path'); }
@@ -77,6 +80,7 @@ export function runCommand(command: string, values: Values): object | Promise<ob
     case 'activate': return gate.activate(home, values.skill!, values.digest!);
     case 'verify': return gate.verify(home, values.skill!);
     case 'read': return gate.read(home, values.skill!, values.file);
+    case 'diff': return gate.diff(home, values.skill!, values.to!, values.from);
     case 'revoke': return gate.revoke(home, values.skill!, values.digest!);
     default: return { State: 'Listed', Skills: gate.list(home, values.skill) };
   }

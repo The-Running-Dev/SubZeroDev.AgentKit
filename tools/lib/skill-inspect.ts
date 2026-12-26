@@ -18,7 +18,7 @@ export type Certainty = 'verified' | 'inferred' | 'unknown';
 export interface Finding { id: string; code: string; severity: Severity; certainty: Certainty; path: string; line: number | null; message: string; excerpt?: string }
 export interface Dependency { name: string; version: string | null; relation: 'direct' | 'transitive' | 'remote' | 'runtime'; declaredIn: string; line: number | null; inspected: false }
 export interface Capability { name: string; path: string; line: number | null }
-export interface InspectionInput { skillId: string; source: Source; executables: string[]; digest: string; files: Map<string, Buffer> }
+export interface InspectionInput { skillId: string; source: Source; executables: string[]; digest: string; files: Map<string, Buffer>; /** Keep long values whole: a comparison must not miss a change past the cut. */ full?: boolean }
 export interface Report {
   schemaVersion: 1; policyVersion: number; skillId: string; source: Source; snapshotDigest: string;
   inventory: { path: string; length: number; sha256: string; kind: string }[];
@@ -78,6 +78,7 @@ function lineOf(starts: number[], index: number): number {
 const excerpt = (text: string) => text.length > 120 ? `${text.slice(0, 117)}...` : text;
 export function inspectSnapshot(input: InspectionInput): Report {
   const { files } = input;
+  const cut = input.full ? (text: string) => text : excerpt;
   const found: Omit<Finding, 'id'>[] = [];
   const counts = new Map<string, { n: number; last: Omit<Finding, 'id'> | null }>();
   const add = (code: string, severity: Severity, certainty: Certainty, path: string, line: number | null, message: string, text?: string) => {
@@ -88,7 +89,7 @@ export function inspectSnapshot(input: InspectionInput): Report {
       if (count.n === PER_CODE_PER_FILE + 1) count.last!.message += ' (more in this file)';
       return;
     }
-    count.last = { code, severity, certainty, path, line, message, ...(text === undefined ? {} : { excerpt: excerpt(text) }) };
+    count.last = { code, severity, certainty, path, line, message, ...(text === undefined ? {} : { excerpt: cut(text) }) };
     found.push(count.last);
   };
   const requested: Report['capabilities']['requested'] = [], inferred: Capability[] = [];
@@ -156,7 +157,7 @@ export function inspectSnapshot(input: InspectionInput): Report {
       const line = lineOf(starts, match.index);
       add('ExternalReference', 'Informational', 'verified', path, line, 'Refers to content outside the snapshot.', match[0]);
       const key = `remote\0${path}\0${match[0]}`;
-      if (!seen.has(key)) { seen.add(key); depend({ name: excerpt(match[0]), version: null, relation: 'remote', declaredIn: path, line, inspected: false }); }
+      if (!seen.has(key)) { seen.add(key); depend({ name: cut(match[0]), version: null, relation: 'remote', declaredIn: path, line, inspected: false }); }
     }
 
     // Requested capabilities: declarations in front matter or invocation metadata. All are refused.
@@ -177,11 +178,11 @@ export function inspectSnapshot(input: InspectionInput): Report {
     if (block) {
       const matter = readFrontMatter(block);
       if (matter.malformed !== null) add('MalformedFrontMatter', 'Blocking', 'verified', path, first + matter.malformed, 'Front matter is not in the plain form the gate reads.');
-      if (markdown && path === 'SKILL.md') frontMatter = Object.fromEntries(matter.top.map(([key, value]) => [key, excerpt(value)]));
+      if (markdown && path === 'SKILL.md') frontMatter = Object.fromEntries(matter.top.map(([key, value]) => [key, cut(value)]));
       for (const declaration of matter.declarations) {
         const key = declaration.key.toLowerCase().replace(/[-_]/g, ''), line = first + declaration.line;
         const values = key === 'hooks' ? ['hook-registration'] : key === 'mcpservers' ? ['mcp-access'] : key === 'permissions' ? ['permissions']
-          : declaration.values.map(v => `tool:${excerpt(v)}`);
+          : declaration.values.map(v => `tool:${cut(v)}`);
         for (const value of values.length ? values : ['tool:unspecified']) {
           if (room('requested capabilities', requested.length, path)) requested.push({ name: value, path, line, decision: 'Denied' });
         }
@@ -205,7 +206,7 @@ export function inspectSnapshot(input: InspectionInput): Report {
           unreadable();
         } else if (joined !== '.' && !files.has(joined) && !directories.has(joined)) {
           add('MissingReference', 'Blocking', 'verified', path, line, 'Refers to a file the snapshot does not hold.', target);
-          unresolve(path, `${excerpt(joined)}: referenced by ${path} and not supplied`);
+          unresolve(path, `${cut(joined)}: referenced by ${path} and not supplied`);
         }
       }
       for (const match of text.matchAll(/^[ \t]*(```|~~~)[ \t]*(sh|bash|zsh|shell|console|powershell|pwsh|ps1|cmd|bat)\b/gim)) {
@@ -218,7 +219,7 @@ export function inspectSnapshot(input: InspectionInput): Report {
     if (manifest) {
       add('DependencyManifest', 'Blocking', 'verified', path, null, 'Needs dependencies the gate does not install or activate.');
       infer('install-dependencies', path, null);
-      readManifest(path, name, text, depend, what => unresolve(path, what), (line, message) => add('InstallHook', 'High', 'verified', path, line, message));
+      readManifest(path, name, text, depend, cut, what => unresolve(path, what), (line, message) => add('InstallHook', 'High', 'verified', path, line, message));
     }
   }
 
@@ -245,9 +246,9 @@ export function inspectSnapshot(input: InspectionInput): Report {
   };
 }
 
-function readManifest(path: string, name: string, text: string, depend: (item: Dependency) => void, unresolve: (what: string) => void, hook: (line: number | null, message: string) => void): void {
+function readManifest(path: string, name: string, text: string, depend: (item: Dependency) => void, cut: (text: string) => string, unresolve: (what: string) => void, hook: (line: number | null, message: string) => void): void {
   const declare = (dep: string, version: unknown, relation: Dependency['relation'], line: number | null) =>
-    depend({ name: excerpt(dep), version: typeof version === 'string' ? excerpt(version) : null, relation, declaredIn: path, line, inspected: false });
+    depend({ name: cut(dep), version: typeof version === 'string' ? cut(version) : null, relation, declaredIn: path, line, inspected: false });
   if (isRequirements(path)) {
     text.split(/\r?\n/).forEach((raw, i) => {
       const line = raw.replace(/(^|\s)#[^]*$/, '').trim();
