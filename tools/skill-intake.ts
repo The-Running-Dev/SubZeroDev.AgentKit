@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Skill Intake: quarantine and inspect third-party skills. It does not certify that one is safe.
+// Skill Intake: quarantine, inspect, approve and read back third-party skills. It runs none of them and certifies none as safe.
+import { createInterface } from 'node:readline';
 import { captureDirectory, captureGit, checkSkillId, Refusal } from './lib/skill-snapshot.ts';
 import * as gate from './lib/skill-gate.ts';
 import { defaultHome } from './lib/local-engines.ts';
@@ -9,20 +10,39 @@ import { isMain, main } from './lib/runtime.ts';
 export const options = {
   home: { type: 'string' }, skill: { type: 'string' }, digest: { type: 'string' },
   git: { type: 'string' }, commit: { type: 'string' }, path: { type: 'string' }, directory: { type: 'string' },
+  mode: { type: 'string' }, capabilities: { type: 'string' }, file: { type: 'string' },
 } as const;
 type Values = ReturnType<typeof parseOptions<typeof options>>;
 
 export const COMMANDS: Record<string, (keyof typeof options)[]> = {
   stage: ['skill', 'git', 'commit', 'path', 'directory'],
   inspect: ['skill', 'digest'],
+  review: ['skill', 'digest'],
+  approve: ['skill', 'digest', 'mode', 'capabilities'],
+  activate: ['skill', 'digest'],
+  verify: ['skill'],
+  read: ['skill', 'file'],
+  revoke: ['skill', 'digest'],
   list: ['skill'],
 };
 
 class Usage extends Error {}
 
-/** JSON with every control, direction and invisible character escaped, so candidate text cannot drive a terminal. */
-export const safeJson = (value: unknown) => JSON.stringify(value).replace(/[\u007f-\u009f\u2028\u2029]|[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu,
-  found => [...Array(found.length).keys()].map(i => `\\u${found.charCodeAt(i).toString(16).padStart(4, '0')}`).join(''));
+export const { safeJson } = gate;
+
+/** The only way to answer `review` and `approve`: what is typed at a terminal. A closed input answers nothing. */
+export function terminal(input: NodeJS.ReadStream = process.stdin, output: NodeJS.WriteStream = process.stderr): gate.Terminal {
+  return {
+    interactive: Boolean(input.isTTY && output.isTTY),
+    say: line => { output.write(`${line}\n`); },
+    ask: question => new Promise(resolve => {
+      const reader = createInterface({ input, output });
+      reader.once('close', () => resolve(''));
+      reader.once('SIGINT', () => reader.close());
+      reader.question(question, answer => { resolve(answer); reader.close(); });
+    }),
+  };
+}
 
 function parse(args: string[]): { command: string; values: Values } {
   const [command, ...rest] = args;
@@ -31,9 +51,10 @@ function parse(args: string[]): { command: string; values: Values } {
     const values = parseOptions(options, rest);
     const stray = Object.keys(values).find(name => name !== 'home' && !COMMANDS[command].includes(name as keyof typeof options));
     if (stray) throw new Usage(`--${stray} does not apply to '${command}'.`);
+    if (values.home === '') throw new Usage('--home names no folder.'); // an empty one would take approvals from the current folder
     if (command !== 'list') requiredOption(values.skill, 'skill');
     if (values.skill) checkSkillId(values.skill);
-    if (command === 'inspect') requiredOption(values.digest, 'digest');
+    if (COMMANDS[command].includes('digest')) requiredOption(values.digest, 'digest');
     if (command === 'stage') {
       if (!values.git === !values.directory) throw new Usage('Give either --git or --directory.');
       if (values.git) { requiredOption(values.commit, 'commit'); requiredOption(values.path, 'path'); }
@@ -43,7 +64,7 @@ function parse(args: string[]): { command: string; values: Values } {
   } catch (error) { throw new Usage((error as Error).message); }
 }
 
-export function runCommand(command: string, values: Values): object {
+export function runCommand(command: string, values: Values): object | Promise<object> {
   const home = values.home ?? defaultHome();
   switch (command) {
     case 'stage': {
@@ -51,6 +72,12 @@ export function runCommand(command: string, values: Values): object {
       return gate.stage(home, skillId, values.git ? captureGit(values.git, values.commit!, values.path!) : captureDirectory(values.directory!));
     }
     case 'inspect': return gate.inspect(home, values.skill!, values.digest!);
+    case 'review': return gate.review(home, values.skill!, values.digest!, terminal());
+    case 'approve': return gate.approve(home, values.skill!, values.digest!, values, terminal());
+    case 'activate': return gate.activate(home, values.skill!, values.digest!);
+    case 'verify': return gate.verify(home, values.skill!);
+    case 'read': return gate.read(home, values.skill!, values.file);
+    case 'revoke': return gate.revoke(home, values.skill!, values.digest!);
     default: return { State: 'Listed', Skills: gate.list(home, values.skill) };
   }
 }
@@ -59,7 +86,7 @@ export async function cli(args: string[]): Promise<void> {
   const print = (value: object) => { process.stdout.write(`${safeJson(value)}\n`); };
   try {
     const { command, values } = parse(args);
-    print(runCommand(command, values));
+    print(await runCommand(command, values));
   } catch (error) {
     process.exitCode = error instanceof Usage ? 2 : 1;
     print({ State: 'Refused', Code: error instanceof Refusal ? error.Code : error instanceof Usage ? 'Usage' : 'Failed', Message: (error as Error).message });

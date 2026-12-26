@@ -1094,7 +1094,7 @@ Out of scope: review, approval, activation, retrieval.
 
 ## S67 — An inspected skill can be approved, activated, verified and revoked
 
-Status: todo
+Status: done
 Delivers: A user records a review, approves one exact snapshot at a terminal, activates it as
 reference material, reads it back verified, and can revoke it.
 Touches: `tools/lib/skill-gate.ts`, `tools/skill-intake.ts`.
