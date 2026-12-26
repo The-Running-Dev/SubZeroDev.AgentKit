@@ -79,13 +79,15 @@ export function linkTargets(text: string): Link[] {
     const escaped = lines[i].replace(/\\./g, '__'), close = escaped.indexOf(']:');
     if (close < 0) continue;
     const label = escaped.slice(0, close).replace(/^(?:[ \t]*(?:>|[-*+]|\d{1,9}[.)]))*[ \t]*/, '');
-    // One '[' at the start, or none when the label began on an earlier line. '[^' is a footnote.
-    if (label.includes(']') || label.lastIndexOf('[') > 0 || label.startsWith('[^')) continue;
+    // One '[' at the start, or none when the label began on an earlier line.
+    if (label.includes(']') || label.lastIndexOf('[') > 0) continue;
     let rest = lines[i].slice(close + 2);
     if (!/[^ \t\r]/.test(rest)) rest = (lines[i + 1] ?? '').replace(/^[ \t>]*/, '');
     const match = /^[ \t]*(?:<((?:[^<>\\]|\\.)*)>|([^\t\n\v\f\r ]+))(?=[ \t\r]*$|[ \t]+["'(])/.exec(rest);
     if (!match) continue;
     const target = match[1] ?? match[2];
+    // '[^' is a footnote where footnotes are supported and a link where they are not: a path is read either way.
+    if (label.startsWith('[^') && !target.includes('/')) continue;
     if (!add({ target: target.slice(0, MAX_TARGET), whole: target.length <= MAX_TARGET }, at)) break;
   }
   return found;

@@ -302,7 +302,7 @@ it('no spelling of a capability declaration is read past', () => {
 it('a reference outside the skill is found however the link is written', () => {
   for (const text of [
     '[a\nb](../../out.md)', '[![b](https://example.invalid/b.svg)](../../out.md)', '[see [this]](../../out.md)', '[a\\]b](../../out.md)',
-    '[a](../../out.md\n"title")', '> [x]: ../../out.md', '- [x]: <../../out.md>', '[x]:\n  ../../out.md', '[a\nb]: ../../out.md', '[a\\\\]: ../../out.md',
+    '[a](../../out.md\n"title")', '> [x]: ../../out.md', '- [x]: <../../out.md>', '[x]:\n  ../../out.md', '[a\nb]: ../../out.md', '[a\\\\]: ../../out.md', '[^x]: ../../out.md',
     '<a href="../../out.md">a</a>', "<img src='../../out.md'>", '\\`[a](../../out.md)\\`', '```a``` and [a](../../out.md) and ```b```',
     '# a ` b\n[a](../../out.md) `', '| ` a | [a](../../out.md) | ` |', '<!--\n```\n-->\n[a](../../out.md)\n```\n', '> ```\n[a](../../out.md)\n```\n',
   ]) assert.ok(blocked({ 'a.md': text }).includes('OutsideReference'), text);
