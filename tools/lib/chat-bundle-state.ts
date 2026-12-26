@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { stableTags } from '../get-agentkit-skill.ts';
 import { dirname, join } from 'node:path';
 import { BUNDLE_INPUTS, CHAT_NAME, SOURCE } from '../build-chat-bundle.ts';
 import { run } from './process.ts';
@@ -119,7 +120,7 @@ export function chatBundleStatus(root: string, home: string, runner: Runner = ru
   if (!published.length && !pending) return { Known: false, Current: true, Published: null, Pending: null, Installed: '', Changed: [] };
   const git = (...args: string[]) => runner('git', ['-C', root, ...args]);
   const head = git('rev-parse', '--short', 'HEAD').stdout.trim();
-  const tag = git('tag', '--points-at', 'HEAD').stdout.split(/\r?\n/).filter(name => /^v\d/.test(name)).sort().at(-1);
+  const [tag] = stableTags(git('tag', '--points-at', 'HEAD').stdout.split(/\r?\n/));
   const installed = tag ? `${tag} (${head})` : head;
   // A build only handed over says nothing of what claude.ai has, so with no upload confirmed it is
   // not known to be current.
