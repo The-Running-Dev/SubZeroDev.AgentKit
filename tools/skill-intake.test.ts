@@ -306,7 +306,26 @@ it('a reference outside the skill is found however the link is written', () => {
     '<a href="../../out.md">a</a>', "<img src='../../out.md'>", '\\`[a](../../out.md)\\`', '```a``` and [a](../../out.md) and ```b```',
     '# a ` b\n[a](../../out.md) `', '| ` a | [a](../../out.md) | ` |', '<!--\n```\n-->\n[a](../../out.md)\n```\n', '> ```\n[a](../../out.md)\n```\n',
   ]) assert.ok(blocked({ 'a.md': text }).includes('OutsideReference'), text);
-  assert.deepEqual(blocked({ 'a.md': '```md\n[a](../../out.md)\n```\n\nWrite `[a](../../out.md)`.\n\n[^1]: a footnote.\n' }), []);
+  assert.deepEqual(blocked({ 'a.md': '[^1]: a footnote.\n' }), []);
+});
+
+it('a link hidden by line endings, parentheses, spacing or another destination is found', () => {
+  for (const text of [
+    '```\nfoo\r```\r[x](../../out.md)\r```\nz\n```', '[x](docs((b))/../../out.md)', '[x](docs\u00a0/../../out.md)', '[x]: docs\u00a0/../../out.md',
+    '[x](<a\\>/../../out.md>)', '<a href=docs\u00a0/../../out.md>x</a>', '<a href=a=/../../out.md>x</a>', '<a href=" ../../out.md">x</a>',
+    "href=\"\n<a href='../../out.md'>x</a>/../../docs/a.md\"", '```md\n[a](../../out.md)\n```\n', 'Write `[a](../../out.md)`.\n', '<file:///etc/passwd>\n',
+  ]) assert.ok(blocked({ 'a.md': text, 'docs/a.md': 'x\n', 'out.md': 'x\n' }).includes('OutsideReference'), JSON.stringify(text));
+  for (const text of ['[x](docs&#47;..&#47;..&#47;out.md)', '[x](docs&sol;../../out.md)', '[x](%2e%2e/%zz/out.md)', '[x](' + 'a/../'.repeat(300) + 'out.md)', '[x](a)\n'.repeat(10_001)]) {
+    assert.ok(blocked({ 'a.md': text, a: 'x\n', 'out.md': 'x\n' }).includes('UnreadableLink'), text.slice(0, 60));
+  }
+  assert.deepEqual(blocked({ 'a.md': '[a](docs/a.md#b) [c](<docs/a.md> "t") (https://example.invalid/?a=1&amp;b=' + 'x'.repeat(2000) + ') [d](#e)\n[f]: https://example.invalid/' + 'y'.repeat(2000) + '\n', 'docs/a.md': 'x\n' }), []);
+});
+
+it('a very long file is inspected and listed like any other', base => {
+  const home = join(base, 'home');
+  const staged = gate.stage(home, 'ext/long', captureDirectory(folder(base, { 'SKILL.md': '# X\n' + 'word\n'.repeat(200_000) })));
+  gate.inspect(home, 'ext/long', staged.Digest);
+  assert.deepEqual(gate.list(home).map(s => s.State), ['ReviewRequired']);
 });
 
 it('a dependency list is recognised by what tools read it from', () => {

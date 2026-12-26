@@ -1,89 +1,85 @@
 // What Skill Intake reads out of candidate Markdown and YAML. Every function here takes hostile text:
 // it stays linear in the input, and where a construct is in doubt it reports rather than skips.
 
-const blank = (s: string) => s.replace(/[^\n]/g, ' ');
-const FENCE = /^(`{3,}|~{3,})(.*)$/;
+const MAX_LINKS = 10_000;
+/** A longer destination is not read; it is reported instead. */
+const MAX_TARGET = 1024;
 
-/** Properly closed fenced blocks blanked, or nothing blanked when their edges are in doubt. */
-function blankFences(text: string): string[] {
-  const lines = text.split('\n');
-  // A fence inside a comment, an HTML block, a quote or a list may not be one.
-  if (text.includes('<!--') || /^[ \t]*<[a-z!?/]/im.test(text) || lines.some(l => /^[ \t>*+\-\d.)]+(```|~~~)/.test(l))) return lines;
-  const out = [...lines];
-  let fence = '', from = 0;
-  for (let i = 0; i < lines.length; i++) {
-    const match = FENCE.exec(lines[i].replace(/\r$/, ''));
-    if (!match) continue;
-    if (!fence) {
-      if (!(match[1][0] === '`' && match[2].includes('`'))) { fence = match[1]; from = i; }
-    } else if (match[1][0] === fence[0] && match[1].length >= fence.length && !match[2].trim()) {
-      for (let j = from; j <= i; j++) out[j] = blank(out[j]);
-      fence = '';
-    }
+export interface Link {
+  target: string;
+  /** False when the destination, or the list of links, was not read to its end. */
+  whole: boolean;
+  index: number;
+}
+type Destination = Omit<Link, 'index'>;
+
+const MARKDOWN = /\]\([ \t]*(?:\r?\n[ \t]*)?/g;
+const HTML = /(?<!\w)(?:href|src)[ \t\r\n]*=[ \t\r\n]*/gi;
+const FILE_AUTOLINK = /<(?=file:)/gi;
+const ANGLE = /^<((?:[^<>\n\\]|\\.)*)>/;
+
+/** A bare Markdown destination: it ends at ASCII space, a control character, or the ')' that closes the link. */
+function bare(text: string, from: number): Destination {
+  let depth = 0, i = from;
+  for (; i < text.length && i - from <= MAX_TARGET; i++) {
+    const c = text[i];
+    if (c <= ' ' || c === '\u007f') break;
+    if (c === '\\' && text[i + 1] > ' ') i++;
+    else if (c === '(') depth++;
+    else if (c === ')' && depth-- === 0) break;
   }
-  return out;
+  return { target: text.slice(from, Math.min(i, from + MAX_TARGET)), whole: i - from <= MAX_TARGET };
 }
 
-/** One line with its code spans blanked, or null when its backticks do not pair up on it. */
-function blankSpans(line: string): string | null {
-  const runs = [...line.matchAll(/`+/g)];
-  const next: number[] = [], seen = new Map<number, number>();
-  for (let i = runs.length - 1; i >= 0; i--) { next[i] = seen.get(runs[i][0].length) ?? -1; seen.set(runs[i][0].length, i); }
-  const parts: string[] = [];
-  let kept = 0;
-  for (let i = 0; i < runs.length; i++) {
-    const close = next[i];
-    if (close < 0) return null;
-    const from = runs[i].index, to = runs[close].index + runs[close][0].length;
-    const span = line.slice(from, to);
-    // A table splits its cells before it reads code.
-    if (span.includes('|')) return null;
-    parts.push(line.slice(kept, from), blank(span));
-    kept = to;
-    i = close;
-  }
-  parts.push(line.slice(kept));
-  return parts.join('');
+function markdownDestination(text: string, from: number): Destination {
+  const angle = ANGLE.exec(text.slice(from, from + MAX_TARGET + 2));
+  return angle ? { target: angle[1], whole: true } : bare(text, from);
 }
 
-/** Markdown with code blanked, same length. Code is blanked only where no reading could make it prose. */
-export function withoutCode(text: string): string {
-  const out: string[] = [];
-  let paragraph: string[] = [];
-  const flush = () => {
-    const doubt = paragraph.some(l => l.includes('<') || l.includes('\\`'));
-    const done = doubt ? [] : paragraph.map(blankSpans);
-    out.push(...(doubt || done.includes(null) ? paragraph : done as string[]));
-    paragraph = [];
+/** An attribute value, trimmed and joined the way a browser reads a URL. */
+function attribute(text: string, from: number): Destination {
+  const slice = text.slice(from, from + MAX_TARGET + 2);
+  let value: string, whole: boolean;
+  if (slice[0] === '"' || slice[0] === "'") {
+    const end = slice.indexOf(slice[0], 1);
+    value = slice.slice(1, end < 0 ? undefined : end);
+    whole = end >= 0;
+  } else {
+    value = /^[^\t\n\f\r >]*/.exec(slice)![0];
+    whole = value.length <= MAX_TARGET;
+  }
+  return { target: value.replace(/[\t\r\n]/g, '').replace(/^[\u0000- ]+|[\u0000- ]+$/g, ''), whole };
+}
+
+/**
+ * Every destination a text could link to, whatever its label looks like. Code is read like prose: telling
+ * them apart needs a whole Markdown parser, and a wrong guess hides a live link.
+ */
+export function linkTargets(text: string): Link[] {
+  const prose = text.replace(/\r(?!\n)/g, '\n');
+  const found: Link[] = [];
+  const add = (destination: Destination, index: number) => {
+    if (found.length < MAX_LINKS) found.push({ ...destination, index });
+    else if (found.length === MAX_LINKS) found.push({ target: '', whole: false, index });
+    return found.length <= MAX_LINKS;
   };
-  for (const line of blankFences(text)) {
-    if (line.trim()) paragraph.push(line);
-    else { flush(); out.push(line); }
+  // Only the opener is matched, so one destination never hides another that starts inside it.
+  for (const [opener, read] of [[MARKDOWN, markdownDestination], [HTML, attribute], [FILE_AUTOLINK, bare]] as const) {
+    for (const match of prose.matchAll(opener)) if (!add(read(prose, match.index + match[0].length), match.index)) return found;
   }
-  flush();
-  return out.join('\n');
-}
-
-const INLINE = /\]\([ \t]*(?:\r?\n[ \t]*)?(?:<([^<>\n]*)>|((?:[^()\s\\]+|\\.?|\([^()\s]*\))*))/g;
-const HTML = /(?<!\w)(?:href|src)[ \t\r\n]*=[ \t\r\n]*(?:"([^"]*)"|'([^']*)'|([^\s"'`=<>]+))/gi;
-
-/** Every destination a Markdown text could link to, whatever its label looks like. */
-export function linkTargets(text: string): { target: string; index: number }[] {
-  const prose = withoutCode(text);
-  const found: { target: string; index: number }[] = [];
-  for (const match of prose.matchAll(INLINE)) found.push({ target: match[1] ?? match[2], index: match.index });
-  for (const match of prose.matchAll(HTML)) found.push({ target: match[1] ?? match[2] ?? match[3], index: match.index });
   const lines = prose.split('\n');
   for (let i = 0, at = 0; i < lines.length; at += lines[i].length + 1, i++) {
-    const bare = lines[i].replace(/\\./g, '__'), close = bare.indexOf(']:');
+    const escaped = lines[i].replace(/\\./g, '__'), close = escaped.indexOf(']:');
     if (close < 0) continue;
-    const label = bare.slice(0, close).replace(/^(?:[ \t]*(?:>|[-*+]|\d{1,9}[.)]))*[ \t]*/, '');
+    const label = escaped.slice(0, close).replace(/^(?:[ \t]*(?:>|[-*+]|\d{1,9}[.)]))*[ \t]*/, '');
     // One '[' at the start, or none when the label began on an earlier line. '[^' is a footnote.
     if (label.includes(']') || label.lastIndexOf('[') > 0 || label.startsWith('[^')) continue;
     let rest = lines[i].slice(close + 2);
-    if (!rest.trim()) rest = (lines[i + 1] ?? '').replace(/^[ \t>]*/, '');
-    const match = /^[ \t]*(?:<([^<>]*)>|(\S+))(?=[ \t\r]*$|[ \t]+["'(])/.exec(rest);
-    if (match) found.push({ target: match[1] ?? match[2], index: at });
+    if (!/[^ \t\r]/.test(rest)) rest = (lines[i + 1] ?? '').replace(/^[ \t>]*/, '');
+    const match = /^[ \t]*(?:<((?:[^<>\\]|\\.)*)>|([^\u0000- \u007f]+))(?=[ \t\r]*$|[ \t]+["'(])/.exec(rest);
+    if (!match) continue;
+    const target = match[1] ?? match[2];
+    if (!add({ target: target.slice(0, MAX_TARGET), whole: target.length <= MAX_TARGET }, at)) break;
   }
   return found;
 }

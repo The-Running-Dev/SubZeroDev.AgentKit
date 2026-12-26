@@ -190,11 +190,15 @@ export function inspectSnapshot(input: InspectionInput): Report {
     }
 
     if (markdown) {
-      for (const { target, index } of linkTargets(text)) {
+      for (const { target, whole, index } of linkTargets(text)) {
         const line = lineOf(starts, index);
-        if (!target || target.startsWith('#') || /^(https?|mailto):/i.test(target)) continue;
+        if (target.startsWith('#') || /^(https?:\/\/|mailto:)/i.test(target)) continue;
+        const unreadable = () => add('UnreadableLink', 'Blocking', 'verified', path, line, 'A link destination that cannot be read as a file name.', target);
+        // A renderer decodes a character reference before it follows the link.
+        if (!whole || /&(#\d+|#x[\da-f]+|[a-z][a-z\d]*);/i.test(target)) { unreadable(); continue; }
+        if (!target) continue;
         let file = target.replace(/[#?][^]*$/, '');
-        try { file = decodeURIComponent(file); } catch { /* Kept as written. */ }
+        try { file = decodeURIComponent(file); } catch { unreadable(); continue; }
         const joined = posix.join(posix.dirname(path), file).replace(/\/$/, '');
         if (/^([a-z][a-z0-9+.-]*:|\/)/i.test(file) || file.includes('\\') || joined === '..' || joined.startsWith('../')) {
           add('OutsideReference', 'Blocking', 'verified', path, line, 'Refers to a file outside the skill.', target);
