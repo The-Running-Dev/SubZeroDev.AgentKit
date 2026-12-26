@@ -115,7 +115,9 @@ test('releases only a version that is raised past every release', () => {
     const s = setup({ tags: [...tags], version }), gh = fakeGh();
     const r = publishRelease({ ...s.input, skipUnready: true }, gh.runner);
     assert.equal(r.State, state, r.Detail); assert.equal(r.Refusal, refusal);
-    assert.equal(remoteTags(s.origin), tags.join('\n')); assert.equal(gh.calls.length, 0);
+    assert.equal(remoteTags(s.origin), tags.join('\n'));
+    assert.deepEqual(gh.calls.map(a => a.slice(0, 3)), refusal === 'VersionAlreadyReleased' ? [['release', 'view', 'v1.0.0']] : []);
+    if (refusal === 'VersionAlreadyReleased') assert.equal(publishRelease(s.input, fakeGh().runner).State, 'Refused');
   }
 });
 test('--skip-unready skips what a later run releases, and still refuses what no run would', () => {
@@ -179,6 +181,10 @@ test('a refused release after the push reports TagPushed with the command to fin
   const s = setup(); const r = publishRelease(s.input, fakeGh(green, { code: 1, stdout: '' }).runner);
   assert.equal(r.State, 'TagPushed'); assert.equal(r.Pushed, true); assert.equal(remoteTags(s.origin), 'v1.0.0');
   assert.match(r.Detail, /release refused[\s\S]*gh release create v1\.0\.0 .* --latest /);
+  const again = () => publishRelease({ ...s.input, skipUnready: true }, fakeGh(green, { code: 1, stdout: '' }).runner);
+  const rerun = again(); assert.equal(rerun.State, 'Refused'); assert.equal(rerun.Refusal, 'ReleaseNotConfirmed');
+  git(s.root, 'commit', '--allow-empty', '-qm', 'unraised'); git(s.root, 'push', '-q', 'origin', 'main');
+  const later = again(); assert.equal(later.State, 'Refused'); assert.equal(later.Refusal, 'ReleaseNotConfirmed');
 });
 test('the source archive is byte-identical when built twice from one tag', () => {
   const s = setup(); git(s.root, 'tag', '-a', 'v1', '-m', 'v1');

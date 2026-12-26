@@ -1,5 +1,6 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { stableTags } from './get-agentkit-skill.ts';
+import { versionTag } from './publish-release.ts';
 import { removePath } from './lib/held-files.ts';
 import { join, relative, resolve, sep } from 'node:path';
 import { crc32, deflateRawSync } from 'node:zlib';
@@ -22,6 +23,12 @@ export interface BundleInput { kitRoot: string; outDir: string; force?: boolean;
 export interface BundleResult {
   Tag: string; Sha: string; Commands: string[]; Plugin: string; Skill: string;
   SkillArchive: string; PluginArchive: string; DescriptionLength: number;
+}
+
+// An untagged commit is past the release package.json names, so it is a prerelease of the next patch.
+function untaggedVersion(kit: string, sha: string): string {
+  const [major, minor, patch] = versionTag(kit).Tag.slice(1).split('.').map(Number);
+  return `${patch === undefined ? '0.0.0' : `${major}.${minor}.${patch + 1}`}-dev.${sha}`;
 }
 
 export const SOURCE = 'https://github.com/The-Running-Dev/SubZeroDev.AgentKit';
@@ -206,7 +213,7 @@ export function buildChatBundle(input: BundleInput): BundleResult {
   mkdirSync(join(plugin, '.claude-plugin'), { recursive: true });
   writeFileSync(join(plugin, '.claude-plugin', 'plugin.json'), `${JSON.stringify({
     name: CHAT_NAME,
-    version: /^v\d/.test(tag) ? tag.slice(1) : `0.0.0-dev.${sha}`,
+    version: /^v\d/.test(tag) ? tag.slice(1) : untaggedVersion(kit, sha),
     description: 'SubZeroDev AgentKit chat bundle: the design-first pipeline commands and the shared agent contract.',
     license: 'MIT',
   }, null, 2)}\n`);

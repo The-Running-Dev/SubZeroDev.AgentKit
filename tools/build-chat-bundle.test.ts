@@ -125,6 +125,9 @@ test('an untagged kit names its commit and gets a prerelease plugin version', ()
   const result = buildChatBundle({ kitRoot: kit(), outDir: temp() });
   assert.equal(result.Tag, result.Sha);
   assert.equal(JSON.parse(readFileSync(join(result.Plugin, '.claude-plugin', 'plugin.json'), 'utf8')).version, `0.0.0-dev.${result.Sha}`);
+  const root = kit(); writeFileSync(join(root, 'package.json'), '{"version":"1.2.3"}');
+  const next = buildChatBundle({ kitRoot: root, outDir: temp() });
+  assert.equal(JSON.parse(readFileSync(join(next.Plugin, '.claude-plugin', 'plugin.json'), 'utf8')).version, `1.2.4-dev.${next.Sha}`);
 });
 
 test('refuses existing output without --force and replaces only its own outputs with it', () => {

@@ -120,11 +120,17 @@ export function publishRelease(input: ReleaseInput = {}, runner: Runner = run): 
   const releases = (args: string[]) => stableTags(git(args).out.split('\n').map(t => t.trim()));
   const tags = releases(['tag', '--list', 'v*']);
   const atHead = releases(['tag', '--points-at', 'HEAD']);
-  if (atHead.length) return end('Refused', 'HeadAlreadyTagged', `HEAD is already released as ${atHead.join(', ')}.`);
+  // A version tag with no GitHub release is a partial release, which no skip may report as success.
+  const unreleased = (tag: string) => {
+    if (!versionPattern.test(tag.slice(1))) return null;
+    const view = createGh(runner).run(['release', 'view', tag, '-R', repository], { TimeoutMs: 60_000 });
+    return view.Ok ? null : end('Refused', 'ReleaseNotConfirmed', `${view.Detail}\n${tag} is tagged but its GitHub release is not confirmed; see the run that pushed the tag for the command that finishes it.`);
+  };
+  if (atHead.length) return unreleased(atHead[0]) ?? end('Refused', 'HeadAlreadyTagged', `HEAD is already released as ${atHead.join(', ')}.`);
   const version = versionTag(root);
   if (!version.Tag) return end('Refused', 'VersionInvalid', version.Detail);
   result.Tag = version.Tag;
-  if (tags[0] === result.Tag) return end('Refused', 'VersionAlreadyReleased', `${result.Tag} is already released; raise 'version' in package.json to release.`);
+  if (tags[0] === result.Tag) return unreleased(result.Tag) ?? end('Refused', 'VersionAlreadyReleased', `${result.Tag} is already released; raise 'version' in package.json to release.`);
   if (stableTags([...tags, result.Tag])[0] !== result.Tag) return end('Refused', 'VersionNotNewer', `${result.Tag} is not newer than ${tags[0]}.`);
   result.PreviousTag = tags[0] ?? '';
   const verify = verifyState(runner, repository, result.HeadSha, input.workflow);
