@@ -10,18 +10,21 @@ export interface Link {
   /** False when the destination, or the list of links, was not read to its end. */
   whole: boolean;
   index: number;
+  /** Written as '<scheme:...>'. */
+  autolink?: true;
 }
 type Destination = Omit<Link, 'index'>;
 
 const MARKDOWN = /\]\([ \t\n\v\f\r]*/g;
-// '>' counts as space around '=': a block quote's marker can fall on either side.
-const HTML = /(?<!\w)(href|src|srcset|poster)[ \t\n\f\r>]*=[ \t\n\f\r>]*/gi;
+// A '>' is a block quote's marker only after a line break, so '=>' is not read as an attribute. '==' is a comparison.
+const HTML = /(?<!\w)(href|src|srcset|poster)(?:[ \t\f\r]|\n(?:[ \t]*>)*)*=(?![ \t\f\r]*>|=[ \t\f\r\n="'])(?:[ \t\f\r]|\n(?:[ \t]*>)*)*/gi;
 /** A control character that ends a destination for one renderer and not for another. */
 const CONTROL = /^[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
-const FILE_AUTOLINK = /<(?=file:)/gi;
+/** An autolink of any scheme. A one-letter scheme is a drive or an XML prefix, not an address. */
+const AUTOLINK = /<([A-Za-z][A-Za-z\d+.-]{1,31}:(?!:)[^\s<>]*)>/g;
 const ANGLE = /^<((?:[^<>\n\\]|\\.)*)>/;
-/** More ']:' than this on one line are reported instead of read, which keeps a line's cost linear. */
-const MAX_DEFINITIONS = 32;
+/** What may stand before a definition on its line: quote, list and definition-list markers. */
+const CONTAINERS = /(?:[ \t\v\f\r]|>|[-+*](?=[ \t])|\d{1,9}[.)](?=[ \t])|:(?=[ \t]))*/y;
 const SPACE = /[ \t\v\f\r]*/y;
 const DEFINED = /<((?:[^<>\\]|\\.)*)>|([^\t\n\v\f\r ]{1,1025})/y;
 /** What may follow a definition's destination: nothing, or a title. */
@@ -60,6 +63,26 @@ function attribute(text: string, from: number, list: boolean): Destination {
   return { target: value.replace(/[\t\r\n]/g, list ? ' ' : '').replace(/^[\u0000- ]+|[\u0000- ]+$/g, ''), whole };
 }
 
+/** A 'srcset' value split as a browser splits it: an address runs to a space, a descriptor to a comma outside parentheses. Null when a comma stands inside an address, which other readers split on. */
+function addresses(value: string): string[] | null {
+  const found: string[] = [];
+  const url = /[ \f,]*([^ \f]*)/y, descriptor = /(?:\([^)]*\)?|[^,(])*/y;
+  while (url.lastIndex < value.length) {
+    const read = url.exec(value)![1];
+    let end = read.length;
+    while (read[end - 1] === ',') end--;
+    const one = read.slice(0, end);
+    if (one.includes(',')) return null;
+    if (one) found.push(one);
+    if (end === read.length) {
+      descriptor.lastIndex = url.lastIndex;
+      descriptor.exec(value);
+      url.lastIndex = descriptor.lastIndex;
+    }
+  }
+  return found;
+}
+
 /**
  * Every destination a text could link to, whatever its label looks like. Code is read like prose: telling
  * them apart needs a whole Markdown parser, and a wrong guess hides a live link.
@@ -73,45 +96,69 @@ export function linkTargets(text: string): Link[] {
     return found.length <= MAX_LINKS;
   };
   // Only the opener is matched, so one destination never hides another that starts inside it.
-  for (const opener of [MARKDOWN, HTML, FILE_AUTOLINK]) {
+  for (const opener of [MARKDOWN, HTML]) {
     for (const match of prose.matchAll(opener)) {
       const from = match.index + match[0].length, list = match[1]?.toLowerCase() === 'srcset';
-      const { target, whole } = opener === HTML ? attribute(prose, from, list) : opener === MARKDOWN ? markdownDestination(prose, from) : bare(prose, from);
-      // 'srcset' lists several addresses, each followed by its size. A browser may read a comma that no space
-      // follows, or one written as a character reference, as part of an address, so neither is split here.
-      const unsplit = list && (!whole || /,(?![ \f]|$)|&(?!amp;)(#|[a-z][a-z\d]*;)/i.test(target));
-      const targets = unsplit ? ['srcset ' + target] : list ? target.split(',').map(one => one.trim().split(/[ \f]+/)[0]) : [target];
+      const { target, whole } = opener === HTML ? attribute(prose, from, list) : markdownDestination(prose, from);
+      // 'srcset' lists several addresses, each followed by its size. A comma inside an address, or one written
+      // as a character reference, is read differently by different readers, so such a value is not split.
+      const split = list && whole && !/&(?!amp;)(#|[a-z][a-z\d]*;)/i.test(target) ? addresses(target) : null;
+      const unsplit = list && !split;
+      const targets = split ?? [unsplit ? 'srcset ' + target : target];
       for (const one of targets) if (!add({ target: one, whole: whole && !unsplit }, match.index)) return found;
     }
   }
+  for (const match of prose.matchAll(AUTOLINK)) {
+    if (!add({ target: match[1].slice(0, MAX_TARGET), whole: match[1].length <= MAX_TARGET, autolink: true }, match.index)) return found;
+  }
   const lines = prose.split('\n');
-  for (let i = 0, at = 0; i < lines.length; at += lines[i].length + 1, i++) {
+  /** Reads the destination after the ']:' at `close`; false once the list of links is full. */
+  const define = (i: number, at: number, close: number, footnote: boolean): boolean => {
+    let rest = lines[i];
+    SPACE.lastIndex = close + 2;
+    SPACE.exec(rest);
+    let from = SPACE.lastIndex;
+    if (from >= rest.length) {
+      rest = (lines[i + 1] ?? '').replace(/^[ \t\v\f>]*/, '');
+      from = 0;
+    }
+    DEFINED.lastIndex = from;
+    const match = DEFINED.exec(rest);
+    if (!match) return true;
+    const target = match[1] ?? match[2];
+    ENDED.lastIndex = DEFINED.lastIndex;
+    // A destination cut off at the limit is reported, whatever follows it.
+    if ((match[2]?.length ?? 0) <= MAX_TARGET && !ENDED.test(rest)) return true;
+    // A bare word names at most a file beside this one, and is how a log line or an annotation reads.
+    if (match[2] !== undefined && /^[\w-]+$/.test(match[2])) return true;
+    // '[^' is a footnote where footnotes are supported and a link where they are not: a path is read either way.
+    if (footnote && !/[/&%\\]/.test(target) && target !== '..') return true;
+    return add({ target: target.slice(0, MAX_TARGET), whole: target.length <= MAX_TARGET }, at);
+  };
+  // A definition is read only where one can begin, or where it closes a label opened there on an earlier line.
+  for (let i = 0, at = 0, open: boolean | null = null; i < lines.length; at += lines[i].length + 1, i++) {
     const escaped = lines[i].replace(/\\./g, '__');
-    // Every ']:' is read, whatever stands before it: a list, quote, footnote or definition list can hold one.
-    for (let close = escaped.indexOf(']:'), seen = 0; close >= 0; close = escaped.indexOf(']:', close + 2)) {
-      if (++seen > MAX_DEFINITIONS) {
-        if (!add({ target: '', whole: false }, at)) return found;
-        break;
-      }
-      let rest = lines[i];
-      SPACE.lastIndex = close + 2;
-      SPACE.exec(rest);
-      let from = SPACE.lastIndex;
-      if (from >= rest.length) {
-        rest = (lines[i + 1] ?? '').replace(/^[ \t\v\f>]*/, '');
-        from = 0;
-      }
-      DEFINED.lastIndex = from;
-      const match = DEFINED.exec(rest);
-      if (!match) continue;
-      const target = match[1] ?? match[2];
-      ENDED.lastIndex = DEFINED.lastIndex;
-      // A destination cut off at the limit is reported, whatever follows it.
-      if ((match[2]?.length ?? 0) <= MAX_TARGET && !ENDED.test(rest)) continue;
-      // '[^' is a footnote where footnotes are supported and a link where they are not: a path is read either way.
-      const open = escaped.lastIndexOf('[', close);
-      if (open >= 0 && escaped[open + 1] === '^' && !/[/&%]/.test(target) && target !== '..') continue;
-      if (!add({ target: target.slice(0, MAX_TARGET), whole: target.length <= MAX_TARGET }, at)) return found;
+    CONTAINERS.lastIndex = 0;
+    CONTAINERS.exec(escaped);
+    let from = CONTAINERS.lastIndex;
+    if (from >= escaped.length) { open = null; continue; }
+    if (open !== null) {
+      const close = escaped.indexOf(']', from);
+      if (close < 0) continue;
+      if (escaped[close + 1] === ':' && !define(i, at, close, open)) return found;
+      open = null;
+      continue;
+    }
+    // A footnote can hold a definition after its own label, so each one read can open the next.
+    while (escaped[from] === '[') {
+      const footnote = escaped[from + 1] === '^';
+      const close = escaped.indexOf(']', from + 1);
+      if (close < 0) { open = footnote; break; }
+      if (escaped[close + 1] !== ':') break;
+      if (!define(i, at, close, footnote)) return found;
+      CONTAINERS.lastIndex = close + 2;
+      CONTAINERS.exec(escaped);
+      from = CONTAINERS.lastIndex;
     }
   }
   return found;

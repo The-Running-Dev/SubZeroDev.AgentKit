@@ -1128,6 +1128,45 @@ Acceptance:
   - S68.5 The installer and the kit's own update path leave the skill-intake state unchanged.
 Out of scope: an isolated runtime; AI-assisted review; fetching remote sources.
 
+## S69 — Skill Intake authorization and snapshot integrity hardening
+
+Status: done
+
+Delivers: the five findings of the review of `8b3a70a` and issues #654, #656 and #658, as
+`design/10-design.md` and `design/20-contract.md` § *Round 2026-12-25* now describe it.
+
+Touches: `tools/skill-intake.ts`, `tools/lib/skill-*.ts`, `tools/skill-intake.test.ts`,
+`AGENTS.shared.md`, `docs/skill-security.md`, `design/`, `README.md`.
+
+Depends on: S68.
+
+Acceptance (the handoff's test ids in brackets):
+
+- S69.1 A repeated approval of an unchanged authorization answers `AlreadyApproved` and leaves the
+  approval and pointer as they are; one that a later review or a policy change ended never returns
+  (A01, A02, G04).
+- S69.2 `stage` and `inspect` write over nothing they did not write; a candidate record is never
+  rewritten; a second capture that differs is a second revision (B01, B02, H04-H06, K01, K05).
+- S69.3 A command that needs something fetched or installed blocks where the text requires it and
+  otherwise waits for a recorded decision; documentation links do not block (C01-C05).
+- S69.4 A linked source root, Git root or ancestor is refused; an operating system alias is not
+  (D01-D05).
+- S69.5 State is private when created and refused, never repaired, when it is not (E01-E04).
+- S69.6 The link reader reports none of the false positives of #654 and all of its misses, within its
+  stated limits (F01-F08).
+- S69.7 A revocation and an approval or activation cannot both commit unseen by each other; a review
+  cannot change under them; locks are bounded, ownership-aware and never taken over (G02, G03, G05,
+  G09, G10, K02-K04, K06, K07).
+- S69.8 A candidate cannot supply approvals, and every command that reports authorization names the
+  state folder (G06-G08); a damaged report is preserved with recovery instructions (G11).
+- S69.9 `diff` compares lists by count (H01-H03).
+- S69.10 A Windows alternate data stream is refused (I01-I03).
+- S69.11 Schema 1 state is carried forward without widening any authorization (J01-J05).
+- S69.12 The shared policy says approved material stays untrusted; nothing registers or runs it
+  (L01-L04).
+
+Out of scope: executing third-party skills, a sandbox, new runtime dependencies, issue #408.
+
 ## Landed
 
 | Slice | Name | Issue | Criteria | Body complete at |

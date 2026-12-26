@@ -5,9 +5,10 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { resolveExecutable } from './executable.ts';
 import { removePath } from './held-files.ts';
+import { run } from './process.ts';
 
 export const LIMITS = { Files: 256, FileBytes: 1024 * 1024, TotalBytes: 10 * 1024 * 1024, Depth: 16, PathLength: 400, Directories: 512 } as const;
 export const FINGERPRINT_VERSION = 1;
@@ -150,7 +151,7 @@ function git(store: Store, args: string[], input?: string) {
 }
 
 const statIfPresent = (path: string) => {
-  try { return lstatSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
+  try { return lstatSync(path); } catch (error) { if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code!)) return undefined; throw error; }
 };
 
 /** The candidate's object files and configuration file. Anything that redirects elsewhere is refused. */
@@ -158,6 +159,8 @@ function locateStore(repository: string): { objects: string; config: string } {
   const dot = join(repository, '.git');
   const gitDirectory = statIfPresent(dot) ? dot : repository;
   const objects = join(gitDirectory, 'objects');
+  const via = redirectedAt(objects);
+  if (via) refuse('LinkRejected', `The repository or its object store is reached through a link: ${via}`);
   for (const path of [gitDirectory, objects]) {
     const found = statIfPresent(path);
     if (!found) refuse('NotFound', `No Git object store at ${path}. Give the repository that holds the objects.`);
@@ -252,6 +255,22 @@ export function safeRepositoryUrl(url: string): string | null {
   // An '@' left in the path means the address did not split where it was meant to.
   if (!['http:', 'https:', 'ssh:', 'git:'].includes(parsed.protocol) || !parsed.host || /@|%40/i.test(parsed.pathname)) return null;
   return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+}
+
+/** A link root made directly under `/` is the system's own alias, as `/tmp` is on macOS; no candidate can make one. */
+export const isSystemAlias = (path: string, owner: number) => process.platform !== 'win32' && dirname(path) === '/' && owner === 0;
+
+/** The first folder on the way to `path`, itself included, that is a link or junction. */
+function redirectedAt(path: string): string | undefined {
+  for (let at = path, chain: string[] = []; ; at = dirname(at)) {
+    if (dirname(at) === at) {
+      return chain.reverse().find(part => {
+        const found = statIfPresent(part);
+        return found?.isSymbolicLink() && !isSystemAlias(part, found.uid);
+      });
+    }
+    chain.push(at);
+  }
 }
 
 /** The origin URL the candidate's configuration claims. A claim, not proof; included files are not read. */
@@ -350,12 +369,27 @@ function readStable(path: string): { Bytes: Buffer; Executable: boolean } {
   } finally { closeSync(fd); }
 }
 
+/** Windows keeps further streams beside a file's text, which no copy of the files would carry or show. */
+function refuseStreams(root: string): void {
+  if (process.platform !== 'win32') return;
+  const unreadable = () => refuse('Unreadable', `Could not check ${root} for alternate data streams; a network path cannot be checked.`);
+  if (root.startsWith('\\\\')) unreadable();
+  // No path goes on the command line: cmd reads the folder it runs in. DIRCMD could change what is listed.
+  const listing = run(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'cmd.exe'), ['/d', '/c', 'dir', '/r', '/s', '/a'],
+    { cwd: root, env: { ...process.env, DIRCMD: '' } });
+  if (listing.code !== 0) unreadable();
+  const found = /([^\r\n]*):\$DATA[ \t]*$/m.exec(listing.stdout);
+  if (found) refuse('AlternateStream', `Alternate data stream: ${found[1].replace(/^\s*[\d.,\s]*\s/, '')}. Stage a copy without it; a downloaded file is cleared with Unblock-File.`);
+}
+
 export function captureDirectory(directory: string): Capture {
   const given = resolve(directory);
   try {
     const stat = lstatSync(given);
     if (stat.isSymbolicLink()) refuse('LinkRejected', `The supplied directory is a link: ${given}`);
     if (!stat.isDirectory()) refuse('NotFound', `Not a directory: ${given}`);
+    const via = redirectedAt(given);
+    if (via) refuse('LinkRejected', `The supplied directory is reached through a link: ${via}`);
     const root = realpathSync.native(given);
     const entries: Entry[] = [];
     let directories = 0, total = 0;
@@ -377,6 +411,7 @@ export function captureDirectory(directory: string): Capture {
       }
     };
     walk(root, '');
+    refuseStreams(root);
     return assemble({ kind: 'directory', path: root }, entries);
   } catch (error) {
     if (error instanceof Refusal) throw error;

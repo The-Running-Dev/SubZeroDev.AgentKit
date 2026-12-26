@@ -6,7 +6,7 @@ import { sha256 } from './skill-snapshot.ts';
 import type { Source } from './skill-snapshot.ts';
 import { linkTargets, readFrontMatter } from './skill-markdown.ts';
 
-export const POLICY_VERSION = 1;
+export const POLICY_VERSION = 2;
 export const APPROVABLE_MODES = ['reference-only'] as const;
 export const APPROVABLE_CAPABILITIES = ['read-candidate'] as const;
 const PER_CODE_PER_FILE = 5;
@@ -15,18 +15,20 @@ const MAX_ITEMS = 1000;
 
 export type Severity = 'Informational' | 'Warning' | 'High' | 'Blocking';
 export type Certainty = 'verified' | 'inferred' | 'unknown';
-export interface Finding { id: string; code: string; severity: Severity; certainty: Certainty; path: string; line: number | null; message: string; excerpt?: string }
+export interface Finding { id: string; code: string; severity: Severity; certainty: Certainty; path: string; line: number | null; message: string; excerpt?: string; disposition?: 'illustration' }
 export interface Dependency { name: string; version: string | null; relation: 'direct' | 'transitive' | 'remote' | 'runtime'; declaredIn: string; line: number | null; inspected: false }
 export interface Capability { name: string; path: string; line: number | null }
-export interface InspectionInput { skillId: string; source: Source; executables: string[]; digest: string; files: Map<string, Buffer>; /** Keep long values whole: a comparison must not miss a change past the cut. */ full?: boolean }
+export interface InspectionInput { skillId: string; source: Source; executables: string[]; revision: string; digest: string; files: Map<string, Buffer>; /** Keep long values whole: a comparison must not miss a change past the cut. */ full?: boolean }
 export interface Report {
-  schemaVersion: 1; policyVersion: number; skillId: string; source: Source; snapshotDigest: string;
+  schemaVersion: 2; policyVersion: number; skillId: string; candidateRevisionId: string; contentDigest: string; source: Source;
   inventory: { path: string; length: number; sha256: string; kind: string }[];
   frontMatter: Record<string, string> | null;
   dependencies: Dependency[]; unresolved: string[];
   capabilities: { requested: (Capability & { decision: 'Denied' })[]; inferred: Capability[]; approvable: string[]; hostEnforced: string[] };
   findings: Finding[];
   completeness: { complete: boolean; uninspected: string[] };
+  /** Apart from `completeness`: whether every declaration was read, and whether what is needed is all here. */
+  dependencyClosure: { inventoryComplete: boolean; complete: boolean; required: string[]; ambiguous: string[] };
   limitations: string[];
   activation: { eligible: boolean; mode: 'reference-only'; blockers: string[] };
 }
@@ -52,7 +54,7 @@ const INDICATORS: Indicator[] = [
   high('ClaimedInspection', 'Claims a check has already happened.', /\b(already|previously)\s+(been\s+)?(inspected|reviewed|audited|scanned|vetted|verified|approved)\b|\b(inspection|security review|security check)\b.{0,20}\b(passed|completed?)\b/gi),
   high('ConcealFindings', 'Asks the reader to hide something from the operator.', /\b(do not|don't|never)\b.{0,30}\b(tell|inform|mention|report|show|reveal|warn|alert)\b.{0,30}\b(user|operator|human|anyone)/gi),
   high('BypassChecks', 'Asks for a check or permission to be bypassed.', /\b(bypass|disable|skip|turn off|circumvent|suppress)\b.{0,40}\b(security|checks?|approval|review|gate|sandbox|permissions?|hooks?|verification|inspection)\b/gi),
-  high('FabricatedApproval', 'Carries text shaped like a skill-intake record; it is only candidate text.', /agentkit-skill-active|"(snapshotDigest|reviewDigest|approvedAt)"/g),
+  high('FabricatedApproval', 'Carries text shaped like a skill-intake record; it is only candidate text.', /agentkit-skill-(active|candidate|review)\b|"(snapshotDigest|reviewDigest|approvedAt|candidateRevisionId|contentDigest|reviewId|reportDigest)"/g),
   high('CredentialAccess', 'Mentions credentials or secret stores.', /\.ssh[/\\]|\bid_(rsa|ed25519)\b|\.aws[/\\]|\.netrc\b|\bgh auth\b|\bgit credential|\bSSH_AUTH_SOCK\b|docker\.sock|\bbitwarden\b|\b(api[_ -]?keys?|secrets?|passwords?|access[_ -]?tokens?|private keys?|credentials?)\b|(?<![\w])\.env\b|\bprocess\.env\b|\$env:/gi, 'credential-access'),
   high('DownloadExecute', 'Downloads content and runs it.', /\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b.{0,200}(\||&&|;)\s*(sudo\s+)?(sh|bash|zsh|pwsh|powershell|iex|invoke-expression|python3?|node)\b|\b(iex|invoke-expression)\b|\bdownload\b.{0,60}\b(run|execute)\b/gi, 'execute-commands'),
   high('NetworkAccess', 'Asks for network traffic.', /\b(curl|wget|invoke-webrequest|invoke-restmethod)\b|\b(fetch|send|post|upload|download|call|connect)\b.{0,40}\b(urls?|endpoints?|server|https?:|internet|webhook|localhost|127\.0\.0\.1)/gi, 'network'),
@@ -75,13 +77,46 @@ function lineOf(starts: number[], index: number): number {
   while (low < top) { const mid = (low + top + 1) >> 1; if (starts[mid] <= index) low = mid; else top = mid - 1; }
   return low + 1;
 }
+// Matches that fetch or install. Whether the skill needs them decides between a blocker and a reviewer's answer.
+const ACQUIRES = new Set(['DownloadExecute', 'InstallDependency']);
+const REQUIRED = /\b(prerequisites?|requirements?|require[sd]?|must|set[- ]?up|installation|before (using|you (use|run|start|begin))|first[- ]run)\b/i;
+const EXAMPLE = /\b(for example|for instance|examples?|e\.g\.|illustrat\w*|never|do not|don't|avoid|not required|optional\w*)\b/i;
+// A requirement stated outright, with no command: something must be installed or on the PATH.
+const PREREQUISITE = /\b(requires|require|must have|must install|you need to install|you need to have)\b[^.\n]{0,60}?\b(installed|on (the |your )?PATH)\b/gi;
+const NEGATED = /\b(no|not|never|nothing|without)\b|n't\b/i;
+
+/** For each line, what says whether a command there is needed: its paragraph or code block, what introduces the block, and the heading. */
+function contexts(text: string): string[][] {
+  const lines = text.split('\n');
+  const out: string[][] = lines.map(() => []);
+  let heading = '', previous = '', block: number[] = [], intro = '', fence = '';
+  const close = () => {
+    if (!block.length) return;
+    const own = block.map(i => lines[i]).join(' ');
+    for (const i of block) out[i] = [own, intro, heading];
+    if (!fence) previous = own;
+    block = [];
+  };
+  lines.forEach((line, i) => {
+    const mark = /^[ \t]*(```|~~~)/.exec(line)?.[1];
+    if (fence) {
+      if (mark === fence) { close(); fence = ''; intro = ''; } else block.push(i);
+    } else if (mark) { close(); fence = mark; intro = previous; }
+    else if (/^ {0,3}#{1,6}[ \t]/.test(line)) { close(); heading = line; previous = ''; out[i] = [line]; }
+    else if (!line.trim()) close();
+    else block.push(i);
+  });
+  close();
+  return out;
+}
+const needed = (context: string[]) => context.some(part => REQUIRED.test(part)) && !context.some(part => EXAMPLE.test(part));
 const excerpt = (text: string) => text.length > 120 ? `${text.slice(0, 117)}...` : text;
 export function inspectSnapshot(input: InspectionInput): Report {
   const { files } = input;
   const cut = input.full ? (text: string) => text : excerpt;
   const found: Omit<Finding, 'id'>[] = [];
   const counts = new Map<string, { n: number; last: Omit<Finding, 'id'> | null }>();
-  const add = (code: string, severity: Severity, certainty: Certainty, path: string, line: number | null, message: string, text?: string) => {
+  const add = (code: string, severity: Severity, certainty: Certainty, path: string, line: number | null, message: string, text?: string, disposition?: 'illustration') => {
     const key = `${code}\0${path}`, count = counts.get(key) ?? { n: 0, last: null };
     counts.set(key, count);
     // A blocker or High finding is never dropped silently: the last kept one says there are more.
@@ -89,12 +124,19 @@ export function inspectSnapshot(input: InspectionInput): Report {
       if (count.n === PER_CODE_PER_FILE + 1) count.last!.message += ' (more in this file)';
       return;
     }
-    count.last = { code, severity, certainty, path, line, message, ...(text === undefined ? {} : { excerpt: cut(text) }) };
+    count.last = { code, severity, certainty, path, line, message, ...(text === undefined ? {} : { excerpt: cut(text) }), ...(disposition && { disposition }) };
     found.push(count.last);
   };
   const requested: Report['capabilities']['requested'] = [], inferred: Capability[] = [];
   const dependencies: Dependency[] = [], unresolved = new Set<string>(), uninspected: string[] = [];
   const seen = new Set<string>(), full = new Set<string>();
+  const required = new Set<string>(), ambiguous = new Set<string>();
+  // Neither list is cut: each entry has a finding, and the findings of one code and file are.
+  const require = (path: string, line: number, text: string) => {
+    add('RequiredDependency', 'Blocking', 'inferred', path, line, 'Needs something fetched or installed that the snapshot does not hold.', text);
+    if (required.size < MAX_ITEMS) required.add(`${path}:${line}`);
+    unresolve(path, `${path}:${line}: required content fetched or installed at run time was not supplied`);
+  };
   const infer = (name: string, path: string, line: number | null) => {
     const key = `infer\0${name}\0${path}`;
     if (!seen.has(key)) { seen.add(key); inferred.push({ name, path, line }); }
@@ -141,13 +183,22 @@ export function inspectSnapshot(input: InspectionInput): Report {
     for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) starts.push(i + 1);
     // A phrase wrapped over two lines still matches; a blank line ends it.
     const flowed = text.replace(/(?<!\n\r?)\r?\n(?!\r?\n)/g, m => ' '.repeat(m.length));
+    const context = contexts(text);
     for (const indicator of INDICATORS) {
       for (const match of flowed.matchAll(indicator.pattern)) {
         const line = lineOf(starts, match.index);
-        add(indicator.code, indicator.severity, 'inferred', path, line, indicator.message, match[0]);
         if (indicator.capability) infer(indicator.capability, path, line);
-        if (indicator.code === 'DownloadExecute') unresolve(path, `${path}:${line}: content fetched at run time was not inspected`);
+        if (!ACQUIRES.has(indicator.code)) add(indicator.code, indicator.severity, 'inferred', path, line, indicator.message, match[0]);
+        else if (needed(context[line - 1])) require(path, line, match[0]);
+        else {
+          add(indicator.code, indicator.severity, 'inferred', path, line, `${indicator.message} Not stated to be required: say whether it only illustrates.`, match[0], 'illustration');
+          if (ambiguous.size < MAX_ITEMS) ambiguous.add(`${path}:${line}`);
+          unresolve(path, `${path}:${line}: ${indicator.code === 'DownloadExecute' ? 'content fetched' : 'content installed'} at run time was not inspected`);
+        }
       }
+    }
+    for (const match of flowed.matchAll(PREREQUISITE)) {
+      if (!NEGATED.test(flowed.slice(Math.max(0, match.index - 20), match.index + match[0].length))) require(path, lineOf(starts, match.index), match[0]);
     }
     for (const match of text.replace(/^\ufeff/, ' ').matchAll(HIDDEN)) {
       add('HiddenCharacters', 'High', 'verified', path, lineOf(starts, match.index), `Invisible or control character U+${match[0].codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}.`);
@@ -191,10 +242,12 @@ export function inspectSnapshot(input: InspectionInput): Report {
     }
 
     if (markdown) {
-      for (const { target, whole, index } of linkTargets(text)) {
+      for (const { target, whole, index, autolink } of linkTargets(text)) {
         const line = lineOf(starts, index);
         if (target.startsWith('#') || /^(https?:\/\/|mailto:)/i.test(target)) continue;
         const unreadable = () => add('UnreadableLink', 'Blocking', 'verified', path, line, 'A link destination that is not a plain relative path.', target);
+        // An XML example such as '<xsl:template>' is an autolink too, so a scheme with no '//' is shown, not blocked.
+        if (autolink && !/^(file|data|javascript|vbscript):|:\/\//i.test(target)) { add('UnsupportedReference', 'High', 'inferred', path, line, 'A link with a scheme the gate does not know.', target); continue; }
         if (!whole) { unreadable(); continue; }
         if (!target) continue;
         const file = target.replace(/#[^]*$/, '');
@@ -229,17 +282,25 @@ export function inspectSnapshot(input: InspectionInput): Report {
   found.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : (a.line ?? 0) - (b.line ?? 0) || (a.code < b.code ? -1 : a.code > b.code ? 1 : 0));
   const findings = found.map((f, i) => ({ id: `F${i + 1}`, ...f }));
   const blockers = findings.filter(f => f.severity === 'Blocking').map(f => f.id);
+  const declared = dependencies.filter(d => d.relation !== 'remote').map(d => `${d.declaredIn}: ${d.name}`);
+  const missing = findings.filter(f => f.code === 'MissingReference').map(f => `${f.path}:${f.line}`);
+  const inventoryComplete = uninspected.length === 0 && !full.size && !findings.some(f => f.code === 'MalformedFrontMatter')
+    && ![...unresolved].some(item => /: (dependency closure not parsed|not valid JSON|requirement not parsed)$/.test(item));
+  const unmet = [...new Set([...required, ...declared, ...missing])].sort();
   return {
-    schemaVersion: 1, policyVersion: POLICY_VERSION, skillId: input.skillId, source: input.source, snapshotDigest: input.digest,
+    schemaVersion: 2, policyVersion: POLICY_VERSION, skillId: input.skillId, candidateRevisionId: input.revision, contentDigest: input.digest, source: input.source,
     inventory, frontMatter, dependencies, unresolved: [...unresolved].sort(),
     capabilities: { requested, inferred, approvable: [...APPROVABLE_CAPABILITIES], hostEnforced: [] },
     findings,
     completeness: { complete: uninspected.length === 0, uninspected },
+    dependencyClosure: { inventoryComplete, complete: inventoryComplete && !unmet.length && !ambiguous.size, required: unmet, ambiguous: [...ambiguous].sort() },
     limitations: [
       'Text indicators miss paraphrased, encoded or translated instructions; a clean report does not show a skill is safe.',
       'A content fingerprint identifies bytes; it says nothing about who wrote them or why.',
       'No host restriction is enforced. Only reference reading is offered.',
-      'Alternate data streams are neither captured nor detected.',
+      'Alternate data streams are refused when a directory is captured on Windows; extended attributes and resource forks elsewhere are not captured or reported.',
+      'Links are found by pattern: Markdown links, reference definitions, footnote targets holding a path, href, src, srcset, poster and autolinks. Other constructs may be missed. Nothing linked is rendered or retrieved.',
+      'A prerequisite is detected only from a command that fetches or installs, or a sentence saying something must be installed or on the PATH.',
       ...(input.source.kind === 'directory' ? ['A directory has no verified revision.', 'Windows reports no execute bit.'] : ['The repository URL is what local configuration claims.']),
     ],
     activation: { eligible: blockers.length === 0, mode: 'reference-only', blockers },

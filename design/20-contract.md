@@ -109,7 +109,7 @@ surface is `git show v2026.09.24:design/20-contract.md`.
 | `local-engines.ts` | `[--check <name>]` | Lists the engines in `localEngines` of `~/.agent-kit-state/config.json` as `Engines` and `Invalid` (an entry with a fault is `Invalid`, never on); `--check` says whether one engine's key file is private (`KeyFile`: `Ok`, `None`, `KeyFileMissing`, `KeyFileUnsafe`) and whether its address answers (`Reachable`, a redirect is not). Read-only; never prints a key. Exit 0; 1 when `--check` finds a fault; 2 on a bad argument |
 | `invoke-local-implementer.ts` | `--prepare --engine <name> --request-file <path> [--trial] [--again] [--repo-root]`, `--attempt <run> [--findings-file <path>]`, `--reviewed <run> --reviewer <name> --snapshot <hash>`, `--close <run> --result <accepted or rejected> --reviewer <name> [--findings-file <path>]`, `--delivered <run> [--commit <sha>] [--pull-request <n>]`, `--show <run>` or `--remove <run> [--discard]` | `--prepare` writes the run record and makes its worktree (`Prepared`, with the `Run`), returns an open run (`Open`) or an accepted run not yet delivered (`Undelivered`), and with `--again` moves a spent or rejected run's worktree to a new run; `--attempt` runs the client once against the engine in that worktree, with a scrubbed environment, a scoped home and only the listed commands, adding the findings after the task, and prints `State` (`Finished` or `Failed`), `Outcome`, `AttemptsLeft`, `ChangedFiles`, `Refused` and `Detail`; `--reviewed`, `--close`, `--delivered`, `--show` and `--remove` record the review, close the run with the engine line, record the delivery, report the run and take away its worktree. A refusal is `{State:"Refused", Code}` and starts no process; it never prints a key. Exit 0; 1 for a `Failed` attempt or a refusal; 2 on a bad argument |
 | `implementer-choice.ts` | `[--repo-root] [--slice S<n>] [--request local, session, <engine> or local:<engine>] [--assignment <id>] [--set session or local:<engine>] [--replace] [--clear] [--adopt]` | Decides who writes a change from the engines in `localEngines`, the request and the choice kept in the repository's git config: `Choice` (`session` or `local:<engine>`, null when the user must be asked), `Source` (`Request`, `Slice`, `Assignment`, `NoEngine` or `None`), `Ask` with `Options` (the engines switched on, then `session`, no default; never set when the caller's identifier matches a stored value), `Unavailable` (why a named or stored engine cannot be used; the caller reports it and never falls back to the session), `Assignment` (the identifier `--set` made, or `--adopt` returned, or the caller's own echoed on a read; null otherwise) and `Held` (a value is stored under another identifier, or the caller has none; `Options` then lists the engines on and `session`, and with no engine on a plain read answers `session` instead). With no engine on and none named the answer is `session`. A read starts nothing and writes nothing; `--set`, `--clear` and `--adopt` are one at a time and take no `--request`. A `--set` with `--slice` on a repository that stores no assignment is `Unavailable` and writes nothing. Exit 0; 1 when `Unavailable` or `Held` is set; 2 on a bad argument |
-| `skill-intake.ts` | `stage`, `inspect`, `review`, `approve`, `activate`, `verify`, `read`, `revoke`, `list` or `diff`; `--skill`, `--digest`, `--from`, `--to`, `--git` with `--commit` and `--path`, or `--directory`, `--mode`, `--capabilities`, `--file`, `[--home]` | Captures a third-party skill into quarantine, reports on it, and approves and reads back text; runs nothing from it. The commands, states and errors are in § *Round 2026-12-25 — Skill Intake*; exit 0 / 1 (Refused) / 2 |
+| `skill-intake.ts` | `stage`, `inspect`, `review`, `approve`, `activate`, `verify`, `read`, `revoke`, `list`, `diff` or `migrate`; `--skill`, `--revision`, `--digest`, `--from`, `--to`, `--git` with `--commit` and `--path`, or `--directory`, `--mode`, `--capabilities`, `--file`, `[--home]` | Captures a third-party skill into quarantine, reports on it, and approves and reads back text; runs nothing from it. The commands, states and errors are in § *Round 2026-12-25 — Skill Intake*; exit 0 / 1 (Refused) / 2 |
 | `conversation.ts` | `--archive-root`, `--request-file` | Fork / attach / return of a conversation branch in a private Notes archive: `State` Forked / Attached / Returned with `BranchId`, `Revision`, `Manifest`, `Note`, `Sources`, `Packet`, `Persistence` |
 | `conversation-host.ts` | `--archive-root`, `--request-file`; see the script | Prepares, dispatches, reconciles and records a native-chat operation for a branch, keeping its receipts in the archive (`90-decisions.md`, 2026-10-27) |
 | `conversation-memory.ts` | `--archive-root`, `--request-file`, `[--project --namespace]` | `propose` writes a review of a branch's attributed statements beside the archive (`State` Proposed); `store` submits the selected ones through MemoryKit as candidates (`State` Stored / Failed / NotConfigured); exit 0 / 1 (Failed) / 2 (NotConfigured) |
@@ -1356,23 +1356,32 @@ does not certify that a skill is safe.
 
 ### Command line
 
-`node tools/skill-intake.ts <command> [options]`. State is under
-`<home>/.agent-kit-state/third-party-skills/`. Output is one JSON object; C1 controls, direction marks
-and invisible characters are escaped. Exit 0, 1 (refused or failed, `{State:"Refused",Code,Message}`)
-or 2 (bad argument).
+`node tools/skill-intake.ts <command> [options]`. Output is one JSON object; C1 controls, direction
+marks and invisible characters are escaped. Exit 0, 1 (refused or failed,
+`{State:"Refused",Code,Message}`) or 2 (bad argument).
 
-| Command | Options | Effect |
-|---|---|---|
-| stage | `--skill`, then `--git --commit --path` or `--directory` | Captures a candidate into quarantine |
-| inspect | `--skill --digest` | Writes the report |
-| review | `--skill --digest` | Asks at the terminal for `accept` or `reject` on each High finding |
-| approve | `--skill --digest [--mode] [--capabilities]` | Asks for the first twelve characters of the digest, writes snapshot and receipt |
-| activate | `--skill --digest` | Points the skill at an approved snapshot |
-| verify | `--skill` | Read-only check of the active skill |
-| read | `--skill [--file]` | Returns verified text, labelled untrusted |
-| diff | `--skill --to [--from]` | Read-only comparison |
-| revoke | `--skill --digest` | Marks a snapshot revoked, permanently |
-| list | `[--skill]` | Read-only states |
+| Command | Options | Writes | Effect |
+|---|---|---|---|
+| stage | `--skill`, then `--git --commit --path` or `--directory` | yes | Captures a candidate into quarantine; returns `Digest` and `RevisionId` |
+| inspect | `--skill`, a selector | yes | Writes the report |
+| review | `--skill`, a selector | yes | Asks at the terminal about each High finding |
+| approve | `--skill`, a selector, `[--mode] [--capabilities]` | yes | Asks for the first twelve characters of the revision id, writes snapshot and approval |
+| activate | `--skill`, a selector | yes | Points the skill at an approved revision |
+| verify | `--skill` | no | Checks the active skill |
+| read | `--skill [--file]` | no | Returns verified text, labelled untrusted |
+| diff | `--skill --to [--from]` | no | Comparison |
+| revoke | `--skill`, a selector | yes | Revokes the content, permanently |
+| list | `[--skill]` | no | States |
+| migrate | `[--skill]` | yes | Carries schema 1 candidates forward; carries no approval |
+
+A **selector** is `--revision <candidate revision id>`, or `--digest <content digest>` where exactly
+one revision of the skill has those bytes; otherwise `AmbiguousRevision` names them. `revoke` acts on
+the content either way. `diff`'s `--to` and `--from` take a revision id or such a digest.
+
+`--home <dir>` moves the state for tests and operators. It must be an absolute path, and one that is
+not the operator's own home may not be, or lie in, a Git work tree or a folder holding a `SKILL.md`:
+a candidate must not supply its own approvals (`UnsafeStateRoot`). `approve`, `activate`,
+`verify`, `read`, `list`, `revoke` and `migrate` return `StateRoot`, the resolved folder used.
 
 `review` and `approve` are the one exception to "scripts never prompt": standard input and standard
 error must both be terminals, and no option or variable replaces the answer. A terminal does not
@@ -1381,22 +1390,40 @@ prove a human is there.
 A skill id is `name` or `group/name` in lowercase letters, digits, `.`, `_` and `-`; on disk `<skill>`
 is `name` or `group~name`.
 
-`diff` compares `--to` with `--from`, or with the active snapshot when `--from` is not given. It
-derives both reports and writes nothing. It returns `Revoked`, `Files`, `Dependencies`, `Unresolved`,
-`Executables`, `Capabilities`, `Provenance`, `Revision`, `PolicyVersion` and `Complete`, which is
-false when a list may be partial. An approved older side is described by its receipt.
+`diff` derives both reports and writes nothing. It returns `Revoked`, `Files`, `Dependencies`,
+`Unresolved`, `Executables`, `Capabilities`, `Provenance`, `Revision` (the Git commit),
+`PolicyVersion` and `Complete`, which is false when a list may be partial. Lists are compared by
+count: a line that only moved is no change, and a second or a lost occurrence is.
 
 ### States
 
 Computed from the stored files, never stored: `Staged` (no report, or one from another policy
-version), `ReviewRequired`, `Blocked` (a blocker or a rejected finding), `Eligible` (reviewed,
-including an approval that no longer matches), `Approved`, `Active`, `Revoked`, `Tampered` (a stored
-file differs, or one it stands on is gone). Only `Eligible` can become `Approved`, and only `Approved`
-can become `Active`.
+version), `ReviewRequired`, `Blocked` (a blocker, a rejected finding or a command held to be
+required), `Eligible` (reviewed, including an approval that no longer matches), `Approved`, `Active`,
+`Revoked`, `Tampered` (a stored file differs, or one it stands on is gone), and `NeedsMigration` (a
+schema 1 candidate with no schema 2 record).
+
+| From | By | To |
+|---|---|---|
+| — | stage | `Staged` |
+| `Staged` | inspect | `ReviewRequired` or `Blocked` |
+| `ReviewRequired` | review | `Eligible` or `Blocked` |
+| `Eligible` | approve | `Approved` |
+| `Approved` | activate | `Active` |
+| `Approved`, `Active` | a review that decides differently, or a policy change | `Eligible`, `Blocked` or `Staged`; the approval never returns |
+| any | revoke | `Revoked`, permanently |
+
+`Approved` again by the same approval is `AlreadyApproved`: the approval, its id, its time and the
+pointer are left as they are. A review that decides exactly what the current one decided keeps its
+review id. A failed activation leaves the previous pointer.
+
+A refusal is one of: temporary (`Locked`), an approval that ended (`ApprovalStale`), permanent
+(`Revoked`), a stored file that fails its own check (`Tampered`), or a path held by something else
+(`OccupiedDestination`).
 
 ### What blocks
 
-Any `Blocking` finding makes a snapshot ineligible:
+Any `Blocking` finding makes a revision ineligible, and no review overrides one:
 
 - a file that is not UTF-8 text of an allowed type (`.md`, `.markdown`, `.txt`, `.json`, `.yaml`,
   `.yml`, `.toml`, `.csv`, or an extensionless licence or readme name), a script, a `#!` line or an
@@ -1404,61 +1431,139 @@ Any `Blocking` finding makes a snapshot ineligible:
 - `.gitmodules`, a dependency manifest, or a file that steers a host or developer tool (such as
   `CLAUDE.md`, `AGENTS.md`, `.env`, `.vscode/` or hook configuration);
 - front matter that is not the plain form the gate reads, or any declared tool or capability;
+- a command that fetches and runs, or installs, something the text states is required;
 - a link that leaves the skill, names a file the snapshot does not hold, or is not read;
 - no `SKILL.md` at the root, or more than 1000 dependencies, unresolved items or requested
   capabilities.
 
-Links are Markdown links and reference definitions, `href`, `src`, `srcset`, `poster` and `<file:`
-autolinks, inside code as well as prose. Other HTML attributes are not read. A `#` link and an
-`http`, `https` or `mailto` address are passed over. Any other destination must be a relative path of
-ASCII letters, digits, `_ . / -`, then an optional `#` part. One over 1024 characters is not read, nor
-is anything past 10,000 links or a line with more than 32 `]:`.
+**Commands that fetch or install.** `DownloadExecute` and `InstallDependency` matches are
+`RequiredDependency` (`Blocking`) when the paragraph holding the command, the one introducing its
+code block, or the nearest heading says it is required (prerequisite, requirement, required, must,
+setup, installation, before using, first run) and does not present it as an example or a warning
+against it. A sentence saying something must be installed or be on the PATH is
+`RequiredDependency` too, unless it is negated. Otherwise the finding is `High` with `disposition: "illustration"`: the reviewer types
+`illustrative`, `required` or `reject`, and only `illustrative` leaves the revision eligible. The
+answer is bound to that report and authorizes no execution. An ordinary URL is neither.
+
+A report states separately: `completeness.complete` (every captured file was inspected),
+`dependencyClosure.inventoryComplete` (every dependency declaration was read),
+`dependencyClosure.complete` (nothing needed is missing from the snapshot, and nothing is undecided),
+`unresolved`, and `activation`.
+
+Links are Markdown links, reference definitions, footnote targets that hold a path, `href`, `src`,
+`srcset`, `poster` and autolinks of any scheme, inside code as well as prose. A reference definition
+is read where one can begin: at the start of a line, after quote, list, definition-list or footnote
+markers, or closing a label opened that way on an earlier line; one whose destination is a single
+word is passed over. `srcset` is split as HTML splits it. A `#` link and an `http`, `https` or
+`mailto` address are passed over. Any other destination must be a relative path of ASCII letters,
+digits, `_ . / -`, then an optional `#` part. An autolink with a scheme that has no
+`//` and is not `file`, `data`, `javascript` or `vbscript` is `High` `UnsupportedReference`, not a
+blocker: an XML example such as `<xsl:template>` reads as one. One over 1024 characters is not read, nor is anything
+past 10,000 links.
+
+Link detection matches patterns; it is no Markdown or HTML parser. An unusual construct may be
+missed, other HTML attributes are not read, and a clean link result is not safety. The report's
+`limitations` say so.
+
+### Sources
+
+`stage` refuses a source root, or a Git directory or object store, that is a link or a junction, or is
+reached through one (`LinkRejected`). The one exception is an operating system's own alias: a link
+owned by root directly under `/`, such as the temporary folder alias of macOS. A process with the operator's rights can still
+swap a path between the check and the read.
+
+**Alternate data streams.** On Windows, `stage --directory` lists the streams of the folder with
+`cmd /d /c dir /r /s /a` run in it, with no path on the command line, and refuses any
+(`AlternateStream`). Where that listing cannot be made the capture is refused (`Unreadable`). On
+other systems the file-system equivalents (extended attributes, resource forks) are not captured and
+not reported. A Git capture reads objects, which carry no streams.
+
+### State folder
+
+`<home>/.agent-kit-state/third-party-skills/`, resolved once per command.
+
+- No component from `.agent-kit-state` down may be a link or junction.
+- On Linux and macOS folders are created `0700` and files `0600`, temporary and lock files included.
+  An existing folder or file that another account owns, or that group or others can reach, is refused.
+- On Windows a new state folder is given an access list of the operator, SYSTEM and Administrators,
+  and an existing one that another account can read or write is refused. Mode bits mean nothing there.
+
+A refusal is `UnsafeState`, naming the path and the command that fixes it. The kit never changes the
+mode, owner or access list of anything that was already there. None of this protects against a
+process running as the operator.
 
 ### Persisted schemas
 
-All `schemaVersion: 1`. A digest is SHA-256, hex, of canonical JSON (keys sorted, no spaces).
+A digest is SHA-256, hex, of canonical JSON (keys sorted, no spaces). No record is written over
+anything that is not this kit's record of the same thing.
 
-- **Snapshot** (`snapshots/<skill>/<digest>.json`, written by `approve`) —
-  `files: [{path,type:"file",length,sha256,content(base64)}]`, sorted by path. The snapshot digest
+- **Snapshot** (`snapshots/<skill>/<contentDigest>.json`, written by `approve`) — `schemaVersion: 1`,
+  `files: [{path,type:"file",length,sha256,content(base64)}]`, sorted by path. The content digest
   covers `{fingerprintVersion:1, files:[{path,type,length,sha256}]}`; bytes are never normalized.
-- **Candidate** (`quarantine/<skill>/<digest>.json`) — `kind`, `skillId`, `snapshotDigest`, `source`
-  (git: `repository`, `commit`, `path`; directory: `path`), `executables`, the snapshot. `repository`
-  is what the local configuration claims: an `http`, `https`, `ssh` or `git` address without user,
-  query or fragment, or `git@host:path`; any other form is null.
-- **Report** (`reports/<skill>/<digest>.report.json`) — `policyVersion`, `skillId`, `source`,
-  `snapshotDigest`, `inventory`, `frontMatter`, `dependencies`, `unresolved`,
+- **Candidate** (`quarantine/<skill>/<revisionId>.json`) — `schemaVersion: 2`, `kind`, `skillId`,
+  `candidateRevisionId`, `contentDigest`, `source` (git: `repository`, `commit`, `path`; directory:
+  `path`), `executables`, `snapshot`. The revision id is the digest of
+  `{identityVersion:1, skillId, contentDigest, executables, sourceKind, repository, commit, path}`,
+  `path` being null for a directory. `repository` is what the local configuration claims: an `http`,
+  `https`, `ssh` or `git` address without user, query or fragment, or `git@host:path`; any other form
+  is null.
+- **Report** (`reports/<skill>/<revisionId>.report.json`) — `schemaVersion: 2`, `policyVersion: 2`,
+  `skillId`, `candidateRevisionId`, `contentDigest`, `source`, `inventory`, `frontMatter`,
+  `dependencies`, `dependencyClosure`, `unresolved`,
   `capabilities:{requested,inferred,approvable,hostEnforced:[]}`,
-  `findings:[{id,code,severity,certainty,path,line,message,excerpt?}]`, `completeness`, `limitations`,
-  `activation:{eligible,mode,blockers}`. It has no timestamp: it is derived again from the snapshot
-  wherever it is relied on.
-- **Review** (`…review.json`) — `kind`, `reportDigest`, `policyVersion`, `dispositions`, `reviewedAt`.
-- **Receipt** (`approvals/<skill>/<digest>.json`) — `skillId`, `source`, `snapshotDigest`,
-  `reviewDigest` (report digest, dispositions, mode, capabilities), `policyVersion`,
-  `approval:{approvedAt,mode:"reference-only",capabilities:["read-candidate"]}`. `activate`, `verify`
-  and `read` derive the report again and require the review and receipt to match it.
-- **Revocation** (`approvals/.revoked/<digest>.json`: `snapshotDigest`, `skillId`, `revokedAt`) — keyed
-  by the digest alone, so the same bytes are revoked under every skill id.
-- **Active pointer** (`active/<skill>.json`: `kind`, `skillId`, `snapshotDigest`, `receiptDigest`).
-- **Lock** (`locks/<skill>.lock`) — taken by `approve`, `activate` and `revoke`; no command takes one
-  over.
+  `findings:[{id,code,severity,certainty,path,line,message,excerpt?,disposition?}]`, `completeness`,
+  `limitations`, `activation:{eligible,mode,blockers}`. No timestamp: it is derived again wherever it
+  is relied on.
+- **Review** (`…review.json`) — `schemaVersion: 2`, `kind`, `reviewId`, `candidateRevisionId`,
+  `reportDigest`, `policyVersion`, `dispositions`, `reviewedAt`, and `superseded: true` once a report
+  has been recreated over a lost one.
+- **Approval** (`approvals/<skill>/<revisionId>.json`) — `schemaVersion: 2`, `skillId`,
+  `candidateRevisionId`, `contentDigest`, `reportDigest`, `reviewId`, `policyVersion`,
+  `approval:{id,approvedAt,mode:"reference-only",capabilities:["read-candidate"]}`. `activate`,
+  `verify` and `read` derive the report again and require it and the current review to match.
+- **Revocation** (`approvals/.revoked/<contentDigest>.json`: `schemaVersion: 1`, `snapshotDigest`,
+  `skillId`, `revokedAt`) — keyed by content alone, so the same bytes are revoked under every skill
+  id and revision. Unchanged since schema 1.
+- **Active pointer** (`active/<skill>.json`) — `schemaVersion: 2`, `kind`, `skillId`,
+  `candidateRevisionId`, `contentDigest`, `receiptDigest`.
+- **Locks** (`locks/<skill>.lock`, `locks/@<contentDigest>.lock`) — no command takes one over.
 
 A receipt, review or pointer found inside a candidate is candidate text and is never read as one.
 
+**Order and publication.** `stage`, `inspect`, `review`, `approve`, `activate` and `migrate` write
+under the skill lock. `approve`, `activate` and `revoke` also hold the content lock, always taken
+second. A revocation takes effect when its record is published, an activation when its pointer is;
+both happen under the content lock, after the other has been looked for. A read is authorized as of
+its last revocation check; nothing takes back bytes already returned. A rename is atomic to readers,
+not a promise against power loss.
+
+### Migrating from schema 1
+
+`migrate` writes a schema 2 candidate for each schema 1 candidate, with the same bytes, source and
+executable marks, and changes nothing that was there. It can be run again. No review, approval or
+pointer is carried: run `inspect`, `review`, `approve` and `activate`. Until then `verify` and `read`
+refuse with `ApprovalStale`. Revocations apply unchanged. A schema 1 state folder on Linux or macOS
+is usually readable by others, so it is refused until the operator runs the command the refusal names.
+
 ### Error semantics
 
-| Code | When |
-|---|---|
-| `UnsafePath`, `PathCollision`, `LinkRejected` (also a Git directory that borrows another store: linked worktree, alternates, `.git` file), `HardlinkRejected`, `SpecialFile`, `Submodule`, `LfsPointer`, `LimitExceeded` (256 files, 1 MiB a file, 10 MiB, 512 directories, depth 16, 400 characters a path, 255 bytes a name), `Unreadable`, `MissingObject`, `NotACommit`, `Unstable` | `stage`; nothing is stored |
-| `NotFound`, `Tampered` | the stored material is absent or does not match its digest |
-| `Blocked`, `ReviewMissing`, `ReviewStale`, `ReviewRejected` | `approve` |
-| `UnsupportedCapability`, `IsolationUnavailable` | a capability or mode the kit cannot enforce |
-| `NotInteractive`, `NotConfirmed` | `review`, `approve`; nothing is written |
-| `NotApproved`, `ApprovalStale`, `Revoked`, `NotActive` | `activate`, `verify`, `read`; `NotActive` also `diff` without `--from` |
-| `Locked`, `OccupiedDestination` | another holder's lock or file; left as found |
+| Code | When | Recovery |
+|---|---|---|
+| `UnsafePath`, `PathCollision`, `LinkRejected` (also a Git directory that borrows another store: linked worktree, alternates, `.git` file), `HardlinkRejected`, `SpecialFile`, `AlternateStream`, `Submodule`, `LfsPointer`, `LimitExceeded` (256 files, 1 MiB a file, 10 MiB, 512 directories, depth 16, 400 characters a path, 255 bytes a name), `Unreadable`, `MissingObject`, `NotACommit`, `Unstable` | `stage`; nothing is stored | Fix the source |
+| `NotFound`, `AmbiguousRevision` | nothing, or more than one thing, is selected | Name a revision |
+| `Tampered` | stored material fails its own check | The message names the file; move it aside and run the step again |
+| `Blocked`, `ReviewMissing`, `ReviewStale`, `ReviewRejected` | `approve` | Review, or a changed candidate |
+| `UnsupportedCapability`, `IsolationUnavailable` | a capability or mode the kit cannot enforce | — |
+| `NotInteractive`, `NotConfirmed` | `review`, `approve`; nothing is written | Answer at a terminal |
+| `NotApproved`, `ApprovalStale`, `Revoked`, `NotActive` | `activate`, `verify`, `read`; `NotActive` also `diff` without `--from` | Approve again; `Revoked` is final |
+| `UnsafeState`, `UnsafeStateRoot` | the state folder is exposed, linked or inside a candidate | The operator fixes it or names another |
+| `Locked` | another command holds a lock | Retry; remove the named file only when none is running |
+| `OccupiedDestination` | a file this kit did not write is where a record goes | The operator moves it; it is left as found |
+| `PermissionDenied` | the system refused and no lock is there | Fix the folder's permissions |
 
 ### Security boundaries
 
 Enforced by code: what is captured, what the gate will approve, activate and return, and that the
 gate runs nothing from a candidate. Not enforced: what an agent does with returned text, what a
-process with the operator's rights does to the state folder, and anything a running session already
-holds. There is no runtime: no mode executes a skill.
+process with the operator's rights does to the state folder, which `--home` such a process names, and
+anything a running session already holds. There is no runtime: no mode executes a skill.

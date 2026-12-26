@@ -79,8 +79,8 @@ export function readLocalEngines(home: string): { Engines: LocalEngine[]; Invali
 
 // Rights icacls prints that let an account read the file's content.
 const READS = new Set(['F', 'M', 'RX', 'R', 'GR', 'GA', 'RD', 'MA']);
-const currentAccount = (env = process.env): Account => ({ Name: env.USERNAME || '', Domain: env.USERDOMAIN });
-function allowedAccount(principal: string, user: Account): boolean {
+export const currentAccount = (env = process.env): Account => ({ Name: env.USERNAME || '', Domain: env.USERDOMAIN });
+export function allowedAccount(principal: string, user: Account): boolean {
   const p = principal.trim().toLowerCase();
   if (p === 'nt authority\\system' || p === 'builtin\\administrators') return true;
   if (!user.Name) return false;
