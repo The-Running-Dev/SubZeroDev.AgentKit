@@ -51,6 +51,7 @@ function parse(args: string[]): { command: string; values: Values } {
     const values = parseOptions(options, rest);
     const stray = Object.keys(values).find(name => name !== 'home' && !COMMANDS[command].includes(name as keyof typeof options));
     if (stray) throw new Usage(`--${stray} does not apply to '${command}'.`);
+    if (values.home === '') throw new Usage('--home names no folder.'); // an empty one would take approvals from the current folder
     if (command !== 'list') requiredOption(values.skill, 'skill');
     if (values.skill) checkSkillId(values.skill);
     if (COMMANDS[command].includes('digest')) requiredOption(values.digest, 'digest');
