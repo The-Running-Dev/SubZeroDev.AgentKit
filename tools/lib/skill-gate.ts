@@ -83,9 +83,9 @@ export function stage(home: string, skillId: string, capture: Capture) {
   return { State: 'Staged', ...result, AlreadyStaged: Boolean(stored), Source: capture.source };
 }
 
-export function buildReport(home: string, skillId: string, digest: string): Report {
+export function buildReport(home: string, skillId: string, digest: string, full = false): Report {
   const { source, executables, files } = loadCandidate(home, skillId, digest);
-  return inspectSnapshot({ skillId, source, executables, digest, files });
+  return inspectSnapshot({ skillId, source, executables, digest, files, full });
 }
 
 export function inspect(home: string, skillId: string, digest: string): Report {
@@ -301,19 +301,25 @@ function delta<T>(from: T[], to: T[], key: (item: T) => unknown) {
   return { Added: to.filter(item => !had.has(of(item))), Removed: from.filter(item => !has.has(of(item))) };
 }
 const changed = <T>(From: T, To: T) => ({ From, To, Changed: canonicalJson(From) !== canonicalJson(To) });
+// What a report says when it could not read a list it needed, so the comparison of that list is partial.
+const UNPARSED = /: (dependency closure not parsed|not valid JSON|requirement not parsed)$/;
 
 /** Read-only. Both reports are derived now; `from` is the active snapshot when not named. */
 export function diff(home: string, skillId: string, to: string, from?: string) {
   const base = from ?? readPointer(home, skillId)?.snapshotDigest as string | undefined;
   if (base === undefined) throw new Refusal('NotActive', `${skillId} has no active snapshot. Name one with --from.`);
-  const before = buildReport(home, skillId, base), after = buildReport(home, skillId, to);
+  const before = buildReport(home, skillId, base, true), after = buildReport(home, skillId, to, true);
+  // `stage` can rewrite a record's source and executable files; an approval still says what it covered, and it covered none.
+  const receipt = readRecord(receiptPath(home, skillId, base));
+  const was: Source = receipt?.source ?? before.source;
+  const executables = (digest: string) => loadCandidate(home, skillId, digest).executables;
   const hashes = new Map(before.inventory.map(f => [f.path, f.sha256]));
   const files = delta(before.inventory, after.inventory, f => f.path);
   const dependency = (d: Report['dependencies'][number]) => [d.name, d.version, d.relation, d.declaredIn];
   const capability = (c: { name: string; path: string }) => [c.name, c.path];
   const revision = (source: Source) => source.kind === 'git' ? source.commit : null;
   // The policy the older side was decided under, when it was; the newer side is judged by the current one.
-  const decided = readRecord(receiptPath(home, skillId, base)) ?? readRecord(reportPath(home, skillId, base));
+  const decided = receipt ?? readRecord(reportPath(home, skillId, base));
   return {
     State: 'Compared', SkillId: skillId, From: base, To: to,
     Files: {
@@ -323,15 +329,17 @@ export function diff(home: string, skillId: string, to: string, from?: string) {
     },
     Dependencies: delta(before.dependencies, after.dependencies, dependency),
     Unresolved: delta(before.unresolved, after.unresolved, item => item),
+    Executables: changed(receipt ? [] : executables(base), executables(to)),
     Capabilities: {
       Requested: delta(before.capabilities.requested, after.capabilities.requested, capability),
       Inferred: delta(before.capabilities.inferred, after.capabilities.inferred, capability),
     },
-    Provenance: changed(before.source, after.source),
-    Revision: changed(revision(before.source), revision(after.source)),
+    Provenance: changed(was, after.source),
+    Revision: changed(revision(was), revision(after.source)),
     PolicyVersion: changed(decided?.policyVersion ?? null, POLICY_VERSION),
-    // False when a report was cut short, so a list above may be missing entries.
-    Complete: [before, after].every(r => r.completeness.complete && !r.findings.some(f => f.code === 'TooManyItems')),
+    // False when a report was cut short or could not read a list, so a list above may be missing entries.
+    Complete: [before, after].every(r => r.completeness.complete && !r.unresolved.some(item => UNPARSED.test(item))
+      && !r.findings.some(f => f.code === 'TooManyItems' || f.code === 'MalformedFrontMatter')),
   };
 }
 

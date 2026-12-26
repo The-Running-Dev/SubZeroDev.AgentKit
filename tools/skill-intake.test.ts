@@ -680,4 +680,37 @@ test('the shared rules, the install procedure and the user documentation state t
   }
   assert.match(guide, /A terminal does not identify a human/);
   assert.match(guide, /There is no sandbox/);
+  assert.ok(!guide.includes('\\`'), 'an escaped backtick does not render');
+  assert.match(guide, /^```text\r?$/m);
+});
+
+flow('diff sees a change past the display cut, a tool request and a version (S68.1)', async (base, home) => {
+  const tail = 'a'.repeat(150);
+  const make = (end: string, version: string, extra: Record<string, string>, label: string) => staged(base, {
+    'SKILL.md': `---\nname: sample\nallowed-tools: ${tail}${end}\n---\nhttps://example.invalid/${tail}/${end}\n`,
+    'package.json': `{"dependencies":{"one":"${version}"}}\n`, ...extra,
+  }, label);
+  const before = make('good', '1.0.0', { 'run.md': '```sh\nls\n```\n' }, 'a'), after = make('evil', '2.0.0', {}, 'b');
+  const found = gate.diff(home, ID, after, before);
+  assert.ok(found.Dependencies.Added.some(d => d.name.endsWith('/evil')));
+  assert.ok(found.Dependencies.Added.some(d => d.name === 'one' && d.version === '2.0.0'));
+  assert.ok(found.Capabilities.Requested.Added.some(c => c.name.endsWith('evil')));
+  assert.equal(found.Complete, true);
+  const unread = staged(base, { ...VALID, 'pyproject.toml': 'dependencies = ["a"]\n' }, 'c');
+  assert.equal(gate.diff(home, ID, unread, before).Complete, false);
+});
+
+flow('diff shows a commit that only marks a file executable (S68.1, S68.4)', async (base, home) => {
+  const { root, commit } = repository(base, VALID);
+  const { Digest } = gate.stage(home, ID, captureGit(root, commit, '.'));
+  gate.inspect(home, ID, Digest);
+  await gate.review(home, ID, Digest, typist(...Array(20).fill('accept')));
+  await gate.approve(home, ID, Digest, {}, typist(Digest.slice(0, 12)));
+  gate.activate(home, ID, Digest);
+  git(root, 'update-index', '--chmod=+x', 'SKILL.md');
+  git(root, 'commit', '-qm', 'mode only');
+  assert.equal(gate.stage(home, ID, captureGit(root, git(root, 'rev-parse', 'HEAD'), '.')).Digest, Digest);
+  const found = gate.diff(home, ID, Digest);
+  assert.deepEqual(found.Executables, { From: [], To: ['SKILL.md'], Changed: true });
+  assert.deepEqual([found.Revision.From, found.Revision.Changed], [commit, true]);
 });
