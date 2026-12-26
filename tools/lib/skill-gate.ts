@@ -260,10 +260,14 @@ function approvable(home: string, skillId: string, revision: string) {
   return { report, review };
 }
 
-/** The approval in force for a revision, or undefined when there is none. */
+/**
+ * The approval in force for a revision, or undefined when there is none. An approval whose snapshot is gone is not in
+ * force, so approving again writes it anew; a snapshot that is there and damaged is refused.
+ */
 function inForce(home: string, skillId: string, revision: string) {
   try { return approved(home, skillId, revision); } catch (error) {
     if (error instanceof Refusal && ['NotApproved', 'ApprovalStale'].includes(error.Code)) return undefined;
+    if (error instanceof Refusal && error.Code === 'Tampered' && !stat(snapshotPath(home, skillId, loadCandidate(home, skillId, revision).contentDigest))) return undefined;
     throw error;
   }
 }

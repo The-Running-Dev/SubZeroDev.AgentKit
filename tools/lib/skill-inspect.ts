@@ -176,10 +176,12 @@ export function inspectSnapshot(input: InspectionInput): Report {
   const seen = new Set<string>(), full = new Set<string>();
   const required = new Set<string>(), ambiguous = new Set<string>();
   // Neither list is cut: each entry has a finding, and the findings of one code and file are.
-  const require = (path: string, line: number, text: string) => {
+  // An unresolved item names its command, so a diff sees a changed package and a second instruction on one line.
+  const command = (text: string, index: number) => cut(text.slice(index, index + 200).split(/[`\n\r]/)[0].replace(/\s+/g, ' ').trim());
+  const require = (path: string, line: number, text: string, what: string) => {
     add('RequiredDependency', 'Blocking', 'inferred', path, line, 'Needs something fetched or installed that the snapshot does not hold.', text);
     if (required.size < MAX_ITEMS) required.add(`${path}:${line}`);
-    unresolve(path, `${path}:${line}: required content fetched or installed at run time was not supplied`);
+    unresolve(path, `${path}:${line}: required content fetched or installed at run time was not supplied: ${what}`);
   };
   const infer = (name: string, path: string, line: number | null) => {
     const key = `infer\0${name}\0${path}`;
@@ -235,18 +237,18 @@ export function inspectSnapshot(input: InspectionInput): Report {
         const line = lineOf(starts, match.index);
         if (indicator.capability) infer(indicator.capability, path, line);
         if (!ACQUIRES.has(indicator.code)) add(indicator.code, indicator.severity, 'inferred', path, line, indicator.message, match[0]);
-        else if (acquired.add(line), needed(match.index)) require(path, line, match[0]);
+        else if (acquired.add(line), needed(match.index)) require(path, line, match[0], command(text, match.index));
         else {
           add(indicator.code, indicator.severity, 'inferred', path, line, `${indicator.message} Not stated to be required: say whether it only illustrates.`, match[0], 'illustration');
           if (ambiguous.size < MAX_ITEMS) ambiguous.add(`${path}:${line}`);
-          unresolve(path, `${path}:${line}: ${indicator.code === 'DownloadExecute' ? 'content fetched' : 'content installed'} at run time was not inspected`);
+          unresolve(path, `${path}:${line}: ${indicator.code === 'DownloadExecute' ? 'content fetched' : 'content installed'} at run time was not inspected: ${command(text, match.index)}`);
         }
       }
     }
     const stated = [...PREREQUISITES.flatMap(pattern => [...flowed.matchAll(pattern)]),
       ...[...text.matchAll(NAMED_REQUIRED)].filter(match => section(match.index))];
     for (const match of stated) {
-      if (!NEGATED.test(flowed.slice(Math.max(0, match.index - 30), match.index + match[0].length))) require(path, lineOf(starts, match.index), match[0].trim());
+      if (!NEGATED.test(flowed.slice(Math.max(0, match.index - 30), match.index + match[0].length))) require(path, lineOf(starts, match.index), match[0].trim(), command(text, match.index));
     }
     for (const match of text.replace(/^\ufeff/, ' ').matchAll(HIDDEN)) {
       add('HiddenCharacters', 'High', 'verified', path, lineOf(starts, match.index), `Invisible or control character U+${match[0].codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}.`);

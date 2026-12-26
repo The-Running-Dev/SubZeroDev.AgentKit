@@ -61,18 +61,33 @@ function strangers(directory: string, writersOnly: boolean): string[] {
   return [...found];
 }
 
+/** Undefined when another command took the file away between the listing that named it and this look at it. */
+function present<T>(read: () => T): T | undefined {
+  try { return read(); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
+}
+
 function privateTree(path: string): void {
-  const found = lstatSync(path);
+  const found = present(() => lstatSync(path));
+  if (!found) return;
   if (found.isSymbolicLink()) exposed(`A link or junction is in the state folder: ${path}. Remove it.`);
   if (process.platform !== 'win32') {
     if (found.uid !== process.getuid!()) exposed(`Another account owns ${path}.`);
     if (found.mode & 0o077) exposed(`Others can reach ${path} (mode ${(found.mode & 0o777).toString(8)}). Once you have checked it, run: chmod -R go-rwx "${path}"`);
   }
-  if (found.isDirectory()) for (const name of readdirSync(path)) privateTree(join(path, name));
+  if (found.isDirectory()) for (const name of present(() => readdirSync(path)) ?? []) privateTree(join(path, name));
 }
 
-/** Refuses state another account could read or change, or that a link leads away from. What is missing is fine. */
+/**
+ * Refuses state another account could read or change, or that a link leads away from. What is missing is fine.
+ * A listing taken while another command writes can be misread, so a refusal stands only once it repeats.
+ */
 function checkPrivate(home: string): void {
+  for (let attempt = 1; ; attempt++) {
+    try { return lookPrivate(home); } catch (error) { if (attempt >= 3) throw error; }
+  }
+}
+
+function lookPrivate(home: string): void {
   const parent = stateDir(home), root = stateRoot(home);
   for (const path of [parent, root]) {
     const found = stat(path);
@@ -88,9 +103,10 @@ function checkPrivate(home: string): void {
   }
   if (process.platform === 'win32') {
     const links = (path: string): void => {
-      const found = lstatSync(path);
+      const found = present(() => lstatSync(path));
+      if (!found) return;
       if (found.isSymbolicLink()) exposed(`A link or junction is in the state folder: ${path}. Remove it.`);
-      if (found.isDirectory()) for (const name of readdirSync(path)) links(join(path, name));
+      if (found.isDirectory()) for (const name of present(() => readdirSync(path)) ?? []) links(join(path, name));
     };
     links(root);
   } else privateTree(root);

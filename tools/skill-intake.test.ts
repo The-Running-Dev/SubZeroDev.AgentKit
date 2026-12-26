@@ -787,6 +787,20 @@ flow('A01: approving the same authorization again changes nothing, and the skill
   assert.equal(gate.read(home, ID).Trust, 'Untrusted');
 });
 
+flow('A01: an approval whose snapshot is gone is made anew; a damaged snapshot that is there is refused', async (base, home) => {
+  const revision = await approval(base);
+  gate.activate(home, ID, revision);
+  const path = gate.snapshotPath(home, ID, gate.verify(home, ID).Digest), whole = readFileSync(path, 'utf8');
+  writeFileSync(path, whole.slice(0, 10));
+  await rejects('Tampered', () => gate.approve(home, ID, revision, {}, typist(revision.slice(0, 12))));
+  renamePath(path, `${path}.damaged`);
+  await rejects('Tampered', () => gate.read(home, ID));
+  assert.equal((await gate.approve(home, ID, revision, {}, typist(revision.slice(0, 12)))).AlreadyApproved, false);
+  gate.activate(home, ID, revision);
+  assert.equal(gate.verify(home, ID).RevisionId, revision);
+  assert.equal(readFileSync(path, 'utf8'), whole);
+});
+
 flow('A02, G04: a later rejection ends the approval for good; accepting again needs a new approval', async (base, home) => {
   const revision = await approval(base, HIGH_SKILL);
   gate.activate(home, ID, revision);
@@ -1108,6 +1122,14 @@ it('H01-H03: diff counts occurrences', base => {
   const up = gate.diff(home, ID, two, one).Unresolved, down = gate.diff(home, ID, one, two).Unresolved;
   assert.ok(up.Added.length > 0 && up.Removed.length === 0, JSON.stringify(up));
   assert.deepEqual(down, { Added: [], Removed: up.Added });
+});
+
+it('H02: diff sees another package, and a second instruction on the same line', base => {
+  const home = join(base, 'home');
+  const [one, changed, added] = ['npm install x', 'npm install evil', 'npm install x && npm install evil']
+    .map((line, i) => gate.stage(home, ID, source(base, { ...VALID, 'how.md': `${line}\n` }, `p${i}`)).RevisionId);
+  for (const to of [changed, added]) assert.ok(gate.diff(home, ID, to, one).Unresolved.Added.some(item => item.includes('evil')), to);
+  assert.ok(gate.diff(home, ID, changed, one).Unresolved.Removed.some(item => item.endsWith('npm install x')));
 });
 
 it('H05, H06: another commit of the same bytes is another revision; the same one twice is one', base => {
