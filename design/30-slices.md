@@ -1074,7 +1074,7 @@ Out of scope: judging the model; switching an engine on; watching outbound conne
 
 ## S66 — A third-party skill can be quarantined and inspected
 
-Status: todo
+Status: done
 Delivers: A user captures a skill from a local Git object store or a directory and gets a
 deterministic report of what is in it, without anything from it running.
 Touches: `tools/skill-intake.ts`, `tools/lib/skill-snapshot.ts`, `tools/lib/skill-inspect.ts`.
