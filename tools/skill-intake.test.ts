@@ -3,7 +3,7 @@ import { userInfo } from 'node:os';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { git, put, removeTree, temp } from './lib/fixtures.ts';
@@ -11,6 +11,7 @@ import * as gate from './lib/skill-gate.ts';
 import { safeJson } from './skill-intake.ts';
 import { inspectSnapshot } from './lib/skill-inspect.ts';
 import { captureDirectory, captureGit, checkCollisions, gitEnvironment, LIMITS, Refusal, safeRepositoryUrl } from './lib/skill-snapshot.ts';
+import { renamePath } from './lib/held-files.ts';
 
 // Skill Intake refuses state others can read, so what these tests put into it by hand has to be private too.
 process.umask(0o077);
@@ -868,7 +869,7 @@ it('D01-D05: a linked source root is refused for a folder, a repository and its 
   // The temporary folder itself may sit behind an alias of the system's, as on macOS; that is not the candidate's.
   assert.equal(captureDirectory(root).digest, captureGit(repo.root, repo.commit, '.').digest);
   const store = join(repo.root, '.git', 'objects'), moved = join(base, 'objects');
-  renameSync(store, moved);
+  renamePath(store, moved);
   symlinkSync(moved, store, 'junction');
   refused('LinkRejected', () => captureGit(repo.root, repo.commit, '.'));
 });
@@ -936,7 +937,7 @@ it('F05, F06: an escaped footnote destination outside blocks, and an unsupported
 it('F08: hostile Markdown is read in bounded time', () => {
   const started = Date.now();
   for (const text of ['[a]: '.repeat(60000), '> '.repeat(100000), '<a href="'.repeat(30000), '['.repeat(200000), '<ab:'.repeat(60000), 'srcset="' + ','.repeat(200000) + '"']) inspect({ 'a.md': `${text}\n` });
-  assert.ok(Date.now() - started < 30000);
+  assert.ok(Date.now() - started < 30000); // clock-ok: a hang guard; a linear reader takes a fraction of this
 });
 
 flow('G01: revoking content reaches it under every skill that holds it', async (base, home) => {
@@ -1054,7 +1055,7 @@ flow('G11: a truncated report is kept, says how to recover, and recovering bring
   assert.throws(() => gate.inspect(home, ID, revision), /move it aside/);
   assert.throws(() => gate.read(home, ID), /move it aside/);
   assert.equal(readFileSync(path, 'utf8'), cut);
-  renameSync(path, `${path}.damaged`);
+  renamePath(path, `${path}.damaged`);
   gate.inspect(home, ID, revision);
   await rejects('ApprovalStale', () => gate.read(home, ID));
 });
