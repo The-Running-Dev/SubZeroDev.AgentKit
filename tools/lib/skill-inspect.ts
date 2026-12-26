@@ -193,15 +193,16 @@ export function inspectSnapshot(input: InspectionInput): Report {
       for (const { target, whole, index } of linkTargets(text)) {
         const line = lineOf(starts, index);
         if (target.startsWith('#') || /^(https?:\/\/|mailto:)/i.test(target)) continue;
-        const unreadable = () => add('UnreadableLink', 'Blocking', 'verified', path, line, 'A link destination that cannot be read as a file name.', target);
-        // A renderer decodes a character reference before it follows the link.
-        if (!whole || /&(#\d+|#x[\da-f]+|[a-z][a-z\d]*);/i.test(target)) { unreadable(); continue; }
+        const unreadable = () => add('UnreadableLink', 'Blocking', 'verified', path, line, 'A link destination that is not a plain relative path.', target);
+        if (!whole) { unreadable(); continue; }
         if (!target) continue;
-        let file = target.replace(/[#?][^]*$/, '');
-        try { file = decodeURIComponent(file); } catch { unreadable(); continue; }
+        const file = target.replace(/#[^]*$/, '');
         const joined = posix.join(posix.dirname(path), file).replace(/\/$/, '');
         if (/^([a-z][a-z0-9+.-]*:|\/)/i.test(file) || file.includes('\\') || joined === '..' || joined.startsWith('../')) {
           add('OutsideReference', 'Blocking', 'verified', path, line, 'Refers to a file outside the skill.', target);
+        } else if (!/^[\w./-]*$/.test(file)) {
+          // Renderers disagree on what any other character means, so no reading of it is trusted.
+          unreadable();
         } else if (joined !== '.' && !files.has(joined) && !directories.has(joined)) {
           add('MissingReference', 'Blocking', 'verified', path, line, 'Refers to a file the snapshot does not hold.', target);
           unresolve(path, `${excerpt(joined)}: referenced by ${path} and not supplied`);

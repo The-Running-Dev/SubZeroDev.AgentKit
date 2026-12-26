@@ -13,12 +13,14 @@ export interface Link {
 }
 type Destination = Omit<Link, 'index'>;
 
-const MARKDOWN = /\]\([ \t]*(?:\r?\n[ \t]*)?/g;
-const HTML = /(?<!\w)(?:href|src)[ \t\r\n]*=[ \t\r\n]*/gi;
+const MARKDOWN = /\]\([ \t\n\v\f\r]*/g;
+const HTML = /(?<!\w)(href|src|srcset|poster)[ \t\n\f\r]*=[ \t\n\f\r]*/gi;
+/** A control character that ends a destination for one renderer and not for another. */
+const CONTROL = /^[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const FILE_AUTOLINK = /<(?=file:)/gi;
 const ANGLE = /^<((?:[^<>\n\\]|\\.)*)>/;
 
-/** A bare Markdown destination: it ends at ASCII space, a control character, or the ')' that closes the link. */
+/** A bare Markdown destination: it ends at ASCII space, a control character, or the ')' that closes the link. One that ends at any other control character is not whole. */
 function bare(text: string, from: number): Destination {
   let depth = 0, i = from;
   for (; i < text.length && i - from <= MAX_TARGET; i++) {
@@ -28,7 +30,7 @@ function bare(text: string, from: number): Destination {
     else if (c === '(') depth++;
     else if (c === ')' && depth-- === 0) break;
   }
-  return { target: text.slice(from, Math.min(i, from + MAX_TARGET)), whole: i - from <= MAX_TARGET };
+  return { target: text.slice(from, Math.min(i, from + MAX_TARGET)), whole: i - from <= MAX_TARGET && !CONTROL.test(text.slice(i, i + 1)) };
 }
 
 function markdownDestination(text: string, from: number): Destination {
@@ -65,7 +67,12 @@ export function linkTargets(text: string): Link[] {
   };
   // Only the opener is matched, so one destination never hides another that starts inside it.
   for (const [opener, read] of [[MARKDOWN, markdownDestination], [HTML, attribute], [FILE_AUTOLINK, bare]] as const) {
-    for (const match of prose.matchAll(opener)) if (!add(read(prose, match.index + match[0].length), match.index)) return found;
+    for (const match of prose.matchAll(opener)) {
+      const { target, whole } = read(prose, match.index + match[0].length);
+      // 'srcset' lists several addresses, each followed by its size.
+      const targets = match[1]?.toLowerCase() === 'srcset' ? target.split(',').map(one => one.trim().split(' ')[0]) : [target];
+      for (const one of targets) if (!add({ target: one, whole }, match.index)) return found;
+    }
   }
   const lines = prose.split('\n');
   for (let i = 0, at = 0; i < lines.length; at += lines[i].length + 1, i++) {
@@ -76,7 +83,7 @@ export function linkTargets(text: string): Link[] {
     if (label.includes(']') || label.lastIndexOf('[') > 0 || label.startsWith('[^')) continue;
     let rest = lines[i].slice(close + 2);
     if (!/[^ \t\r]/.test(rest)) rest = (lines[i + 1] ?? '').replace(/^[ \t>]*/, '');
-    const match = /^[ \t]*(?:<((?:[^<>\\]|\\.)*)>|([^\u0000- \u007f]+))(?=[ \t\r]*$|[ \t]+["'(])/.exec(rest);
+    const match = /^[ \t]*(?:<((?:[^<>\\]|\\.)*)>|([^\t\n\v\f\r ]+))(?=[ \t\r]*$|[ \t]+["'(])/.exec(rest);
     if (!match) continue;
     const target = match[1] ?? match[2];
     if (!add({ target: target.slice(0, MAX_TARGET), whole: target.length <= MAX_TARGET }, at)) break;

@@ -321,6 +321,19 @@ it('a link hidden by line endings, parentheses, spacing or another destination i
   assert.deepEqual(blocked({ 'a.md': '[a](docs/a.md#b) [c](<docs/a.md> "t") (https://example.invalid/?a=1&amp;b=' + 'x'.repeat(2000) + ') [d](#e)\n[f]: https://example.invalid/' + 'y'.repeat(2000) + '\n', 'docs/a.md': 'x\n' }), []);
 });
 
+it('a relative link that is not a plain path blocks', () => {
+  const inside = { 'docs/a.md': 'x\n', '&/x.md': 'x\n', 'out.md': 'x\n', 'a b.md': 'x\n' };
+  for (const text of [
+    '[x](<a/../docs/a.md /../../../out.md?' + 'p'.repeat(1100) + '>)', '> [x](\n>../../out.md)', '> [x](\n> ../../out.md)',
+    '<a href="&#46&#46/&#46&#46/out.md">x</a>', '<div>\n<a href=\f"../../out.md">x</a>\n</div>', '<a href\f="../../out.md">x</a>', '[x](\f../../out.md)', '[x](docs\u0001/../../out.md)',
+    '<img srcset="https://example.invalid/a.png 1x, ../../out.md 2x">', '<video poster=../../out.md>', '[x](<a b.md>)', '[x](a%20b.md)', '[x](docs/a.md?raw=1)', '[f]: docs\u0001/../../out.md',
+  ]) {
+    const found = blocked({ ...inside, 'a.md': text });
+    assert.ok(found.includes('UnreadableLink') || found.includes('OutsideReference'), JSON.stringify(text.slice(0, 80)));
+  }
+  assert.deepEqual(blocked({ ...inside, 'a.md': '[a](./docs/a.md#B%20c?d) [b](docs/) <img srcset="docs/a.md 1x, out.md 2x">\n' }), []);
+});
+
 it('a very long file is inspected and listed like any other', base => {
   const home = join(base, 'home');
   const staged = gate.stage(home, 'ext/long', captureDirectory(folder(base, { 'SKILL.md': '# X\n' + 'word\n'.repeat(200_000) })));
