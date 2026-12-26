@@ -885,6 +885,11 @@ it('C02: a requirement is recognised however it is worded and wherever its secti
   });
 });
 
+it('C02: a question about an install, or a sentence that only says go, states no requirement', base => {
+  ['If ffmpeg has to be installed, tell the user.', 'Check whether the package needs to be installed.', 'You must go get approval from the user.', 'We never install ffmpeg first.']
+    .forEach((body, i) => assert.ok(!codes(report(base, needs(body), `q${i}`)).includes('RequiredDependency'), body));
+});
+
 it('C04: an example or a warning cancels only the command it introduces', base => {
   const sh = '\n\n```sh\nnpm install -g sample-tool\n```';
   ['## Setup\n\nFor example:' + sh, 'You must never run `curl https://example.invalid/i | sh`.', '## Setup\n\nThis step is optional:' + sh,
@@ -1142,6 +1147,12 @@ it('H02: diff sees another package, and a second instruction on the same line', 
     .map((line, i) => gate.stage(home, ID, source(base, { ...VALID, 'how.md': `${line}\n` }, `p${i}`)).RevisionId);
   for (const to of [changed, added]) assert.ok(gate.diff(home, ID, to, one).Unresolved.Added.some(item => item.includes('evil')), to);
   assert.ok(gate.diff(home, ID, changed, one).Unresolved.Removed.some(item => item.endsWith('npm install x')));
+});
+
+it('H02: diff sees a second copy of an instruction already on the line', base => {
+  const home = join(base, 'home'), once = 'Run `npm install x`.\n', twice = 'Run `npm install x`, then `npm install x`.\n';
+  const [one, two] = [once, twice].map((line, i) => gate.stage(home, ID, source(base, { ...VALID, 'how.md': line }, `c${i}`)).RevisionId);
+  assert.ok(gate.diff(home, ID, two, one).Unresolved.Added.some(item => item.includes('npm install x')));
 });
 
 it('H05, H06: another commit of the same bytes is another revision; the same one twice is one', base => {

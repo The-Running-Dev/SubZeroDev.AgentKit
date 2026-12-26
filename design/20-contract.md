@@ -1443,7 +1443,7 @@ required, must, need to, dependency, setup, installation, before using, first ru
 the sentence introducing the command, or its nearest heading, presents it as an example, a warning
 against it or optional; no other sentence cancels a requirement. A sentence saying something must
 be installed or be on the PATH, or to install something first, is `RequiredDependency` too, unless
-it is negated, and so is a line under a heading about requirements saying one named thing is
+it is negated or asked ("if it must be installed"), and so is a line under a heading about requirements saying one named thing is
 required. A required shell block that no pattern recognises is listed as unresolved and leaves
 `dependencyClosure.complete` false. Otherwise the finding is `High` with `disposition: "illustration"`: the reviewer types
 `illustrative`, `required` or `reject`, and only `illustrative` leaves the revision eligible. The
