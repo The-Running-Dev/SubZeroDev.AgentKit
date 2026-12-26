@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { temp, put, git } from './lib/fixtures.ts';
 import { run } from './lib/process.ts';
 import { getSkill } from './get-agentkit-skill.ts';
+import { stateRoot } from './lib/skill-gate.ts';
 import { install, installArguments, pointer, pointerStart, pointerEnd, hook, hash, memoryHook, CODEX_TRUST_NOTE } from './install-agentkit.ts';
 import type { ChangedRegistration, InstallOptions, InstallResult, Manifest } from './install-agentkit.ts';
 import { removePath } from './lib/held-files.ts';
@@ -393,4 +394,17 @@ it('verify reports a MemoryKit store or CLI that no longer exists', f => {
   removePath(mk.memorykitStore, { Recursive: true });
   const r = failure(f, /Unhealthy/, { verify: true }); assert.match(r.stdout, /MemoryKit store '.+memory store' named in '.+memorykit.json' does not exist/);
   writeFileSync(mk.memorykitStore, 'a file'); failure(f, /store '.+memory store' does not exist or is not a directory/, mk);
+});
+
+it('install, upgrade and uninstall leave third-party skill intake state as it was (S68.5, I01, I02)', f => {
+  const intake = stateRoot(f.home), kept = ['active/ext~sample.json', 'approvals/ext~sample/receipt.json', 'approvals/.revoked/old.json', 'quarantine/ext~sample/candidate.json', 'snapshots/ext~sample/snapshot.json'];
+  for (const path of kept) put(intake, path, `{"kept":"${path}"}`);
+  const files = () => readdirSync(intake, { recursive: true }).map(String).sort().map(path => path.endsWith('.json') ? `${path}:${read(join(intake, path))}` : path);
+  const before = files();
+  success(f); assert.deepEqual(files(), before);
+  success(f, { force: true }); assert.deepEqual(files(), before);
+  writeFileSync(join(f.origin, 'templates/example.md'), 'newer'); git(f.origin, 'commit', '-qam', 'newer'); git(f.origin, 'tag', 'v2026.09.18');
+  const body = getSkill('next', { root: f.root, home: f.home, env: { ...f.env, AGENTKIT_AUTO_UPDATE: 'auto' } });
+  assert.match(body, /=== AgentKit updated ===/); assert.equal(state(f).version, 'v2026.09.18'); assert.deepEqual(files(), before);
+  success(f, { uninstall: true }); assert.deepEqual(files(), before);
 });

@@ -1112,7 +1112,7 @@ Out of scope: running anything; native host registration; comparing revisions.
 
 ## S68 — An update is compared, and the policy says so
 
-Status: todo
+Status: done
 Delivers: A user sees what a new revision changes before approving it again, and every agent in a
 kit repository reads the third-party skill rule.
 Touches: `tools/lib/skill-gate.ts`, `AGENTS.shared.md`, `INSTALL.md`, `README.md`, `docs/skill-security.md`.

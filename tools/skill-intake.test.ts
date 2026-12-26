@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { git, put, removeTree, temp } from './lib/fixtures.ts';
@@ -596,4 +596,88 @@ flow('a candidate cannot shape a prompt line with wide or repeated spaces, and a
   assert.equal(safeJson('a\u00a0b\u2800c\u3000d'), '"a\\u00a0b\\u2800c\\u3000d"');
   const run = spawnSync(process.execPath, [script, 'list', '--home', ''], { encoding: 'utf8' });
   assert.equal(run.status, 2, run.stdout);
+});
+
+/** Every stored file and its bytes. */
+const stored = (home: string) => files(home).map(path => {
+  const full = join(gate.stateRoot(home), path);
+  return statSync(full).isFile() ? `${path}:${createHash('sha256').update(readFileSync(full)).digest('hex')}` : path;
+});
+
+flow('diff shows what a new revision changes, and writes nothing (S68.1, U03)', async (base, home) => {
+  const before = await approval(base);
+  await rejects('NotActive', () => gate.diff(home, ID, before));
+  gate.activate(home, ID, before);
+  const after = staged(base, {
+    'SKILL.md': '---\nname: sample\ndescription: A sample.\n---\n# Sample\n\nRead the notes.\n',
+    'notes.md': 'Fetch https://example.invalid/more first.\n',
+    'package.json': '{"dependencies":{"direct-one":"1.0.0"}}\n',
+    'package-lock.json': '{"packages":{"":{"dependencies":{"direct-one":"1.0.0"}},"node_modules/direct-one":{"version":"1.0.0"},"node_modules/deep-one":{"version":"2.0.0"}}}\n',
+  }, 'next');
+  const unchanged = stored(home);
+  const found = gate.diff(home, ID, after);
+  assert.deepEqual(stored(home), unchanged);
+  assert.deepEqual([found.From, found.To], [before, after]);
+  assert.deepEqual(found.Files, { Added: ['notes.md', 'package-lock.json', 'package.json'], Changed: ['SKILL.md'], Removed: ['docs/reference.md'] });
+  assert.ok(found.Dependencies.Added.some(d => d.name === 'deep-one' && d.relation === 'transitive'));
+  assert.ok(found.Dependencies.Added.some(d => d.relation === 'remote'));
+  assert.ok(found.Unresolved.Added.length > 0);
+  assert.ok(found.Capabilities.Inferred.Added.length > 0);
+  assert.deepEqual([found.Provenance.Changed, found.Revision.Changed, found.PolicyVersion.Changed, found.Complete], [true, false, false, true]);
+  const back = gate.diff(home, ID, before, after);
+  assert.deepEqual([back.Files.Added, back.Dependencies.Removed.length], [['docs/reference.md'], found.Dependencies.Added.length]);
+  amend(gate.receiptPath(home, ID, before), r => { r.policyVersion = 0; });
+  assert.deepEqual(gate.diff(home, ID, after).PolicyVersion, { From: 0, To: 1, Changed: true });
+  await rejects('NotFound', () => gate.diff(home, ID, 'a'.repeat(64)));
+});
+
+flow('the diff command runs from the command line', async (base, home) => {
+  const before = staged(base), after = staged(base, { ...VALID, 'extra.md': 'More.\n' }, 'next');
+  const found = cli(base, 'diff', '--skill', ID, '--from', before, '--to', after);
+  assert.equal(found.code, 0, found.text);
+  assert.deepEqual(found.json.Files, { Added: ['extra.md'], Changed: [], Removed: [] });
+  assert.equal(cli(base, 'diff', '--skill', ID, '--to', after).json.Code, 'NotActive');
+  assert.equal(cli(base, 'diff', '--skill', ID).code, 2);
+  assert.equal(cli(base, 'list', '--to', after).code, 2);
+});
+
+flow('a new upstream commit or a moved tag changes nothing approved or active (S68.2, U01, U02)', async (base, home) => {
+  const { root, commit } = repository(base, VALID);
+  git(root, 'tag', 'v1');
+  const { Digest } = gate.stage(home, ID, captureGit(root, commit, '.'));
+  gate.inspect(home, ID, Digest);
+  await gate.review(home, ID, Digest, typist(...Array(20).fill('accept')));
+  await gate.approve(home, ID, Digest, {}, typist(Digest.slice(0, 12)));
+  gate.activate(home, ID, Digest);
+  const unchanged = stored(home);
+  put(root, 'docs/reference.md', 'Different guidance.\n');
+  git(root, 'commit', '-qam', 'upstream moved');
+  git(root, 'tag', '-f', 'v1');
+  assert.deepEqual(stored(home), unchanged);
+  assert.equal(gate.verify(home, ID).Digest, Digest);
+  assert.match(safeJson(gate.read(home, ID, 'docs/reference.md')), /Plain guidance/);
+  const next = gate.stage(home, ID, captureGit(root, git(root, 'rev-parse', 'v1'), '.')).Digest;
+  assert.notEqual(next, Digest);
+  gate.inspect(home, ID, next);
+  await rejects('NotApproved', () => gate.activate(home, ID, next));
+  assert.equal(gate.verify(home, ID).Digest, Digest);
+  const found = gate.diff(home, ID, next);
+  assert.deepEqual([found.Files.Changed, found.Revision.Changed], [['docs/reference.md'], true]);
+  assert.equal(found.Revision.From, commit);
+});
+
+test('the shared rules, the install procedure and the user documentation state the policy (S68.3, S68.4)', () => {
+  const root = resolve(dirname(script), '..'), doc = (path: string) => readFileSync(join(root, path), 'utf8');
+  const shared = doc('AGENTS.shared.md');
+  for (const text of ['## Third-party skill intake', 'untrusted until inspected', 'does not authorize installing, registering or executing it',
+    'explicit user approval of that exact snapshot', 'cannot grant itself additional permissions', 'do not execute the skill', 'automatic update policy does not apply']) {
+    assert.ok(shared.includes(text), text);
+  }
+  assert.ok(doc('INSTALL.md').includes('It does not install or authorize third-party skills.'));
+  const guide = doc('docs/skill-security.md');
+  for (const command of ['stage', 'inspect', 'review', 'approve', 'activate', 'verify', 'read', 'diff', 'revoke', 'list']) {
+    assert.ok(guide.includes(`node tools/skill-intake.ts ${command} `), command);
+  }
+  assert.match(guide, /A terminal does not identify a human/);
+  assert.match(guide, /There is no sandbox/);
 });

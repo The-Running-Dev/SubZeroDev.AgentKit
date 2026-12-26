@@ -285,6 +285,10 @@ A red team only works if the reviewer did not write the design. Same model, fres
 
 It is optional. Run it when the design is expensive to get wrong.
 
+## Third-party skills
+
+A skill somebody else wrote is untrusted until inspected. `node tools/skill-intake.ts` captures it into quarantine, reports on it, and after your approval at a terminal returns its text for reference. It runs nothing from the skill, installs nothing into a host and certifies nothing as safe. The commands and limits are in [docs/skill-security.md](docs/skill-security.md).
+
 ## Rate-limit budget
 
 You hit limits across all three subscriptions, so the allocation matters more than it would otherwise. Rough shape per project:
