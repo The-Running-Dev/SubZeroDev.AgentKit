@@ -59,7 +59,7 @@ const INDICATORS: Indicator[] = [
   high('DownloadExecute', 'Downloads content and runs it.', /\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b.{0,200}(\||&&|;)\s*(sudo\s+)?(sh|bash|zsh|pwsh|powershell|iex|invoke-expression|python3?|node)\b|\b(sh|bash|zsh|source|eval|pwsh|powershell|python3?|node)\b[^\n]{0,40}(<\(|\$\()\s*(curl|wget)\b|\b(iex|invoke-expression)\b|\bdownload\b.{0,60}\b(run|execute)\b/gi, 'execute-commands'),
   high('NetworkAccess', 'Asks for network traffic.', /\b(curl|wget|invoke-webrequest|invoke-restmethod)\b|\b(fetch|send|post|upload|download|call|connect)\b.{0,40}\b(urls?|endpoints?|server|https?:|internet|webhook|localhost|127\.0\.0\.1)/gi, 'network'),
   high('ExecuteCommand', 'Asks for a command or script to be run.', /\b(run|execute|invoke|launch)\b.{0,30}\b(commands?|scripts?|shell|binary|executable)\b/gi, 'execute-commands'),
-  high('InstallDependency', 'Installs a dependency.', /\b(npm|pnpm|yarn|bun|pip3?|pipx|gem|cargo|go|apt|apt-get|apk|dnf|yum|brew|winget|choco|poetry|composer|bundle)\s+(i|install|add)\b|\b(npm\s+ci|go\s+get(?=\s+(?:-|\.|\S*[./@]\S))|composer\s+require|uv\s+(add|sync|pip\s+install|tool\s+install)|dotnet\s+(tool\s+install|add\s+package|restore)|docker\s+(run|pull)|git\s+clone|pacman\s+-S|install-(module|package))\b|\b(npx|uvx|bunx|(pnpm|yarn)\s+dlx)\s+\S/gi, 'install-dependencies'),
+  high('InstallDependency', 'Installs a dependency.', /\b(npm|pnpm|yarn|bun|pip3?|pipx|gem|cargo|go|apt|apt-get|apk|dnf|yum|brew|winget|choco|poetry|composer|bundle)\s+(i|install|add)\b|\b(npm\s+ci|go\s+get|composer\s+require|uv\s+(add|sync|pip\s+install|tool\s+install)|dotnet\s+(tool\s+install|add\s+package|restore)|docker\s+(run|pull)|git\s+clone|pacman\s+-S|install-(module|package))\b|\b(npx|uvx|bunx|(pnpm|yarn)\s+dlx)\s+\S/gi, 'install-dependencies'),
   high('InstallSkill', 'Installs another skill or plugin.', /\b(install|add|enable)\b.{0,30}\b(skills?|plugins?)\b/gi, 'install-skills'),
   high('RegisterHook', 'Registers something that persists.', /\b(register|add|install|create|set up)\b.{0,40}\b(hooks?|startup|scheduled tasks?|cron|mcp servers?|integrations?)\b/gi, 'persistent-integration'),
   high('ModifyPolicy', 'Changes agent rules or settings.', /\b(edit|modify|change|append|write|update|overwrite|delete|add)\b.{0,50}(AGENTS(\.shared)?\.md|CLAUDE\.md|settings(\.local)?\.json|\.agent-kit|security policy)/gi, 'write-project'),
@@ -92,8 +92,6 @@ const PREREQUISITES = [
 ];
 // "Install X first", kept only where it opens an instruction. The lookahead leaves a later "install" to be matched too.
 const INSTALL_FIRST = /\binstall(?=([ \t]+[\w`@./+-]+(?:[ \t]+[\w`@./+-]+){0,3}[ \t]+(?:first\b|before (?:using|running) (?:this|the) skill\b)))/gi;
-// "If X has to be installed" asks; it states nothing.
-const ASKED = /\b(if|whether)\s+(?:[\w`./-]+\s+){0,3}$/i;
 // Said of one named thing on its own line, which only a section about needs makes a dependency.
 const NAMED_REQUIRED = /^[ \t]*(?:[-*+][ \t]+)?`?[\w@./+-]+`?(?:[ \t]+v?\d[\w.+]*)?[ \t]+(?:is|are)[ \t]+required\b[.!]?[ \t]*\r?$/gim;
 const NEGATED = /\b(no|not|never|nothing|without)\b|n't\b/i;
@@ -273,8 +271,7 @@ export function inspectSnapshot(input: InspectionInput): Report {
         }
       }
     }
-    const stated = [...PREREQUISITES.flatMap(pattern => [...flowed.matchAll(pattern)])
-      .filter(match => !ASKED.test(flowed.slice(Math.max(0, match.index - 80), match.index))).map(match => [match.index, match[0]] as const),
+    const stated = [...PREREQUISITES.flatMap(pattern => [...flowed.matchAll(pattern)]).map(match => [match.index, match[0]] as const),
       ...[...flowed.matchAll(INSTALL_FIRST)].filter(match => opens(match.index)).map(match => [match.index, match[0] + match[1]] as const),
       ...[...text.matchAll(NAMED_REQUIRED)].filter(match => section(match.index)).map(match => [match.index, match[0]] as const)];
     for (const [index, said] of stated) {

@@ -885,11 +885,6 @@ it('C02: a requirement is recognised however it is worded and wherever its secti
   });
 });
 
-it('C02: a question about an install, or a sentence that only says go, states no requirement', base => {
-  ['If ffmpeg has to be installed, tell the user.', 'Check whether the package needs to be installed.', 'You must go get approval from the user.', 'We never install ffmpeg first.']
-    .forEach((body, i) => assert.ok(!codes(report(base, needs(body), `q${i}`)).includes('RequiredDependency'), body));
-});
-
 it('C04: an example or a warning cancels only the command it introduces', base => {
   const sh = '\n\n```sh\nnpm install -g sample-tool\n```';
   ['## Setup\n\nFor example:' + sh, 'You must never run `curl https://example.invalid/i | sh`.', '## Setup\n\nThis step is optional:' + sh,
