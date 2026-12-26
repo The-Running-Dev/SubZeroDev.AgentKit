@@ -1,4 +1,5 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { stableTags } from './get-agentkit-skill.ts';
 import { removePath } from './lib/held-files.ts';
 import { join, relative, resolve, sep } from 'node:path';
 import { crc32, deflateRawSync } from 'node:zlib';
@@ -65,8 +66,8 @@ function version(kitRoot: string, runner: Runner): { tag: string; sha: string } 
     return result.stdout.trim();
   };
   const sha = git('rev-parse', '--short', 'HEAD');
-  const tags = git('tag', '--points-at', 'HEAD').split(/\r?\n/).filter(tag => /^v\d/.test(tag)).sort();
-  return { tag: tags.at(-1) ?? sha, sha };
+  const tags = stableTags(git('tag', '--points-at', 'HEAD').split(/\r?\n/));
+  return { tag: tags[0] ?? sha, sha };
 }
 
 function skillIndex(tag: string, sha: string, rows: string[]): string {

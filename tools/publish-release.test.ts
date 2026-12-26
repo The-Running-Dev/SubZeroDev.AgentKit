@@ -6,9 +6,8 @@ import { run } from './lib/process.ts';
 import type { Runner } from './lib/process.ts';
 import { findExecutable } from './lib/executable.ts';
 import { git, put, temp } from './lib/fixtures.ts';
-import { buildArchive, nextTag, previousTag, publishRelease, releaseExitCode, repositoryFromUrl, sha256File, verifyState } from './publish-release.ts';
+import { buildArchive, publishRelease, releaseExitCode, repositoryFromUrl, sha256File, verifyState, versionTag } from './publish-release.ts';
 
-const now = new Date(2026, 9, 25, 12);
 const repository = 'owner/AgentKit';
 const noSsh = findExecutable('ssh-keygen') ? false : 'ssh-keygen is not on PATH';
 type Run = { databaseId: number; status: string; conclusion: string; headSha: string; event: string; createdAt: string };
@@ -32,7 +31,7 @@ function sshKey(dir: string, name: string) {
   return { path, pub: readFileSync(path + '.pub', 'utf8').trim().split(/\s+/).slice(0, 2).join(' ') };
 }
 // A clean main, equal to its bare origin, signing as release@example.com with a throwaway key.
-function setup({ tags = [] as string[], signerKey = true } = {}) {
+function setup({ tags = [] as string[], signerKey = true, version = '1.0.0' } = {}) {
   const dir = temp(), origin = join(dir, 'origin.git'), root = join(dir, 'work'), out = join(dir, 'out');
   git(dir, 'init', '-q', '--bare', '-b', 'main', origin);
   git(dir, 'init', '-q', '-b', 'main', root);
@@ -44,37 +43,23 @@ function setup({ tags = [] as string[], signerKey = true } = {}) {
   }
   put(root, '.github/allowed_signers', `release@example.com namespaces="git" ${pub}\n`);
   put(root, 'README.md', 'kit\n');
-  git(root, 'add', '.github/allowed_signers', 'README.md'); git(root, 'commit', '-qm', 'first');
+  put(root, 'package.json', JSON.stringify({ version }) + '\n');
+  git(root, 'add', '.github/allowed_signers', 'README.md', 'package.json'); git(root, 'commit', '-qm', 'first');
   for (const t of tags) git(root, 'tag', '-a', t, '-m', t);
   git(root, 'commit', '--allow-empty', '-qm', 'second');
   git(root, 'remote', 'add', 'origin', origin); git(root, 'push', '-q', '--follow-tags', 'origin', 'main');
   git(root, 'branch', '-q', '--set-upstream-to=origin/main');
-  return { root, origin, out, input: { repoRoot: root, repository, now, outDir: out } };
+  return { root, origin, out, input: { repoRoot: root, repository, outDir: out } };
 }
 const remoteTags = (origin: string) => git(origin, 'tag', '--list');
 
-test('the first release of a day is the bare tag, then .2 and .3', () => {
-  assert.equal(nextTag(now, ['v2026.10.24', 'v2026.10.24.2']), 'v2026.10.25');
-  assert.equal(nextTag(now, ['v2026.10.25']), 'v2026.10.25.2');
-  assert.equal(nextTag(now, ['v2026.10.25', 'v2026.10.25.2']), 'v2026.10.25.3');
-  assert.equal(nextTag(new Date(Date.UTC(2026, 0, 5, 12)), ['v2026.01.05.x', 'v2026.1.5']), 'v2026.01.05');
-});
-test('#487: the tag date is the UTC date, whatever the machine time zone', () => {
-  const zone = process.env.TZ;
-  try {
-    for (const tz of ['Europe/Sofia', 'Pacific/Kiritimati', 'America/Los_Angeles', 'UTC']) {
-      process.env.TZ = tz;
-      assert.equal(nextTag(new Date('2026-10-24T23:52:00Z'), ['v2026.10.24']), 'v2026.10.24.2', tz);
-      assert.equal(nextTag(new Date('2026-10-25T00:10:00Z'), ['v2026.10.24']), 'v2026.10.25', tz);
-    }
-  } finally {
-    if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone;
+test('the release is the package.json version, and only X.Y.Z is one', () => {
+  const root = temp();
+  assert.equal(versionTag(root).Tag, '');
+  for (const [version, tag] of [['1.0.0', 'v1.0.0'], ['10.20.30', 'v10.20.30'], ['1.0', ''], ['v1.0.0', ''], ['1.0.0-rc1', ''], ['01.0.0', ''], ['2026.12.26', ''], [undefined, '']] as const) {
+    put(root, 'package.json', JSON.stringify({ version }));
+    assert.equal(versionTag(root).Tag, tag, String(version));
   }
-});
-test('the previous tag sorts by date, then revision, with the bare tag as revision zero', () => {
-  assert.equal(previousTag(['v2026.10.24.2', 'v2026.10.09', 'v2026.10.24', 'v2026.10.24.10', 'junk'], 'v2026.10.25'), 'v2026.10.24.10');
-  assert.equal(previousTag(['v2026.10.25'], 'v2026.10.25.2'), 'v2026.10.25');
-  assert.equal(previousTag([], 'v2026.10.25'), '');
 });
 test('repository comes from a GitHub origin and nothing else', () => {
   assert.equal(repositoryFromUrl('https://github.com/The-Running-Dev/SubZeroDev.AgentKit.git'), 'The-Running-Dev/SubZeroDev.AgentKit');
@@ -120,6 +105,18 @@ test('refuses a HEAD that is already released', () => {
   const s = setup(); git(s.root, 'tag', '-a', 'v2026.10.24', '-m', 'x'); git(s.root, 'push', '-q', 'origin', 'v2026.10.24');
   const r = publishRelease(s.input, fakeGh().runner); assert.equal(r.Refusal, 'HeadAlreadyTagged'); assert.match(r.Detail, /v2026\.10\.24/);
 });
+test('releases only a version that is raised past every release', () => {
+  for (const [tags, version, refusal, state] of [
+    [['v1.0.0'], '1.0.0', 'VersionAlreadyReleased', 'Skipped'],
+    [['v1.10.0'], '1.9.0', 'VersionNotNewer', 'Refused'],
+    [[], '1.0', 'VersionInvalid', 'Refused'],
+  ] as const) {
+    const s = setup({ tags: [...tags], version }), gh = fakeGh();
+    const r = publishRelease({ ...s.input, skipUnready: true }, gh.runner);
+    assert.equal(r.State, state, r.Detail); assert.equal(r.Refusal, refusal);
+    assert.equal(remoteTags(s.origin), tags.join('\n')); assert.equal(gh.calls.length, 0);
+  }
+});
 test('--skip-unready skips what a later run releases, and still refuses what no run would', () => {
   const s = setup(), input = { ...s.input, skipUnready: true };
   const pending = fakeGh(sha => [{ ...green(sha)[0], status: 'in_progress', conclusion: '' }]);
@@ -139,29 +136,29 @@ test('--skip-unready skips what a later run releases, and still refuses what no 
   assert.equal(remoteTags(s.origin), '');
 });
 test('dry run signs, verifies and builds the checksummed archive, then removes its tag and writes nothing outside', { skip: noSsh }, () => {
-  const s = setup({ tags: ['v2026.10.25'] }); const gh = fakeGh();
+  const s = setup({ tags: ['v2026.10.25', 'v1.9.0'], version: '1.10.0' }); const gh = fakeGh();
   const r = publishRelease({ ...s.input, dryRun: true }, gh.runner);
-  assert.equal(r.State, 'DryRun', r.Detail); assert.equal(r.Tag, 'v2026.10.25.2'); assert.equal(r.PreviousTag, 'v2026.10.25');
+  assert.equal(r.State, 'DryRun', r.Detail); assert.equal(r.Tag, 'v1.10.0'); assert.equal(r.PreviousTag, 'v1.9.0');
   assert.match(r.Signature, /^Good "git" signature for release@example\.com with ED25519 key/);
-  assert.equal(r.TagRemoved, true); assert.equal(git(s.root, 'tag', '--list', 'v2026.10.25.2'), '');
-  assert.equal(remoteTags(s.origin), 'v2026.10.25'); assert.equal(gh.calls.some(a => a[0] === 'release'), false);
-  assert.equal(r.Archive, join(s.out, 'AgentKit-v2026.10.25.2.tar.gz')); assert.equal(r.Sha256, sha256File(r.Archive));
-  assert.equal(readFileSync(r.Checksum, 'utf8'), `${r.Sha256}  AgentKit-v2026.10.25.2.tar.gz\n`);
+  assert.equal(r.TagRemoved, true); assert.equal(git(s.root, 'tag', '--list', 'v1.10.0'), '');
+  assert.equal(remoteTags(s.origin), 'v1.9.0\nv2026.10.25'); assert.equal(gh.calls.some(a => a[0] === 'release'), false);
+  assert.equal(r.Archive, join(s.out, 'AgentKit-v1.10.0.tar.gz')); assert.equal(r.Sha256, sha256File(r.Archive));
+  assert.equal(readFileSync(r.Checksum, 'utf8'), `${r.Sha256}  AgentKit-v1.10.0.tar.gz\n`);
 });
 test('a release pushes the signed tag and attaches the archive and checksum', { skip: noSsh }, () => {
   const s = setup({ tags: ['v2026.10.24'] }); const gh = fakeGh();
   const r = publishRelease(s.input, gh.runner);
-  assert.equal(r.State, 'Released', r.Detail); assert.equal(r.Tag, 'v2026.10.25'); assert.equal(r.Pushed, true); assert.equal(r.TagRemoved, false);
+  assert.equal(r.State, 'Released', r.Detail); assert.equal(r.Tag, 'v1.0.0'); assert.equal(r.Pushed, true); assert.equal(r.TagRemoved, false);
   assert.equal(r.ReleaseUrl, 'https://example.invalid/releases/tag/x');
-  assert.deepEqual(remoteTags(s.origin).split('\n'), ['v2026.10.24', 'v2026.10.25']);
-  assert.equal(git(s.origin, 'rev-parse', 'v2026.10.25^{commit}'), git(s.root, 'rev-parse', 'HEAD'));
+  assert.deepEqual(remoteTags(s.origin).split('\n'), ['v1.0.0', 'v2026.10.24']);
+  assert.equal(git(s.origin, 'rev-parse', 'v1.0.0^{commit}'), git(s.root, 'rev-parse', 'HEAD'));
   const signers = join(s.root, '.github', 'allowed_signers');
-  const verified = run('git', ['-C', s.origin, '-c', `gpg.ssh.allowedSignersFile=${signers}`, 'tag', '-v', 'v2026.10.25']);
+  const verified = run('git', ['-C', s.origin, '-c', `gpg.ssh.allowedSignersFile=${signers}`, 'tag', '-v', 'v1.0.0']);
   assert.equal(verified.code, 0, verified.stderr);
   const create = gh.calls.find(a => a[0] === 'release')!;
-  assert.deepEqual(create.slice(0, 5), ['release', 'create', 'v2026.10.25', r.Archive, r.Checksum]);
-  for (const [flag, value] of [['-R', repository], ['--title', 'AgentKit v2026.10.25'], ['--notes-start-tag', 'v2026.10.24']]) assert.equal(create[create.indexOf(flag) + 1], value);
-  assert.ok(create.includes('--verify-tag') && create.includes('--generate-notes'));
+  assert.deepEqual(create.slice(0, 5), ['release', 'create', 'v1.0.0', r.Archive, r.Checksum]);
+  for (const [flag, value] of [['-R', repository], ['--title', 'AgentKit v1.0.0'], ['--notes-start-tag', 'v2026.10.24']]) assert.equal(create[create.indexOf(flag) + 1], value);
+  assert.ok(create.includes('--verify-tag') && create.includes('--latest') && create.includes('--generate-notes'));
 });
 test('a signature the allowed signers do not name removes the tag and pushes nothing', { skip: noSsh }, () => {
   const s = setup({ signerKey: false }); const gh = fakeGh();
@@ -179,8 +176,8 @@ test('a failed push removes the local tag and creates no release', { skip: noSsh
 });
 test('a refused release after the push reports TagPushed with the command to finish', { skip: noSsh }, () => {
   const s = setup(); const r = publishRelease(s.input, fakeGh(green, { code: 1, stdout: '' }).runner);
-  assert.equal(r.State, 'TagPushed'); assert.equal(r.Pushed, true); assert.equal(remoteTags(s.origin), 'v2026.10.25');
-  assert.match(r.Detail, /release refused[\s\S]*gh release create v2026\.10\.25 /);
+  assert.equal(r.State, 'TagPushed'); assert.equal(r.Pushed, true); assert.equal(remoteTags(s.origin), 'v1.0.0');
+  assert.match(r.Detail, /release refused[\s\S]*gh release create v1\.0\.0 .* --latest /);
 });
 test('the source archive is byte-identical when built twice from one tag', () => {
   const s = setup(); git(s.root, 'tag', '-a', 'v1', '-m', 'v1');

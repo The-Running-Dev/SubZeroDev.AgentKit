@@ -5,11 +5,13 @@ import { join, resolve } from 'node:path';
 import { run } from './lib/process.ts';
 import type { ProcessOptions, Runner } from './lib/process.ts';
 import { createGh } from './lib/github.ts';
+import { stableTags } from './get-agentkit-skill.ts';
 import { parseOptions } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
 
 // Publishes a stable release: a signed annotated tag on a verified main, plus the source archive and
-// its SHA-256 checksum as release assets (#404). --dry-run does everything up to the first external
+// its SHA-256 checksum as release assets (#404). The release is package.json's `version`, so a merge
+// releases only when it raises that version. --dry-run does everything up to the first external
 // write - it signs and verifies the tag, builds the archive and checksum, then removes its own tag.
 export const options = {
   'repo-root': { type: 'string' },
@@ -23,11 +25,11 @@ export const options = {
 } as const;
 export interface ReleaseInput {
   repoRoot?: string; defaultBranch?: string; repository?: string; workflow?: string;
-  allowedSigners?: string; outDir?: string; dryRun?: boolean; skipUnready?: boolean; now?: Date;
+  allowedSigners?: string; outDir?: string; dryRun?: boolean; skipUnready?: boolean;
 }
 // Under --skip-unready (the release that follows each verify run on main) these refusals mean either
 // nothing new to release or a newer main whose own verify run will release it, so they are Skipped.
-export const unreadyRefusals = ['HeadAlreadyTagged', 'HeadNotOrigin', 'VerifyNotRun', 'VerifyPending'];
+export const unreadyRefusals = ['HeadAlreadyTagged', 'VersionAlreadyReleased', 'HeadNotOrigin', 'VerifyNotRun', 'VerifyPending'];
 export interface ReleaseResult {
   State: string; Refusal: string; Detail: string; Tag: string; PreviousTag: string; HeadSha: string;
   Signature: string; Archive: string; Checksum: string; Sha256: string; Pushed: boolean; ReleaseUrl: string;
@@ -44,24 +46,17 @@ export function releaseExitCode(state: string): number {
   }
 }
 
-const tagPattern = /^v(\d{4})\.(\d{2})\.(\d{2})(?:\.([1-9]\d*))?$/;
-export function parseTag(tag: string): { Date: string; Revision: number } | null {
-  const m = tagPattern.exec(tag);
-  return m ? { Date: `${m[1]}.${m[2]}.${m[3]}`, Revision: m[4] ? Number(m[4]) : 0 } : null;
-}
-export function compareTags(a: string, b: string): number {
-  const x = parseTag(a)!, y = parseTag(b)!;
-  return x.Date === y.Date ? x.Revision - y.Revision : x.Date < y.Date ? -1 : 1;
-}
-// The first release of a day is the bare tag; the second is .2, then .3 (the repository's practice).
-// The day is the UTC date, so a release from CI and one from a maintainer's machine agree (#487).
-export function nextTag(now: Date, tags: string[]): string {
-  const date = `${now.getUTCFullYear()}.${String(now.getUTCMonth() + 1).padStart(2, '0')}.${String(now.getUTCDate()).padStart(2, '0')}`;
-  const revisions = tags.map(parseTag).filter(t => t?.Date === date).map(t => t!.Revision);
-  return revisions.length ? `v${date}.${Math.max(2, Math.max(...revisions) + 1)}` : `v${date}`;
-}
-export function previousTag(tags: string[], tag: string): string {
-  return tags.filter(t => parseTag(t) && compareTags(t, tag) < 0).sort(compareTags).at(-1) ?? '';
+// vX.Y.Z from package.json. A major stops at three digits so that a version never reads as a date tag.
+const versionPattern = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+export function versionTag(root: string): { Tag: string; Detail: string } {
+  const path = join(root, 'package.json');
+  try {
+    const version: unknown = JSON.parse(readFileSync(path, 'utf8')).version;
+    if (typeof version === 'string' && versionPattern.test(version)) return { Tag: `v${version}`, Detail: '' };
+    return { Tag: '', Detail: `'version' in ${path} must be X.Y.Z; it is ${JSON.stringify(version) ?? 'absent'}.` };
+  } catch (error) {
+    return { Tag: '', Detail: `Cannot read ${path}: ${(error as Error).message}` };
+  }
 }
 export function repositoryFromUrl(url: string): string {
   return /github\.com[:/]([^/:]+\/[^/]+?)(?:\.git)?\/?$/.exec(url.trim())?.[1] ?? '';
@@ -122,14 +117,19 @@ export function publishRelease(input: ReleaseInput = {}, runner: Runner = run): 
   result.HeadSha = git(['rev-parse', 'HEAD']).out;
   const remote = git(['rev-parse', `refs/remotes/origin/${branch}`]).out;
   if (result.HeadSha !== remote) return end('Refused', 'HeadNotOrigin', `HEAD is ${result.HeadSha}; origin/${branch} is ${remote}.`);
-  const tags = git(['tag', '--list', 'v*']).out.split('\n').map(t => t.trim()).filter(t => parseTag(t));
-  const atHead = git(['tag', '--points-at', 'HEAD']).out.split('\n').map(t => t.trim()).filter(t => parseTag(t));
+  const releases = (args: string[]) => stableTags(git(args).out.split('\n').map(t => t.trim()));
+  const tags = releases(['tag', '--list', 'v*']);
+  const atHead = releases(['tag', '--points-at', 'HEAD']);
   if (atHead.length) return end('Refused', 'HeadAlreadyTagged', `HEAD is already released as ${atHead.join(', ')}.`);
+  const version = versionTag(root);
+  if (!version.Tag) return end('Refused', 'VersionInvalid', version.Detail);
+  result.Tag = version.Tag;
+  if (tags.includes(result.Tag)) return end('Refused', 'VersionAlreadyReleased', `${result.Tag} is already released; raise 'version' in package.json to release.`);
+  if (stableTags([...tags, result.Tag])[0] !== result.Tag) return end('Refused', 'VersionNotNewer', `${result.Tag} is not newer than ${tags[0]}.`);
+  result.PreviousTag = tags[0] ?? '';
   const verify = verifyState(runner, repository, result.HeadSha, input.workflow);
   if (verify.Refusal) return end('Refused', verify.Refusal, verify.Detail);
 
-  result.Tag = nextTag(input.now ?? new Date(), tags);
-  result.PreviousTag = previousTag(tags, result.Tag);
   const removeTag = () => { result.TagRemoved = git(['tag', '-d', result.Tag]).code === 0; };
   // A passphrase prompt cannot be answered here, so it surfaces as a timeout rather than a hang.
   const sign = git(['-c', 'gpg.format=ssh', 'tag', '-s', result.Tag, '-m', `AgentKit ${result.Tag}`, result.HeadSha], { timeout: 60_000 });
@@ -158,9 +158,9 @@ export function publishRelease(input: ReleaseInput = {}, runner: Runner = run): 
   result.Pushed = true;
   const release = createGh(runner).run(['release', 'create', result.Tag, result.Archive, result.Checksum, '-R', repository,
     '--title', `AgentKit ${result.Tag}`, '--generate-notes', ...(result.PreviousTag ? ['--notes-start-tag', result.PreviousTag] : []),
-    '--verify-tag'], { TimeoutMs: 300_000 });
+    '--latest', '--verify-tag'], { TimeoutMs: 300_000 });
   if (!release.Ok) {
-    return end('TagPushed', 'ReleaseFailed', `${release.Detail}\nThe tag is pushed; finish with: gh release create ${result.Tag} "${result.Archive}" "${result.Checksum}" -R ${repository} --title "AgentKit ${result.Tag}" --generate-notes${result.PreviousTag ? ' --notes-start-tag ' + result.PreviousTag : ''} --verify-tag`);
+    return end('TagPushed', 'ReleaseFailed', `${release.Detail}\nThe tag is pushed; finish with: gh release create ${result.Tag} "${result.Archive}" "${result.Checksum}" -R ${repository} --title "AgentKit ${result.Tag}" --generate-notes${result.PreviousTag ? ' --notes-start-tag ' + result.PreviousTag : ''} --latest --verify-tag`);
   }
   result.ReleaseUrl = release.Stdout.trim().split('\n').at(-1) ?? '';
   return end('Released');

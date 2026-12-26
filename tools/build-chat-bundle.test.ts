@@ -115,6 +115,12 @@ test('builds the skill folder, .skill archive and plugin from a tagged kit', () 
   assert.match(readFileSync(join(result.Plugin, 'README.md'), 'utf8'), /one `agentkit-chat` skill/);
 });
 
+test('a commit with several release tags is named by the highest version', () => {
+  const root = kit('v1.9.0');
+  git(root, 'tag', 'v1.10.0'); git(root, 'tag', 'v2026.12.29');
+  assert.equal(buildChatBundle({ kitRoot: root, outDir: temp() }).Tag, 'v1.10.0');
+});
+
 test('an untagged kit names its commit and gets a prerelease plugin version', () => {
   const result = buildChatBundle({ kitRoot: kit(), outDir: temp() });
   assert.equal(result.Tag, result.Sha);
