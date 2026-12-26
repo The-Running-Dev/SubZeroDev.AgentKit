@@ -110,7 +110,7 @@ export function linkTargets(text: string): Link[] {
       if ((match[2]?.length ?? 0) <= MAX_TARGET && !ENDED.test(rest)) continue;
       // '[^' is a footnote where footnotes are supported and a link where they are not: a path is read either way.
       const open = escaped.lastIndexOf('[', close);
-      if (open >= 0 && escaped[open + 1] === '^' && !target.includes('/')) continue;
+      if (open >= 0 && escaped[open + 1] === '^' && !/[/&%]/.test(target) && target !== '..') continue;
       if (!add({ target: target.slice(0, MAX_TARGET), whole: target.length <= MAX_TARGET }, at)) return found;
     }
   }

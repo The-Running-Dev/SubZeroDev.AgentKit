@@ -334,7 +334,7 @@ it('a relative link that is not a plain path blocks', () => {
   for (const text of [
     '> <a href=\n> "../../out.md">x</a>', '> <a href\n> ="../../out.md">x</a>', '> <img src=\n> "../../out.md">', '<a href=',
     '[^1]: [x]: ../../out.md\n\nsee [^1] [x]', 'term\n:   [x]: ../../out.md\n\n[x]', '[x]:\f../../out.md\n\n[x]', '[x]: ../../out.md\f\n\n[x]',
-    '<img srcset="https://example.invalid/a.png,../../out.md 1x">', '<img srcset="https://example.invalid/a.png&#44; ../../out.md">',
+    '[^x]: ..\n\n[^x]', '[^x]: &#46;&#46;&#47;out.md\n\n[^x]', '<img srcset="https://example.invalid/a.png,../../out.md 1x">', '<img srcset="https://example.invalid/a.png&#44; ../../out.md">',
     '<img srcset="https://example.invalid/a.png 1x, ' + ' '.repeat(1100) + '../../out.md 2x">', '[a]: b '.repeat(40),
   ]) {
     const found = blocked({ ...inside, 'a.md': text });
