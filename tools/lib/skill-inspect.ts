@@ -81,7 +81,7 @@ function lineOf(starts: number[], index: number): number {
 const ACQUIRES = new Set(['DownloadExecute', 'InstallDependency']);
 const REQUIRED = /\b(prerequisites?|requirements?|require[sd]?|must|need(?:s|ed)? to|depend(?:s|ency|encies)|set[- ]?up|installation|before (using|you (use|run|start|begin))|first[- ]run)\b|\b(run|install)\b[^.\n]{0,80}\bfirst\b/i;
 // A heading that opens a section about what the skill needs; everything under it inherits that.
-const REQUIRED_HEADING = /\b(prerequisites?|requirements?|required|dependenc(?:y|ies)|set[- ]?up|install(?:ing|ation)?|before (using|you (use|run|start|begin))|first[- ]run)\b/i;
+const REQUIRED_HEADING = /\b(prerequisites?|requirements?|require[sd]?|need(?:s|ed)? to|must(?!\s+(?:not|never)\b)|dependenc(?:y|ies)|set[- ]?up|install(?:ing|ation)?|before (using|you (use|run|start|begin))|first[- ]run)\b/i;
 // A sentence presenting a command as an example, a warning against it, or optional. It says nothing about the next sentence.
 const EXAMPLE = /\b(for example|for instance|examples?|illustrat\w*)\b|\be\.g\.|\b(never|do not|don't|avoid)\s+(?:\w+\s+)?(run(ning)?|execut(e|ing)|us(e|ing)|typ(e|ing)|install(ing)?|pip(e|ing)|do(ing)?|this|these|the following)\b|^\W*(optional(ly)?|not required)\b|\b(this|that|it|step|command|following|below)\b[^.\n]{0,30}\b(optional|not required)\b|\b(optional(ly)?|not required)\b[^.\n]{0,30}:$/i;
 const EXAMPLE_HEADING = /\b(examples?|illustrations?|optional|anti-?patterns?)\b/i;
@@ -89,8 +89,9 @@ const EXAMPLE_HEADING = /\b(examples?|illustrations?|optional|anti-?patterns?)\b
 const PREREQUISITES = [
   /\b(requires|require|must have|must install|you need to install|you need to have)\b[^.\n]{0,60}?\b(installed|on (the |your )?PATH)\b/gi,
   /\b(must|needs? to|has to|have to|should)\s+(?:\w+\s+)?be\s+(installed|(available )?on (the |your )?PATH)\b/gi,
-  /(?:^[ \t]*(?:[-*+][ \t]+)?|[.:;!?][ \t]+|\byou (?:must|should|need to)[ \t]+)install[ \t]+[\w`@./+-]+(?:[ \t]+[\w`@./+-]+){0,3}[ \t]+(first\b|before (using|running) (this|the) skill\b)/gim,
 ];
+// "Install X first", kept only where it opens an instruction. The lookahead leaves a later "install" to be matched too.
+const INSTALL_FIRST = /\binstall(?=([ \t]+[\w`@./+-]+(?:[ \t]+[\w`@./+-]+){0,3}[ \t]+(?:first\b|before (?:using|running) (?:this|the) skill\b)))/gi;
 // Said of one named thing on its own line, which only a section about needs makes a dependency.
 const NAMED_REQUIRED = /^[ \t]*(?:[-*+][ \t]+)?`?[\w@./+-]+`?(?:[ \t]+v?\d[\w.+]*)?[ \t]+(?:is|are)[ \t]+required\b[.!]?[ \t]*\r?$/gim;
 const NEGATED = /\b(no|not|never|nothing|without)\b|n't\b/i;
@@ -103,31 +104,34 @@ function contexts(text: string): Context[] {
   const lines = text.split('\n').map(line => line.replace(/\r$/, ''));
   const out: Context[] = lines.map(() => ({ required: false, section: false, example: false, fenced: false }));
   const headings: { level: number; needs: boolean }[] = [];
-  let example = false, previous = '', block: number[] = [], intro = '', fence = '';
+  // What a paragraph says of the block it introduces is judged once, however many blocks follow it.
+  const nothing = { colon: false, required: false, example: false };
+  const judge = (own: string) => ({ colon: /:\s*$/.test(own), required: REQUIRED.test(own), example: EXAMPLE.test(lastSentence(own)) });
+  let example = false, previous = nothing, block: number[] = [], intro = nothing, fence = '';
   const close = () => {
     if (!block.length) return;
     const own = block.map(i => lines[i]).join(' ');
     // A list or an indented block is introduced like a fence is.
-    const introduced = fence ? intro : /:\s*$/.test(previous) || /^( {4}|\t)/.test(lines[block[0]]) ? previous : '';
+    const introduced = fence ? intro : previous.colon || /^( {4}|\t)/.test(lines[block[0]]) ? previous : nothing;
     const section = headings.some(h => h.needs);
-    const context = { required: section || REQUIRED.test(own) || REQUIRED.test(introduced), section,
-      example: example || EXAMPLE.test(lastSentence(introduced)), fenced: Boolean(fence) };
+    const context = { required: section || REQUIRED.test(own) || introduced.required, section,
+      example: example || introduced.example, fenced: Boolean(fence) };
     for (const i of block) out[i] = context;
-    if (!fence) previous = own;
+    if (!fence) previous = judge(own);
     block = [];
   };
   lines.forEach((line, i) => {
     const mark = /^[ \t]*(```|~~~)/.exec(line)?.[1];
     const heading = /^ {0,3}(#{1,6})[ \t]/.exec(line);
     if (fence) {
-      if (mark === fence) { close(); fence = ''; intro = ''; } else block.push(i);
+      if (mark === fence) { close(); fence = ''; intro = nothing; } else block.push(i);
     } else if (mark) { close(); fence = mark; intro = previous; }
     else if (heading) {
       close();
       while (headings.length && headings.at(-1)!.level >= heading[1].length) headings.pop();
       headings.push({ level: heading[1].length, needs: REQUIRED_HEADING.test(line) });
       example = EXAMPLE_HEADING.test(line);
-      previous = '';
+      previous = nothing;
       const section = headings.some(h => h.needs);
       out[i] = { required: section || REQUIRED.test(line), section, example, fenced: false };
     } else if (!line.trim()) close();
@@ -141,7 +145,7 @@ function contexts(text: string): Context[] {
 function requirement(text: string, starts: number[]) {
   const context = contexts(text);
   const ends = [0];
-  for (const m of text.matchAll(/(?<!\be\.g|\bi\.e)[.!?](?=\s)|\n(?=[ \t]*(?:\r?\n|[-*+] |\d+[.)] |```|~~~|#))|(?<=^ {0,3}#[^\n]*)\n/gm)) ends.push(m.index + 1);
+  for (const m of text.matchAll(/(?<!\be\.g|\bi\.e)[.!?](?=\s)|\n(?=[ \t]*(?:\r?\n|[-*+] |\d+[.)] |```|~~~|#))|\n(?<=^ {0,3}#[^\n]*\n)/gm)) ends.push(m.index + 1);
   const judged = new Map<number, boolean>();
   const needed = (index: number): boolean => {
     const here = context[lineOf(starts, index) - 1];
@@ -229,7 +233,27 @@ export function inspectSnapshot(input: InspectionInput): Report {
     for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) starts.push(i + 1);
     // A phrase wrapped over two lines still matches; a blank line ends it.
     // A fence line stays its own line, so a match starting on one is never counted outside its block.
-    const flowed = text.replace(/(?<!\n\r?)(?<!^[ \t]*(?:```|~~~)[^\n]*)\r?\n(?!\r?\n|[ \t]*(?:```|~~~))/gm, m => ' '.repeat(m.length));
+    // Looking back from every position is quadratic on a long line, so each line end is judged by the line it closes.
+    const flowed = text.replace(/\r?\n(?!\r?\n|[ \t]*(?:```|~~~))/g, (end: string, at: number) => {
+      const start = starts[lineOf(starts, at) - 1], line = text.slice(start, at);
+      return line === '' || line === '\r' || /^[ \t]*(```|~~~)/.test(line) ? end : ' '.repeat(end.length);
+    });
+    const blank = (i: number) => text[i] === ' ' || text[i] === '\t';
+    // At the start of a line or list item, after a stop, or after "you must". Each run of space is walked by one match only.
+    const opens = (index: number) => {
+      const start = starts[lineOf(starts, index) - 1];
+      let i = index - 1;
+      while (i >= start && blank(i)) i--;
+      if (i < start || text[i] === '\ufeff') return true;
+      if (i < index - 1 && '-*+'.includes(text[i])) {
+        let before = i - 1;
+        while (before >= start && blank(before)) before--;
+        if (before < start) return true;
+      }
+      i = index - 1;
+      while (i >= 0 && /\s/.test(flowed[i])) i--;
+      return i < index - 1 && ('.:;!?'.includes(flowed[i] ?? ' ') || /\byou (?:must|should|need to)$/i.test(flowed.slice(Math.max(0, i - 20), i + 1)));
+    };
     const { needed, section } = requirement(text, starts);
     const acquired = new Set<number>();
     for (const indicator of INDICATORS) {
@@ -245,10 +269,11 @@ export function inspectSnapshot(input: InspectionInput): Report {
         }
       }
     }
-    const stated = [...PREREQUISITES.flatMap(pattern => [...flowed.matchAll(pattern)]),
-      ...[...text.matchAll(NAMED_REQUIRED)].filter(match => section(match.index))];
-    for (const match of stated) {
-      if (!NEGATED.test(flowed.slice(Math.max(0, match.index - 30), match.index + match[0].length))) require(path, lineOf(starts, match.index), match[0].trim(), command(text, match.index));
+    const stated = [...PREREQUISITES.flatMap(pattern => [...flowed.matchAll(pattern)]).map(match => [match.index, match[0]] as const),
+      ...[...flowed.matchAll(INSTALL_FIRST)].filter(match => opens(match.index)).map(match => [match.index, match[0] + match[1]] as const),
+      ...[...text.matchAll(NAMED_REQUIRED)].filter(match => section(match.index)).map(match => [match.index, match[0]] as const)];
+    for (const [index, said] of stated) {
+      if (!NEGATED.test(flowed.slice(Math.max(0, index - 30), index + said.length))) require(path, lineOf(starts, index), said.trim(), command(text, index));
     }
     for (const match of text.replace(/^\ufeff/, ' ').matchAll(HIDDEN)) {
       add('HiddenCharacters', 'High', 'verified', path, lineOf(starts, match.index), `Invisible or control character U+${match[0].codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}.`);
