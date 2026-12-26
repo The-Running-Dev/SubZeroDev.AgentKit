@@ -18,7 +18,7 @@ Resolve the kit root from `AGENTKIT_HOME`, otherwise the home directory's `.agen
 
 Whether a command asks before upgrading, upgrades on its own, or never checks is a separate setting: `node tools/get-agentkit-skill.ts --update-policy ask|auto|off`. Change it only when the user asks.
 
-The default selects the newest valid stable `vYYYY.MM.DD` tag, including an optional `.N` suffix. It never falls back to `main`; that branch requires an explicit request.
+The default selects the newest stable release tag: the highest `vX.Y.Z`, or the newest `vYYYY.MM.DD[.N]` date tag where there is no version tag. It never falls back to `main`; that branch requires an explicit request.
 
 ## This repository
 

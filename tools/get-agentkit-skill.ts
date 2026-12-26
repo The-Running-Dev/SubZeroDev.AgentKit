@@ -78,14 +78,22 @@ export function sessionKey(env = process.env, runner: Runner = run): string {
   }
   return `pid:${pid || process.ppid}`;
 }
+// Stable releases are vX.Y.Z and the date tags released before it, vYYYY.MM.DD[.N]. Every version
+// ranks above every date: a year would otherwise read as the highest major. A major stops at three
+// digits, so a date tag never parses as a version.
 export function stableTags(tags: string[]): string[] {
   return tags.map(name => {
+    const v = /^v(0|[1-9]\d{0,2})\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(name);
+    if (v) return { name, rank: [1n, BigInt(v[1]), BigInt(v[2]), BigInt(v[3])] };
     const m = /^v(\d{4})\.(\d{2})\.(\d{2})(?:\.(\d+))?$/.exec(name);
     if (!m) return null;
     const date = `${m[1]}-${m[2]}-${m[3]}`, parsed = new Date(`${date}T00:00:00Z`);
     if (!Number.isFinite(+parsed) || parsed.toISOString().slice(0, 10) !== date) return null;
-    return { name, date, revision: BigInt(m[4] || '0') };
-  }).filter(v => v !== null).sort((a, b) => b.date.localeCompare(a.date) || (a.revision === b.revision ? a.name.localeCompare(b.name) : a.revision > b.revision ? -1 : 1)).map(v => v.name);
+    return { name, rank: [0n, BigInt(m[1] + m[2] + m[3]), BigInt(m[4] || '0'), 0n] };
+  }).filter(t => t !== null).sort((a, b) => {
+    const i = a.rank.findIndex((part, n) => part !== b.rank[n]);
+    return i < 0 ? a.name.localeCompare(b.name) : a.rank[i] > b.rank[i] ? -1 : 1;
+  }).map(t => t.name);
 }
 export type Upgrader = (root: string, args: string[], env: NodeJS.ProcessEnv) => { ok: boolean; output: string };
 export function runSetup(runner: Runner = run): Upgrader {
@@ -119,7 +127,7 @@ export function updateNotice(root: string, home: string, env = process.env, runn
     if (requested === 'latest stable') {
       targetName = stableTags(git(['ls-remote', '--tags', '--refs', 'origin']).split(/\r?\n/).map(l => l.split(/\s+/, 2)[1]?.replace(/^refs\/tags\//, '') || ''))[0] || '';
       if (targetName) { git(['fetch', '--quiet', 'origin', `+refs/tags/${targetName}:refs/tags/${targetName}`], 60000); target = git(['rev-parse', '--verify', `refs/tags/${targetName}^{commit}`]); }
-    } else if (version && !version.startsWith('-') && !/^[0-9a-f]{7,40}$/i.test(version) && !/^v\d{4}\.\d{2}\.\d{2}/.test(version)) {
+    } else if (version && !version.startsWith('-') && !/^[0-9a-f]{7,40}$/i.test(version) && !stableTags([version]).length) {
       git(['fetch', '--quiet', 'origin', `+refs/heads/${version}:refs/remotes/origin/${version}`], 60000);
       targetName = `origin/${version}`; target = git(['rev-parse', '--verify', `refs/remotes/origin/${version}^{commit}`]); upgradeArgs = ['--version', version];
     }

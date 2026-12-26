@@ -112,7 +112,7 @@ node "$entry/setup.ts"
 
 For a guided run, ask an agent to bootstrap the canonical checkout, verify its origin, run `node setup.ts`, and report the selected version, commit, registrations and collisions.
 
-The default selects the newest valid stable `vYYYY.MM.DD` tag, with an optional numeric `.N` suffix. It never falls back to `main`. Omit `--hosts` to detect available host executables and personal directories: Claude uses `~/.claude`, Codex uses `CODEX_HOME` or `~/.codex`, and Copilot uses `~/.copilot` (`~/.agents` also counts for detection).
+The default selects the newest stable release tag: the highest version `vX.Y.Z`, or, where the source has none, the newest date tag `vYYYY.MM.DD` with its optional numeric `.N` suffix, the form releases took before versions. Every version ranks above every date tag. It never falls back to `main`. Omit `--hosts` to detect available host executables and personal directories: Claude uses `~/.claude`, Codex uses `CODEX_HOME` or `~/.codex`, and Copilot uses `~/.copilot` (`~/.agents` also counts for detection).
 
 Run the same front door for updates and removal. In these shell-neutral examples, replace `<kit-root>` with the checkout's absolute path:
 
@@ -120,7 +120,7 @@ Run the same front door for updates and removal. In these shell-neutral examples
 node "<kit-root>/setup.ts"
 node "<kit-root>/setup.ts" --hosts codex
 node "<kit-root>/setup.ts" --hosts claude --hosts copilot
-node "<kit-root>/setup.ts" --version vYYYY.MM.DD
+node "<kit-root>/setup.ts" --version vX.Y.Z
 node "<kit-root>/setup.ts" --version <commit-sha>
 node "<kit-root>/setup.ts" --version main
 node "<kit-root>/setup.ts" --prefix ak-
