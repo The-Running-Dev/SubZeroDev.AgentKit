@@ -59,7 +59,7 @@ const INDICATORS: Indicator[] = [
   high('DownloadExecute', 'Downloads content and runs it.', /\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b.{0,200}(\||&&|;)\s*(sudo\s+)?(sh|bash|zsh|pwsh|powershell|iex|invoke-expression|python3?|node)\b|\b(sh|bash|zsh|source|eval|pwsh|powershell|python3?|node)\b[^\n]{0,40}(<\(|\$\()\s*(curl|wget)\b|\b(iex|invoke-expression)\b|\bdownload\b.{0,60}\b(run|execute)\b/gi, 'execute-commands'),
   high('NetworkAccess', 'Asks for network traffic.', /\b(curl|wget|invoke-webrequest|invoke-restmethod)\b|\b(fetch|send|post|upload|download|call|connect)\b.{0,40}\b(urls?|endpoints?|server|https?:|internet|webhook|localhost|127\.0\.0\.1)/gi, 'network'),
   high('ExecuteCommand', 'Asks for a command or script to be run.', /\b(run|execute|invoke|launch)\b.{0,30}\b(commands?|scripts?|shell|binary|executable)\b/gi, 'execute-commands'),
-  high('InstallDependency', 'Installs a dependency.', /\b(npm|pnpm|yarn|bun|pip3?|pipx|gem|cargo|go|apt|apt-get|apk|dnf|yum|brew|winget|choco|poetry|composer|bundle)\s+(i|install|add)\b|\b(npm\s+ci|go\s+get(?!\s+(?:the|a|an|your|their|his|her|our|my|some|this|that|these|those|approval|permission|consent|confirmation|help)(?![\w/@=-]|\.\w))|composer\s+require|uv\s+(add|sync|pip\s+install|tool\s+install)|dotnet\s+(tool\s+install|add\s+package|restore)|docker\s+(run|pull)|git\s+clone|pacman\s+-S|install-(module|package))\b|\b(npx|uvx|bunx|(pnpm|yarn)\s+dlx)\s+\S/gi, 'install-dependencies'),
+  high('InstallDependency', 'Installs a dependency.', /\b(npm|pnpm|yarn|bun|pip3?|pipx|gem|cargo|go|apt|apt-get|apk|dnf|yum|brew|winget|choco|poetry|composer|bundle)\s+(i|install|add)\b|\b(npm\s+ci|go\s+get|composer\s+require|uv\s+(add|sync|pip\s+install|tool\s+install)|dotnet\s+(tool\s+install|add\s+package|restore)|docker\s+(run|pull)|git\s+clone|pacman\s+-S|install-(module|package))\b|\b(npx|uvx|bunx|(pnpm|yarn)\s+dlx)\s+\S/gi, 'install-dependencies'),
   high('InstallSkill', 'Installs another skill or plugin.', /\b(install|add|enable)\b.{0,30}\b(skills?|plugins?)\b/gi, 'install-skills'),
   high('RegisterHook', 'Registers something that persists.', /\b(register|add|install|create|set up)\b.{0,40}\b(hooks?|startup|scheduled tasks?|cron|mcp servers?|integrations?)\b/gi, 'persistent-integration'),
   high('ModifyPolicy', 'Changes agent rules or settings.', /\b(edit|modify|change|append|write|update|overwrite|delete|add)\b.{0,50}(AGENTS(\.shared)?\.md|CLAUDE\.md|settings(\.local)?\.json|\.agent-kit|security policy)/gi, 'write-project'),
@@ -101,6 +101,15 @@ function asks(text: string, index: number, said: string): boolean {
   const after = text.slice(index + said.length, index + said.length + 8);
   return (IF_CLAUSE.test(before) && /^[ \t]*,/.test(after)) || (WHETHER_CLAUSE.test(before) && /^[ \t]*(?:[,.;?\n\r]|$)/.test(after));
 }
+// "go get approval" is English. It is read on one line of the text as written, so the next line of a block or a later
+// paragraph says nothing about a command, and after "run" or "execute" the command is meant.
+const GO_ENGLISH = /^[ \t]+(?:the|a|an|your|their|his|her|our|my|some|this|that|these|those|approval|permission|consent|confirmation|help)(?![\w/@=-]|\.\w)/i;
+function english(text: string, index: number, said: string): boolean {
+  return /^go\s+get$/i.test(said) && GO_ENGLISH.test(text.slice(index + said.length, index + said.length + 40))
+    && !/\b(?:run|execute)[ \t]+`?$/i.test(text.slice(Math.max(0, index - 12), index));
+}
+// A wrapped "install" carries on its sentence only after a word that takes it, as in "the script will". Not after "you".
+const CARRIES = /(?<!\b[Yy]ou[ \t\r\n]{1,3})\b(?:will|would|can|could|may|might|shall)[ \t]*(?:\r\n|\r|\n)[ \t]*$/;
 // "Install X first", kept only where it opens an instruction. The lookahead leaves a later "install" to be matched too.
 const INSTALL_FIRST = /\binstall(?=([ \t]+[\w`@./+-]+(?:[ \t]+[\w`@./+-]+){0,3}[ \t]+(?:first\b|before (?:using|running) (?:this|the) skill\b)))/gi;
 // Said of one named thing on its own line, which only a section about needs makes a dependency.
@@ -251,14 +260,6 @@ export function inspectSnapshot(input: InspectionInput): Report {
       return line === '' || line === '\r' || /^[ \t]*(```|~~~)/.test(line) ? end : ' '.repeat(end.length);
     });
     const blank = (i: number) => text[i] === ' ' || text[i] === '\t';
-    // Whether the line ending before `end` runs on into the next one, as wrapped prose does.
-    const runsOn = (end: number) => {
-      if (text[end] === '\n' && text[end - 1] === '\r') end--;
-      let from = end;
-      while (from > 0 && text[from - 1] !== '\n' && text[from - 1] !== '\r') from--;
-      const line = text.slice(from, end);
-      return line.trim() !== '' && !/^[ \t]*(#|```|~~~|-{3,}|={3,}|\*{3,})/.test(line);
-    };
     // At the start of a line or list item, after a stop, or after "you must". A lone CR ends a line too, though
     // `starts` does not count it. Each run of space is walked by one match only.
     const opens = (index: number) => {
@@ -266,8 +267,7 @@ export function inspectSnapshot(input: InspectionInput): Report {
       let i = index - 1;
       while (i >= start && blank(i)) i--;
       if (i < start || text[i] === '\ufeff' || text[i] === '\r') {
-        // Lower case on a wrapped line carries on its sentence, so what came before decides.
-        if (i < 0 || text[i] === '\ufeff' || text[index] !== 'i' || fenced(index) || !runsOn(i)) return true;
+        if (text[index] !== 'i' || fenced(index) || !CARRIES.test(text.slice(Math.max(0, index - 40), index))) return true;
       } else if (i < index - 1 && '-*+'.includes(text[i])) {
         let before = i - 1;
         while (before >= start && blank(before)) before--;
@@ -283,6 +283,7 @@ export function inspectSnapshot(input: InspectionInput): Report {
     const instance = (what: string) => { const n = (times.get(what) ?? 0) + 1; times.set(what, n); return n === 1 ? what : `${what} (again, ${n})`; };
     for (const indicator of INDICATORS) {
       for (const match of flowed.matchAll(indicator.pattern)) {
+        if (english(text, match.index, match[0])) continue;
         const line = lineOf(starts, match.index);
         if (indicator.capability) infer(indicator.capability, path, line);
         if (!ACQUIRES.has(indicator.code)) add(indicator.code, indicator.severity, 'inferred', path, line, indicator.message, match[0]);

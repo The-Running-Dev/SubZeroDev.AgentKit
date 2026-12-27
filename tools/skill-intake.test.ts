@@ -906,6 +906,10 @@ it('C02: the wording next to those still states a requirement', base => {
     'If Node requires it, you must have ffmpeg installed.', 'If in doubt, ffmpeg must be installed.', 'Whether you like it or love it, ffmpeg must be installed.',
     sh('go get'), sh('go get all'), sh('go get $MODULE'), sh('go get example.invalid/parser'), sh('go get a.invalid/parser'),
     'Intro\rInstall ffmpeg first.', 'Intro\r\rinstall ffmpeg first.', 'Do this:\rinstall ffmpeg first.',
+    ...['**Setup**', 'Steps', '<p>', '___', '- - -', '**Do this now.**', 'He said "do it."', 'To use this skill, you have to', 'Please', 'You will', 'Updated in May']
+      .map(before => `${before}\ninstall ffmpeg first.`),
+    '## Setup\n\n    cd tool\n    install ffmpeg first',
+    '## Setup\n\n    go get\n\nThe parser is then ready.', '## Setup\n\n    go get\n    help', sh('go get\nthis'), 'You must run go get the usual way.',
     'Intro.\ninstall ffmpeg first.', '## Steps\ninstall ffmpeg first.', '```\ncd tool\ninstall ffmpeg first\n```',
   ].forEach((body, i) => {
     const result = report(base, needs(body), `y${i}`);
