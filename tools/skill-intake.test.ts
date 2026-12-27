@@ -12,6 +12,7 @@ import { safeJson } from './skill-intake.ts';
 import { inspectSnapshot } from './lib/skill-inspect.ts';
 import { captureDirectory, captureGit, checkCollisions, gitEnvironment, LIMITS, Refusal, safeRepositoryUrl } from './lib/skill-snapshot.ts';
 import { renamePath } from './lib/held-files.ts';
+import { ownersOf } from './lib/skill-state.ts';
 
 // Skill Intake refuses state others can read, so what these tests put into it by hand has to be private too.
 process.umask(0o077);
@@ -981,6 +982,37 @@ it('E03, E04: on Windows the state lets in only the operator, SYSTEM and Adminis
   const unsafe = acl(root);
   refused('UnsafeState', () => gate.list(home));
   assert.equal(acl(root), unsafe);
+}, { skip: windows });
+
+// Ownership is never changed here: the owners the check reads are replaced for one path at a time.
+it('E03: on Windows a state path another account owns is refused', base => {
+  const home = join(base, 'home'), user = 'S-1-5-21-1-2-3-1000';
+  gate.stage(home, ID, source(base));
+  const root = gate.stateRoot(home), record = join(root, files(home).at(-1)!), before = acl(root);
+  const owned = (path: string, owner: string) => {
+    const target = realpathSync.native(path).toLowerCase();
+    gate.seams.owners = paths => ({ user, owners: paths.map(p => p.toLowerCase() === target ? owner : user) });
+  };
+  try {
+    for (const path of [dirname(root), root, record]) {
+      owned(path, 'S-1-5-21-1-2-3-1001');
+      refused('UnsafeState', () => gate.list(home));
+      refused('UnsafeState', () => gate.stage(home, ID, source(base, VALID, 'again')));
+    }
+    for (const owner of [user, 'S-1-5-18', 'S-1-5-32-544']) { owned(record, owner); gate.list(home); }
+    gate.seams.owners = () => ({ user, owners: [] });
+    refused('UnsafeState', () => gate.list(home)); // an answer that leaves a path out is not an answer
+  } finally { gate.seams.owners = undefined; }
+  assert.equal(acl(root), before);
+}, { skip: windows });
+
+it('E03: on Windows the owners are read as they are, and a path that has gone has none', base => {
+  const { user, owners } = ownersOf([base, process.env.SystemRoot!, join(base, 'gone'), put(base, 'né [1].txt', 'x')]);
+  assert.match(user, /^S-1-/);
+  assert.ok([user, 'S-1-5-32-544'].includes(owners[0]), owners[0]);
+  assert.match(owners[1], /^S-1-5-80-/, 'the Windows folder is TrustedInstaller\'s');
+  assert.equal(owners[2], '-');
+  assert.equal(owners[3], owners[0]);
 }, { skip: windows });
 
 it('F01-F04, F07: code and log text are not links, and real references are still followed', () => {

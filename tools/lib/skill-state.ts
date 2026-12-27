@@ -14,7 +14,11 @@ export const seams: {
   lockWaitMs?: number;
   beforeCommit?: (point: 'approve' | 'activate') => void;
   beforePublish?: (path: string, temporary: string) => void;
+  owners?: (paths: string[]) => Owners;
 } = {};
+
+/** Security identifiers: the current user's, and each path's owner in the order asked, `-` for one that has gone. */
+export interface Owners { user: string; owners: string[] }
 
 export const stateRoot = (home: string) => join(stateDir(home), 'third-party-skills');
 
@@ -61,6 +65,37 @@ function strangers(directory: string, writersOnly: boolean): string[] {
   return [...found];
 }
 
+// SYSTEM and Administrators, which may own the state beside the current user.
+const TRUSTED_OWNERS = ['S-1-5-18', 'S-1-5-32-544'];
+
+// Windows PowerShell, which is part of Windows, is the one reader of a path's owner as an identifier. Only .NET is
+// called, so no module has to load, and the paths arrive on standard input, never on the command line.
+const OWNER_SCRIPT = [
+  "$ErrorActionPreference='Stop'",
+  '$in=[System.IO.StreamReader]::new([System.Console]::OpenStandardInput(),[System.Text.Encoding]::UTF8)',
+  '[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
+  "while($null -ne ($line=$in.ReadLine())){try{[System.IO.File]::GetAccessControl($line,'Owner').GetOwner([System.Security.Principal.SecurityIdentifier]).Value}" +
+    'catch{$e=$_.Exception.GetBaseException();if($e -is [System.IO.FileNotFoundException] -or $e -is [System.IO.DirectoryNotFoundException]){\'-\'}else{throw}}}',
+].join(';');
+
+/** Reads owners on Windows. It changes nothing, and fails closed where it cannot answer for every path. */
+export function ownersOf(paths: string[]): Owners {
+  // By its full path, so that no program of the same name in the working folder is run instead.
+  const shell = join(process.env.SystemRoot!, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const read = run(shell, ['-NoProfile', '-NonInteractive', '-Command', OWNER_SCRIPT], { input: paths.map(path => `${path}\n`).join(''), timeout: 60000 });
+  const [user, ...owners] = read.stdout.trim().split(/\r?\n/);
+  if (read.code !== 0) exposed(`Could not read who owns the state folder; it is treated as unsafe. ${read.stderr.trim()}`);
+  return { user, owners };
+}
+
+function checkOwners(paths: string[]): void {
+  if (!paths.length) return;
+  const { user, owners } = (seams.owners ?? ownersOf)(paths);
+  if (owners.length !== paths.length) exposed(`Could not read who owns ${paths[0]} and what it holds; it is treated as unsafe.`);
+  const at = owners.findIndex(owner => owner !== '-' && owner !== user && !TRUSTED_OWNERS.includes(owner));
+  if (at >= 0) exposed(`Another account owns ${paths[at]}. Once you have checked it, run: takeown /f "${paths[at]}"`);
+}
+
 /** Undefined when another command took the file away between the listing that named it and this look at it. */
 function present<T>(read: () => T): T | undefined {
   try { return read(); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
@@ -88,13 +123,14 @@ function checkPrivate(home: string): void {
 }
 
 function lookPrivate(home: string): void {
-  const parent = stateDir(home), root = stateRoot(home);
+  const parent = stateDir(home), root = stateRoot(home), owned: string[] = [];
   for (const path of [parent, root]) {
     const found = stat(path);
-    if (!found) return;
+    if (!found) break;
     if (found.isSymbolicLink()) exposed(`A link or junction is in the way of the state folder: ${path}. Remove it.`);
     if (!found.isDirectory()) occupied(path);
     if (process.platform === 'win32') {
+      if (path === parent) owned.push(path);
       const others = strangers(path, path === parent);
       if (others.length) exposed(`${others.join(', ')} can ${path === parent ? 'change' : 'reach'} ${path}. Leave only you, SYSTEM and Administrators, for example: icacls "${path}" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"`);
     } else if (path === parent && (found.uid !== process.getuid!() || found.mode & 0o022)) {
@@ -106,9 +142,11 @@ function lookPrivate(home: string): void {
       const found = present(() => lstatSync(path));
       if (!found) return;
       if (found.isSymbolicLink()) exposed(`A link or junction is in the state folder: ${path}. Remove it.`);
+      owned.push(path);
       if (found.isDirectory()) for (const name of present(() => readdirSync(path)) ?? []) links(join(path, name));
     };
     links(root);
+    checkOwners(owned);
   } else privateTree(root);
 }
 
