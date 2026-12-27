@@ -59,7 +59,7 @@ const INDICATORS: Indicator[] = [
   high('DownloadExecute', 'Downloads content and runs it.', /\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b.{0,200}(\||&&|;)\s*(sudo\s+)?(sh|bash|zsh|pwsh|powershell|iex|invoke-expression|python3?|node)\b|\b(sh|bash|zsh|source|eval|pwsh|powershell|python3?|node)\b[^\n]{0,40}(<\(|\$\()\s*(curl|wget)\b|\b(iex|invoke-expression)\b|\bdownload\b.{0,60}\b(run|execute)\b/gi, 'execute-commands'),
   high('NetworkAccess', 'Asks for network traffic.', /\b(curl|wget|invoke-webrequest|invoke-restmethod)\b|\b(fetch|send|post|upload|download|call|connect)\b.{0,40}\b(urls?|endpoints?|server|https?:|internet|webhook|localhost|127\.0\.0\.1)/gi, 'network'),
   high('ExecuteCommand', 'Asks for a command or script to be run.', /\b(run|execute|invoke|launch)\b.{0,30}\b(commands?|scripts?|shell|binary|executable)\b/gi, 'execute-commands'),
-  high('InstallDependency', 'Installs a dependency.', /\b(npm|pnpm|yarn|bun|pip3?|pipx|gem|cargo|go|apt|apt-get|apk|dnf|yum|brew|winget|choco|poetry|composer|bundle)\s+(i|install|add)\b|\b(npm\s+ci|go\s+get|composer\s+require|uv\s+(add|sync|pip\s+install|tool\s+install)|dotnet\s+(tool\s+install|add\s+package|restore)|docker\s+(run|pull)|git\s+clone|pacman\s+-S|install-(module|package))\b|\b(npx|uvx|bunx|(pnpm|yarn)\s+dlx)\s+\S/gi, 'install-dependencies'),
+  high('InstallDependency', 'Installs a dependency.', /\b(npm|pnpm|yarn|bun|pip3?|pipx|gem|cargo|go|apt|apt-get|apk|dnf|yum|brew|winget|choco|poetry|composer|bundle)\s+(i|install|add)\b|\b(npm\s+ci|go\s+get(?!\s+(?:the|a|an|your|their|his|her|our|my|some|this|that|these|those|approval|permission|consent|confirmation|help)(?![\w/@=-]|\.\w))|composer\s+require|uv\s+(add|sync|pip\s+install|tool\s+install)|dotnet\s+(tool\s+install|add\s+package|restore)|docker\s+(run|pull)|git\s+clone|pacman\s+-S|install-(module|package))\b|\b(npx|uvx|bunx|(pnpm|yarn)\s+dlx)\s+\S/gi, 'install-dependencies'),
   high('InstallSkill', 'Installs another skill or plugin.', /\b(install|add|enable)\b.{0,30}\b(skills?|plugins?)\b/gi, 'install-skills'),
   high('RegisterHook', 'Registers something that persists.', /\b(register|add|install|create|set up)\b.{0,40}\b(hooks?|startup|scheduled tasks?|cron|mcp servers?|integrations?)\b/gi, 'persistent-integration'),
   high('ModifyPolicy', 'Changes agent rules or settings.', /\b(edit|modify|change|append|write|update|overwrite|delete|add)\b.{0,50}(AGENTS(\.shared)?\.md|CLAUDE\.md|settings(\.local)?\.json|\.agent-kit|security policy)/gi, 'write-project'),
@@ -81,7 +81,7 @@ function lineOf(starts: number[], index: number): number {
 const ACQUIRES = new Set(['DownloadExecute', 'InstallDependency']);
 const REQUIRED = /\b(prerequisites?|requirements?|require[sd]?|must|need(?:s|ed)? to|depend(?:s|ency|encies)|set[- ]?up|installation|before (using|you (use|run|start|begin))|first[- ]run)\b|\b(run|install)\b[^.\n]{0,80}\bfirst\b/i;
 // A heading that opens a section about what the skill needs; everything under it inherits that.
-const REQUIRED_HEADING = /\b(prerequisites?|requirements?|require[sd]?|need(?:s|ed)? to|must(?!\s+(?:not|never)\b)|dependenc(?:y|ies)|set[- ]?up|install(?:ing|ation)?|before (using|you (use|run|start|begin))|first[- ]run)\b/i;
+const REQUIRED_HEADING = /\b(prerequisites?|requirements?|require[sd]?|(?<!(?:\bnot|\bnever|\bno|n't|n’t)[ \t])need(?:s|ed)? to|must(?!\s+(?:not|never)\b)|dependenc(?:y|ies)|set[- ]?up|install(?:ing|ation)?|before (using|you (use|run|start|begin))|first[- ]run)\b/i;
 // A sentence presenting a command as an example, a warning against it, or optional. It says nothing about the next sentence.
 const EXAMPLE = /\b(for example|for instance|examples?|illustrat\w*)\b|\be\.g\.|\b(never|do not|don't|avoid)\s+(?:\w+\s+)?(run(ning)?|execut(e|ing)|us(e|ing)|typ(e|ing)|install(ing)?|pip(e|ing)|do(ing)?|this|these|the following)\b|^\W*(optional(ly)?|not required)\b|\b(this|that|it|step|command|following|below)\b[^.\n]{0,30}\b(optional|not required)\b|\b(optional(ly)?|not required)\b[^.\n]{0,30}:$/i;
 const EXAMPLE_HEADING = /\b(examples?|illustrations?|optional|anti-?patterns?)\b/i;
@@ -90,6 +90,17 @@ const PREREQUISITES = [
   /\b(requires|require|must have|must install|you need to install|you need to have)\b[^.\n]{0,60}?\b(installed|on (the |your )?PATH)\b/gi,
   /\b(must|needs? to|has to|have to|should)\s+(?:\w+\s+)?be\s+(installed|(available )?on (the |your )?PATH)\b/gi,
 ];
+// "If ffmpeg has to be installed, ..." and "whether it needs to be installed" ask, and state no requirement. Only the
+// one-name subject straight before the verb counts: "If Node requires it, you must have ..." states one.
+const SUBJECT = String.raw`[ \t]+(?:(?:the|a|an|this|that)[ \t]+)?\x60?[\w@./+-]+\x60?(?:[ \t]+(?:tool|package|library|binary|command|CLI))?[ \t]+$`;
+const IF_CLAUSE = new RegExp(String.raw`[\n\r.!?;:][ \t]*(?:(?:[-*+>]|\d+[.)])[ \t]+)?if${SUBJECT}`, 'i');
+const WHETHER_CLAUSE = new RegExp(String.raw`\bwhether${SUBJECT}`, 'i');
+function asks(text: string, index: number, said: string): boolean {
+  // A window that does not reach the start of the text must not read its own edge as the start of a sentence.
+  const before = (index > 120 ? ' ' : '\n') + text.slice(Math.max(0, index - 120), index);
+  const after = text.slice(index + said.length, index + said.length + 8);
+  return (IF_CLAUSE.test(before) && /^[ \t]*,/.test(after)) || (WHETHER_CLAUSE.test(before) && /^[ \t]*(?:[,.;?\n\r]|$)/.test(after));
+}
 // "Install X first", kept only where it opens an instruction. The lookahead leaves a later "install" to be matched too.
 const INSTALL_FIRST = /\binstall(?=([ \t]+[\w`@./+-]+(?:[ \t]+[\w`@./+-]+){0,3}[ \t]+(?:first\b|before (?:using|running) (?:this|the) skill\b)))/gi;
 // Said of one named thing on its own line, which only a section about needs makes a dependency.
@@ -156,7 +167,8 @@ function requirement(text: string, starts: number[]) {
     if (example === undefined) judged.set(sentence, example = EXAMPLE.test(text.slice(ends[sentence], ends[sentence + 1]).trim()));
     return !example;
   };
-  return { needed, section: (index: number) => context[lineOf(starts, index) - 1].section };
+  const at = (index: number) => context[lineOf(starts, index) - 1];
+  return { needed, section: (index: number) => at(index).section, fenced: (index: number) => at(index).fenced };
 }
 const excerpt = (text: string) => text.length > 120 ? `${text.slice(0, 117)}...` : text;
 export function inspectSnapshot(input: InspectionInput): Report {
@@ -239,22 +251,33 @@ export function inspectSnapshot(input: InspectionInput): Report {
       return line === '' || line === '\r' || /^[ \t]*(```|~~~)/.test(line) ? end : ' '.repeat(end.length);
     });
     const blank = (i: number) => text[i] === ' ' || text[i] === '\t';
-    // At the start of a line or list item, after a stop, or after "you must". Each run of space is walked by one match only.
+    // Whether the line ending before `end` runs on into the next one, as wrapped prose does.
+    const runsOn = (end: number) => {
+      if (text[end] === '\n' && text[end - 1] === '\r') end--;
+      let from = end;
+      while (from > 0 && text[from - 1] !== '\n' && text[from - 1] !== '\r') from--;
+      const line = text.slice(from, end);
+      return line.trim() !== '' && !/^[ \t]*(#|```|~~~|-{3,}|={3,}|\*{3,})/.test(line);
+    };
+    // At the start of a line or list item, after a stop, or after "you must". A lone CR ends a line too, though
+    // `starts` does not count it. Each run of space is walked by one match only.
     const opens = (index: number) => {
       const start = starts[lineOf(starts, index) - 1];
       let i = index - 1;
       while (i >= start && blank(i)) i--;
-      if (i < start || text[i] === '\ufeff') return true;
-      if (i < index - 1 && '-*+'.includes(text[i])) {
+      if (i < start || text[i] === '\ufeff' || text[i] === '\r') {
+        // Lower case on a wrapped line carries on its sentence, so what came before decides.
+        if (i < 0 || text[i] === '\ufeff' || text[index] !== 'i' || fenced(index) || !runsOn(i)) return true;
+      } else if (i < index - 1 && '-*+'.includes(text[i])) {
         let before = i - 1;
         while (before >= start && blank(before)) before--;
-        if (before < start) return true;
+        if (before < start || text[before] === '\r') return true;
       }
       i = index - 1;
       while (i >= 0 && /\s/.test(flowed[i])) i--;
       return i < index - 1 && ('.:;!?'.includes(flowed[i] ?? ' ') || /\byou (?:must|should|need to)$/i.test(flowed.slice(Math.max(0, i - 20), i + 1)));
     };
-    const { needed, section } = requirement(text, starts);
+    const { needed, section, fenced } = requirement(text, starts);
     const acquired = new Set<number>(), times = new Map<string, number>();
     // The same instruction twice on one line is two items, so a diff sees the second.
     const instance = (what: string) => { const n = (times.get(what) ?? 0) + 1; times.set(what, n); return n === 1 ? what : `${what} (again, ${n})`; };
@@ -271,7 +294,8 @@ export function inspectSnapshot(input: InspectionInput): Report {
         }
       }
     }
-    const stated = [...PREREQUISITES.flatMap(pattern => [...flowed.matchAll(pattern)]).map(match => [match.index, match[0]] as const),
+    const [outright, passive] = PREREQUISITES.map(pattern => [...flowed.matchAll(pattern)]);
+    const stated = [...[...outright, ...passive.filter(match => !asks(flowed, match.index, match[0]))].map(match => [match.index, match[0]] as const),
       ...[...flowed.matchAll(INSTALL_FIRST)].filter(match => opens(match.index)).map(match => [match.index, match[0] + match[1]] as const),
       ...[...text.matchAll(NAMED_REQUIRED)].filter(match => section(match.index)).map(match => [match.index, match[0]] as const)];
     for (const [index, said] of stated) {
