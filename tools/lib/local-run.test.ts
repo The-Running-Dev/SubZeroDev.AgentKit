@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { changedBetween, ignoredFiles, listProcesses, otherCheckouts, refsOf, restoreHead, snapshotFiles, withDescendants } from './local-run.ts';
+import { changedBetween, ignoredFiles, listProcesses, otherCheckouts, refsOf, restoreHead, runsDir, saveRun, snapshotFiles, underPrepareLock, withDescendants } from './local-run.ts';
 import type { Attempt, RunRecord } from './local-run.ts';
 
 const git = (cwd: string, ...args: string[]) =>
@@ -94,4 +94,16 @@ test('withDescendants properly filters descendants by start time', () => {
   // Should return root, child, and grandchild (not the unrelated process that started before its parent)
   const resultPids = result.map(p => p.Pid).sort();
   assert.deepEqual(resultPids, [10000001, 10000002, 10000003]);
+});
+
+test('a take of prepare.lock removes the day-old lock files a killed process left, and nothing else', () => {
+  const home = mkdtempSync(join(tmpdir(), 'agentkit-home-'));
+  saveRun(home, { Run: 'run-1', Work: 'w1' } as RunRecord);
+  const old = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+  const left = ['lock.7.0a1b2c3d.tmp', 'lock.7.tmp', 'lock.0123456789abcdef.claim', 'prepare.lock.0123456789abcdef.claim.fedcba9876543210.claim'];
+  const kept = ['lock', 'notes.tmp'];
+  for (const name of [...left, ...kept]) { writeFileSync(join(runsDir(home), name), '{}'); utimesSync(join(runsDir(home), name), old, old); }
+  writeFileSync(join(runsDir(home), 'lock.8.tmp'), '{}');
+  underPrepareLock(home, 'run-1', { List: () => [], Kill: () => undefined }, () => undefined);
+  assert.deepEqual(readdirSync(runsDir(home)).sort(), ['lock', 'lock.8.tmp', 'notes.tmp', 'run-1']);
 });
