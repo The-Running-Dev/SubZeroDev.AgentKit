@@ -892,6 +892,8 @@ it('C02: a question, the English "go get", a negated heading and a wrapped line 
     'You must go get approval from the user.', '## Setup\n\nFirst go get the file from the user.',
     'You must go get user approval.', '## Setup\n\nIf the file is missing, go get it.',
     'If ffmpeg has to be installed, let the user know.', `Check whether ffmpeg must be installed${' '.repeat(30)}.`,
+    ...['note it in the report', 'let me know', 'let the user decide', 'let your user know'].map(ending => `If ffmpeg has to be installed, ${ending}.`),
+    '## No need to configure your shell\n\n```sh\nnpm install -g parser\n```',
     ...['## 1. You do not need to do this', '## Note: no need to do this.', '## No need to run anything ##']
       .map(heading => `${heading}\n\n\`\`\`sh\nnpm install -g parser\n\`\`\``),
     '## You do not need to do this\n\n```sh\nnpm install -g parser\n```', "## You don't need to do this\n\n```sh\nnpm install -g parser\n```",

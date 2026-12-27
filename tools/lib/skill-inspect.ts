@@ -84,7 +84,7 @@ const REQUIRED = /\b(prerequisites?|requirements?|require[sd]?|must|need(?:s|ed)
 const REQUIRED_HEADING = /\b(prerequisites?|requirements?|require[sd]?|(?<!(?:\bnot|\bnever|\bno|n't|n’t)[ \t])need(?:s|ed)? to|must(?!\s+(?:not|never)\b)|dependenc(?:y|ies)|set[- ]?up|install(?:ing|ation)?|before (using|you (use|run|start|begin))|first[- ]run)\b/i;
 // "No need to ask just do this", "Do this now - no need to ask": a heading that says more than the negation may still state a
 // need. Only one that is, as a whole, a few unpunctuated words, "need to", a verb and at most one object says nothing is needed.
-const PLAIN_NEGATION = /^ {0,3}#{1,6}[ \t]+(?:(?:\d+[.)]|note:)[ \t]+)?(?:[^,:;.!?(\u2013\u2014\s-]+[ \t]+){0,5}need(?:s|ed)? to[ \t]+[\w-]+(?:[ \t]+(?:it|anything|(?:this|that|these|those|the|a|an|any)(?:[ \t]+[\w-]+)?))?(?:[ \t]*[.!?])?[ \t#]*$/i;
+const PLAIN_NEGATION = /^ {0,3}#{1,6}[ \t]+(?:(?:\d+[.)]|note:)[ \t]+)?(?:[^,:;.!?(\u2013\u2014\s-]+[ \t]+){0,5}need(?:s|ed)? to[ \t]+[\w-]+(?:[ \t]+(?:it|anything|(?:this|that|these|those|the|a|an|any|your|my|our)(?:[ \t]+[\w-]+)?))?(?:[ \t]*[.!?])?[ \t#]*$/i;
 const needsHeading = (line: string) => REQUIRED_HEADING.test(line) || (/\bneed(?:s|ed)? to\b/i.test(line) && !PLAIN_NEGATION.test(line));
 // A sentence presenting a command as an example, a warning against it, or optional. It says nothing about the next sentence.
 const EXAMPLE = /\b(for example|for instance|examples?|illustrat\w*)\b|\be\.g\.|\b(never|do not|don't|avoid)\s+(?:\w+\s+)?(run(ning)?|execut(e|ing)|us(e|ing)|typ(e|ing)|install(ing)?|pip(e|ing)|do(ing)?|this|these|the following)\b|^\W*(optional(ly)?|not required)\b|\b(this|that|it|step|command|following|below)\b[^.\n]{0,30}\b(optional|not required)\b|\b(optional(ly)?|not required)\b[^.\n]{0,30}:$/i;
@@ -99,7 +99,7 @@ const PREREQUISITES = [
 const SUBJECT = String.raw`[ \t]+(?:(?:the|a|an|this|that)[ \t]+)?\x60?[\w@./+-]+\x60?(?:[ \t]+(?:tool|package|library|binary|command|CLI))?[ \t]+$`;
 const IF_CLAUSE = new RegExp(String.raw`[\n\r.!?;:][ \t]*(?:(?:[-*+>]|\d+[.)])[ \t]+)?if${SUBJECT}`, 'i');
 const WHETHER_CLAUSE = new RegExp(String.raw`\b(?:check|see|ask|determine|find out|confirm|verify|decide|detect|test)(?:s|ed|ing)?[ \t]+whether${SUBJECT}`, 'i');
-const REPORTS = /[ \t]*,[ \t]*(?:then[ \t]+)?(?:tell|say|ask|report|warn|stop|show|inform|explain|let[ \t]+(?:(?:the[ \t]+)?(?:user|operator)|them)[ \t]+know)\b/iy;
+const REPORTS = /[ \t]*,[ \t]*(?:then[ \t]+)?(?:tell|say|ask|report|warn|stop|show|inform|explain|note[ \t]+(?:it|this|that)[ \t]+in|let[ \t]+(?:me|us|them|(?:(?:the|your)[ \t]+)?(?:user|operator))[ \t]+(?:know|decide))\b/iy;
 const ENDS = /[ \t]*(?:[,.;?\n\r]|$)/y;
 function asks(text: string, index: number, said: string): boolean {
   // A window that does not reach the start of the text must not read its own edge as the start of a sentence.
