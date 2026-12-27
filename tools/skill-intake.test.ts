@@ -918,6 +918,7 @@ it('C02: the wording next to those still states a requirement', base => {
     `You must run${' '.repeat(12)}go get the usual way.`,
     `Scan\n${' '.repeat(36)}install ffmpeg first.`, `Goodwill\n${' '.repeat(35)}install ffmpeg first.`, `You${' '.repeat(4)}will\ninstall ffmpeg first.`,
     ...['\n', '\r\n', '\r'].map(end => `## What this skill can${end}install ffmpeg first.`),
+    'The script will\ufeffinstall ffmpeg first.', 'Scan can\ufeffinstall ffmpeg first.',
   ].forEach((body, i) => {
     const result = report(base, needs(body), `y${i}`);
     assert.ok(codes(result, 'Blocking').includes('RequiredDependency'), JSON.stringify(body));
@@ -950,7 +951,7 @@ it('C02: many commands in one long paragraph or line are inspected in linear tim
 // Each body is one long paragraph or line; the blocks after it each ask what introduced them.
 it('C02: a long paragraph before many blocks, or a very long line, is inspected in linear time', base => {
   const blocks = '```sh\nx\n```\n'.repeat(21000);
-  [`${'word '.repeat(52000)}:\n${blocks}`, `${'must run '.repeat(29000)}\n${blocks}`, `srcset="${','.repeat(600000)}"`].forEach((body, i) => {
+  [`${'word '.repeat(52000)}:\n${blocks}`, `${'must run '.repeat(29000)}\n${blocks}`, `srcset="${','.repeat(600000)}"`, 'can\ufeffinstall b first '.repeat(16000)].forEach((body, i) => {
     const files = needs(body), from = performance.now();
     report(base, files, `l${i}`);
     assert.ok(performance.now() - from < 10_000); // clock-ok: quadratic work here took minutes, linear work under a second

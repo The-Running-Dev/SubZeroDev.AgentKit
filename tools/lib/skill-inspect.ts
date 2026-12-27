@@ -123,6 +123,8 @@ function carries(text: string, index: number): boolean {
   let i = index - 1;
   const back = (over: RegExp) => { while (i >= 0 && over.test(text[i])) i--; };
   back(/[ \t]/);
+  // A U+FEFF mid-line also opens a line for the pattern, but ends none: nothing wraps here, and the line is not walked.
+  if (text[i] !== '\n' && text[i] !== '\r') return false;
   i -= text[i] === '\n' && text[i - 1] === '\r' ? 2 : 1;
   back(/[ \t]/);
   const end = i + 1;
