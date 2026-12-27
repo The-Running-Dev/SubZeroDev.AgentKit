@@ -12,7 +12,7 @@ import {
 import type { Claude, Proof } from './lib/local-launch.ts';
 import {
   attemptsLeft, endAttempt, gitIn, headOf, isAlive, logFile, openRun, readRun, refsOf, runFolderOf, saveRun, selfIdentity,
-  ignoredFiles, settleRun, sha256, snapshotFiles, snapshotHash, systemProcesses, takeLane, token, tokenCarriers, updateLane, writeStartFiles,
+  ignoredFiles, settleRun, sha256, snapshotFiles, snapshotHash, systemProcesses, takeLane, token, tokenCarriers, underPrepareLock, updateLane, writeStartFiles,
   releaseLane, wt, closeRun, recordDelivery, removeRun, reviewRun, showRun, engineLineOf, listRuns, sameRepository,
 } from './lib/local-run.ts';
 import type { Attempt, Outcome, ProcessApi, Request, RunRecord } from './lib/local-run.ts';
@@ -180,7 +180,13 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
   record.Variables = Object.keys(plan.Env);
   record.Attempts.push(entry);
   writeStartFiles(home, record, number, { ...startFiles, ...ignoredFiles(wt(record)) });
-  saveRun(home, record);
+  // A close written since the record was read above must not be overwritten with this one.
+  try {
+    underPrepareLock(home, runId, api, now => {
+      if (now.State !== 'Open' || now.Attempts.length !== number - 1) throw new Refusal('LaneBusy', `Run ${runId} changed while this attempt was starting; read it again.`);
+      saveRun(home, record);
+    });
+  } catch (error) { releaseLane(home, holder); throw error; }
 
   const finish = (outcome: Outcome, detail: string) => {
     endAttempt(home, record, entry, outcome, scrub(detail, key), refsBefore, startedMs);

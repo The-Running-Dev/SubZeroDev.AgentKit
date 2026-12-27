@@ -387,8 +387,8 @@ function takePrepareLock(home: string, work: string, api: ProcessApi): () => voi
   const mine: PrepareHolder = { Work: work, ...(() => { const s = selfIdentity(api); return { Pid: s.Pid, Started: s.Started }; })() };
   const current = takeLock<PrepareHolder>(file, JSON.stringify(mine), held => isAlive(api.List(), held.Pid, held.Started));
   if (current === null) return () => { removePath(file, { Force: true }); };
-  if (current === 'Raced') throw new Refusal('PrepareBusy', 'Another prepare took the lock while this one was starting.');
-  throw new Refusal('PrepareBusy', `A prepare for '${current.Work}' is running (process ${current.Pid}).`);
+  if (current === 'Raced') throw new Refusal('PrepareBusy', 'Another launcher took prepare.lock while this one was starting.');
+  throw new Refusal('PrepareBusy', `A prepare, removal or run record write for '${current.Work}' is running (process ${current.Pid}).`);
 }
 
 function endPrepareProcesses(record: RunRecord, api: ProcessApi): void {
@@ -608,7 +608,7 @@ const noRunning = (record: RunRecord) => {
 };
 
 /** Runs `act` on the record as it is under prepare.lock, so no transfer and no other close writes it meanwhile. */
-function underPrepareLock<T>(home: string, id: string, api: ProcessApi, act: (record: RunRecord) => T): T {
+export function underPrepareLock<T>(home: string, id: string, api: ProcessApi, act: (record: RunRecord) => T): T {
   const release = takePrepareLock(home, runOf(home, id).Work, api);
   try { return act(runOf(home, id)); } finally { release(); }
 }

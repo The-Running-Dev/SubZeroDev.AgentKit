@@ -261,7 +261,8 @@ run's worktree was `NotOwner`. `reviewRun`, `closeRun` and `recordDelivery` wrot
 lock, so a concurrent transfer could overwrite them.
 Chosen: Whoever finds that transfer retires the new run as `Superseded` with no worktree, a write beyond
 the contract's three, so the accepted run keeps its worktree and `--prepare` reports it `Undelivered`.
-Review, close and delivery hold `prepare.lock`, and are `PrepareBusy` while a live launcher holds it.
+Review, close, delivery, settling a dead launcher's attempt and an attempt's first write hold
+`prepare.lock`, and are `PrepareBusy` while a live launcher holds it.
 Rejected: Removing the new run through `--remove` (the user has to know it exists, and prepare stays
 refused until then). Refusing the accept while a transfer is pending (the earlier run is still the owner).
 Reversibility: easy. One function and one wrapper.
