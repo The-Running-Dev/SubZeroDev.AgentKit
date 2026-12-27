@@ -126,8 +126,16 @@ test('an untagged kit names its commit and gets a prerelease plugin version', ()
   assert.equal(result.Tag, result.Sha);
   assert.equal(JSON.parse(readFileSync(join(result.Plugin, '.claude-plugin', 'plugin.json'), 'utf8')).version, `0.0.0-dev.${result.Sha}`);
   const root = kit(); writeFileSync(join(root, 'package.json'), '{"version":"1.2.3"}');
-  const next = buildChatBundle({ kitRoot: root, outDir: temp() });
-  assert.equal(JSON.parse(readFileSync(join(next.Plugin, '.claude-plugin', 'plugin.json'), 'utf8')).version, `1.2.4-dev.${next.Sha}`);
+  const version = () => {
+    const built = buildChatBundle({ kitRoot: root, outDir: temp() });
+    return [JSON.parse(readFileSync(join(built.Plugin, '.claude-plugin', 'plugin.json'), 'utf8')).version, built.Sha];
+  };
+  // Not tagged yet: a build below 1.2.3, so it never sorts above the release still to come.
+  const [before, sha] = version();
+  assert.equal(before, `1.2.3-dev.${sha}`);
+  git(root, 'tag', 'v1.2.3'); git(root, 'commit', '--allow-empty', '-qm', 'past the release');
+  const [after, next] = version();
+  assert.equal(after, `1.2.4-dev.${next}`);
 });
 
 test('refuses existing output without --force and replaces only its own outputs with it', () => {

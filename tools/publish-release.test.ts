@@ -14,13 +14,15 @@ type Run = { databaseId: number; status: string; conclusion: string; headSha: st
 const green = (sha: string): Run[] => [{ databaseId: 7, status: 'completed', conclusion: 'success', headSha: sha, event: 'push', createdAt: '2026-10-25T10:00:00Z' }];
 
 // Real git throughout; gh answers from `runs` and records every call instead of reaching GitHub.
-function fakeGh(runs: (sha: string) => Run[] = green, release = { code: 0, stdout: 'https://example.invalid/releases/tag/x\n' }) {
+function fakeGh(runs: (sha: string) => Run[] = green, release = { code: 0, stdout: 'https://example.invalid/releases/tag/x\n' },
+  view: (tag: string) => { code: number; stdout: string } = () => release.code ? release : { code: 0, stdout: '{"isDraft":false}\n' }) {
   const calls: string[][] = [];
   const runner: Runner = (command, args, options) => {
     if (command !== 'gh') return run(command, args, options);
     calls.push(args);
     if (args[0] === 'run') return { code: 0, found: true, stderr: '', stdout: JSON.stringify(runs(args[args.indexOf('--commit') + 1])) };
-    return { ...release, found: true, stderr: release.code ? 'release refused' : '' };
+    const answer = args[1] === 'view' ? view(args[2]) : release;
+    return { ...answer, found: true, stderr: answer.code ? 'release refused' : '' };
   };
   return { runner, calls };
 }
@@ -144,7 +146,7 @@ test('dry run signs, verifies and builds the checksummed archive, then removes i
   assert.equal(r.State, 'DryRun', r.Detail); assert.equal(r.Tag, 'v1.10.0'); assert.equal(r.PreviousTag, 'v1.9.0');
   assert.match(r.Signature, /^Good "git" signature for release@example\.com with ED25519 key/);
   assert.equal(r.TagRemoved, true); assert.equal(git(s.root, 'tag', '--list', 'v1.10.0'), '');
-  assert.equal(remoteTags(s.origin), 'v1.9.0\nv2026.10.25'); assert.equal(gh.calls.some(a => a[0] === 'release'), false);
+  assert.equal(remoteTags(s.origin), 'v1.9.0\nv2026.10.25'); assert.equal(gh.calls.some(a => a[1] === 'create'), false);
   assert.equal(r.Archive, join(s.out, 'AgentKit-v1.10.0.tar.gz')); assert.equal(r.Sha256, sha256File(r.Archive));
   assert.equal(readFileSync(r.Checksum, 'utf8'), `${r.Sha256}  AgentKit-v1.10.0.tar.gz\n`);
 });
@@ -158,7 +160,7 @@ test('a release pushes the signed tag and attaches the archive and checksum', { 
   const signers = join(s.root, '.github', 'allowed_signers');
   const verified = run('git', ['-C', s.origin, '-c', `gpg.ssh.allowedSignersFile=${signers}`, 'tag', '-v', 'v1.0.0']);
   assert.equal(verified.code, 0, verified.stderr);
-  const create = gh.calls.find(a => a[0] === 'release')!;
+  const create = gh.calls.find(a => a[1] === 'create')!;
   assert.deepEqual(create.slice(0, 5), ['release', 'create', 'v1.0.0', r.Archive, r.Checksum]);
   for (const [flag, value] of [['-R', repository], ['--title', 'AgentKit v1.0.0'], ['--notes-start-tag', 'v2026.10.24']]) assert.equal(create[create.indexOf(flag) + 1], value);
   assert.ok(create.includes('--verify-tag') && create.includes('--latest') && create.includes('--generate-notes'));
@@ -168,14 +170,14 @@ test('a signature the allowed signers do not name removes the tag and pushes not
   const r = publishRelease(s.input, gh.runner);
   assert.equal(r.State, 'Refused'); assert.equal(r.Refusal, 'SignatureNotVerified'); assert.match(r.Detail, /No principal matched/);
   assert.equal(r.TagRemoved, true); assert.equal(git(s.root, 'tag', '--list'), ''); assert.equal(remoteTags(s.origin), '');
-  assert.equal(existsSync(s.out), false); assert.equal(gh.calls.some(a => a[0] === 'release'), false);
+  assert.equal(existsSync(s.out), false); assert.equal(gh.calls.some(a => a[1] === 'create'), false);
 });
 test('a failed push removes the local tag and creates no release', { skip: noSsh }, () => {
   const s = setup(); const gh = fakeGh();
   git(s.root, 'remote', 'set-url', '--push', 'origin', join(s.origin, '..', 'missing.git'));
   const r = publishRelease(s.input, gh.runner);
   assert.equal(r.State, 'Failed'); assert.equal(r.Refusal, 'PushFailed'); assert.equal(r.TagRemoved, true);
-  assert.equal(git(s.root, 'tag', '--list'), ''); assert.equal(gh.calls.some(a => a[0] === 'release'), false);
+  assert.equal(git(s.root, 'tag', '--list'), ''); assert.equal(gh.calls.some(a => a[1] === 'create'), false);
 });
 test('a refused release after the push reports TagPushed with the command to finish', { skip: noSsh }, () => {
   const s = setup(); const r = publishRelease(s.input, fakeGh(green, { code: 1, stdout: '' }).runner);
@@ -185,6 +187,27 @@ test('a refused release after the push reports TagPushed with the command to fin
   const rerun = again(); assert.equal(rerun.State, 'Refused'); assert.equal(rerun.Refusal, 'ReleaseNotConfirmed');
   git(s.root, 'commit', '--allow-empty', '-qm', 'unraised'); git(s.root, 'push', '-q', 'origin', 'main');
   const later = again(); assert.equal(later.State, 'Refused'); assert.equal(later.Refusal, 'ReleaseNotConfirmed');
+});
+test('a raised version releases only past a published newest release, never past a partial or draft one', { skip: noSsh }, () => {
+  for (const [view, state, detail] of [
+    [{ code: 1, stdout: '' }, 'Refused', /release refused[\s\S]*v1\.0\.0 is tagged but its GitHub release is not confirmed/],
+    [{ code: 0, stdout: '{"isDraft":true}' }, 'Refused', /release-assets[\s\S]*gh release upload v1\.0\.0 <archive> <checksum> -R owner\/AgentKit --clobber\nthen publish it with: gh release edit v1\.0\.0 -R owner\/AgentKit --draft=false --latest$/],
+    [{ code: 0, stdout: '{"isDraft":false}' }, 'Released', /^$/],
+  ] as const) {
+    const s = setup({ tags: ['v1.0.0'], version: '1.1.0' }), gh = fakeGh(green, undefined, () => view);
+    const r = publishRelease({ ...s.input, skipUnready: true }, gh.runner);
+    assert.equal(r.State, state, r.Detail);
+    assert.match(r.Detail, detail);
+    assert.deepEqual(gh.calls.find(a => a[1] === 'view'), ['release', 'view', 'v1.0.0', '-R', repository, '--json', 'isDraft']);
+    assert.equal(remoteTags(s.origin), state === 'Released' ? 'v1.0.0\nv1.1.0' : 'v1.0.0');
+  }
+});
+test('a draft or unreadable release of the current version is not a release', () => {
+  for (const stdout of ['{"isDraft":true}', '{}', 'not json']) {
+    const s = setup({ tags: ['v1.0.0'] });
+    const r = publishRelease({ ...s.input, skipUnready: true }, fakeGh(green, undefined, () => ({ code: 0, stdout })).runner);
+    assert.equal(r.State, 'Refused', stdout); assert.equal(r.Refusal, 'ReleaseNotConfirmed', stdout);
+  }
 });
 test('the source archive is byte-identical when built twice from one tag', () => {
   const s = setup(); git(s.root, 'tag', '-a', 'v1', '-m', 'v1');

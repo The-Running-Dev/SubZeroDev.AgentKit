@@ -25,10 +25,15 @@ export interface BundleResult {
   SkillArchive: string; PluginArchive: string; DescriptionLength: number;
 }
 
-// An untagged commit is past the release package.json names, so it is a prerelease of the next patch.
-function untaggedVersion(kit: string, sha: string): string {
-  const [major, minor, patch] = versionTag(kit).Tag.slice(1).split('.').map(Number);
-  return `${patch === undefined ? '0.0.0' : `${major}.${minor}.${patch + 1}`}-dev.${sha}`;
+// An untagged commit is past the release package.json names once that release is tagged, so it is a
+// prerelease of the next patch; before the tag it is a prerelease of the named version itself (#662).
+function untaggedVersion(kit: string, sha: string, runner: Runner): string {
+  const tag = versionTag(kit).Tag;
+  if (!tag) return `0.0.0-dev.${sha}`;
+  const [major, minor, patch] = tag.slice(1).split('.').map(Number);
+  const listed = runner('git', ['-C', kit, 'tag', '--list', tag]);
+  if (listed.code !== 0) throw new Error(`git tag --list ${tag} failed in ${kit}: ${listed.stderr.trim()}`);
+  return `${major}.${minor}.${listed.stdout.trim() ? patch + 1 : patch}-dev.${sha}`;
 }
 
 export const SOURCE = 'https://github.com/The-Running-Dev/SubZeroDev.AgentKit';
@@ -213,7 +218,7 @@ export function buildChatBundle(input: BundleInput): BundleResult {
   mkdirSync(join(plugin, '.claude-plugin'), { recursive: true });
   writeFileSync(join(plugin, '.claude-plugin', 'plugin.json'), `${JSON.stringify({
     name: CHAT_NAME,
-    version: /^v\d/.test(tag) ? tag.slice(1) : untaggedVersion(kit, sha),
+    version: /^v\d/.test(tag) ? tag.slice(1) : untaggedVersion(kit, sha, runner),
     description: 'SubZeroDev AgentKit chat bundle: the design-first pipeline commands and the shared agent contract.',
     license: 'MIT',
   }, null, 2)}\n`);
