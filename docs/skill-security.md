@@ -43,7 +43,7 @@ Every command prints one JSON object and exits 0, 1 (refused or failed, with a `
 
 State is under `<home>/.agent-kit-state/third-party-skills/`, and the answers that rest on it name that folder as `StateRoot`. `--home` names another home; it must be an absolute path, and one other than your own may not be inside a Git work tree or a skill folder.
 
-The folder is private: you alone on Linux and macOS; you, SYSTEM and Administrators on Windows. State that others can reach is refused as `UnsafeState` and left as it is; the message says what is wrong. Nothing changes the mode, owner or access list of anything that was already there.
+The folder is private: you alone on Linux and macOS; you, SYSTEM and Administrators on Windows. State that others can reach, or that another account owns, is refused as `UnsafeState` and left as it is; the message says what is wrong. Windows PowerShell, which is part of Windows, reads the owners. Nothing changes the mode, owner or access list of anything that was already there.
 
 A record that is damaged, or is not this tool's, is never overwritten. The message gives its path: move it aside, then run the step that writes it again. Recovering a report or review does not bring an approval back.
 
