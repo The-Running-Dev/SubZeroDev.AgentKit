@@ -1038,6 +1038,17 @@ it('E03: on Windows the folder above the state may be read by another account, a
   for (const rights of ['(WD)', '(AD)', '(DC)', '(M)']) { grant(rights); refused('UnsafeState', () => gate.list(home)); }
 }, { skip: windows });
 
+// The folder is empty, so the entry is on nothing else: it shows only in what the folder would hand down.
+it('E03: on Windows a folder that would hand new records to another account is refused', base => {
+  const home = join(base, 'home');
+  gate.stage(home, ID, source(base));
+  const empty = join(gate.stateRoot(home), 'quarantine', 'empty');
+  mkdirSync(empty);
+  gate.list(home);
+  assert.equal(spawnSync('icacls', [empty, '/grant', '*S-1-1-0:(OI)(CI)(IO)F']).status, 0);
+  refused('UnsafeState', () => gate.list(home));
+}, { skip: windows });
+
 // Every name the kit writes is printable ASCII. Another can be read back as a different one, and what judges it then misses it.
 it('E03: a name below the state root that is not printable ASCII is refused', base => {
   const home = join(base, 'home');

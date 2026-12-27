@@ -51,14 +51,15 @@ const TRUSTED_OWNERS = ['S-1-5-18', 'S-1-5-32-544'];
 // Windows PowerShell, which is part of Windows, is the one reader of a path's owner and access rules as identifiers:
 // `icacls` prints names in the console's code page, where a non-ASCII account reads back as another. Only .NET is
 // called, so no module has to load; the paths arrive on standard input, never on the command line; and the answer is
-// written to the stream itself, so the console's code page is neither used nor changed.
+// written to the stream itself, so the console's code page is neither used nor changed. Every path is read as a
+// folder's: the file form drops the entries a folder only hands down to what is made in it.
 const ACCESS_SCRIPT = [
   "$ErrorActionPreference='Stop'",
   '$in=[System.IO.StreamReader]::new([System.Console]::OpenStandardInput(),[System.Text.Encoding]::UTF8)',
   '$out=[System.IO.StreamWriter]::new([System.Console]::OpenStandardOutput(),[System.Text.UTF8Encoding]::new($false))',
   '$me=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
   '$out.WriteLine($me)',
-  "while($null -ne ($line=$in.ReadLine())){try{$s=[System.IO.File]::GetAccessControl($line,'Access,Owner')" +
+  "while($null -ne ($line=$in.ReadLine())){try{$s=[System.Security.AccessControl.DirectorySecurity]::new($line,'Access,Owner')" +
     ";$r=@($s.GetOwner([System.Security.Principal.SecurityIdentifier]).Value)" +
     ';$d=[System.Security.AccessControl.RawSecurityDescriptor]::new($s.GetSecurityDescriptorBinaryForm(),0)' +
     // No list at all lets everyone in.
