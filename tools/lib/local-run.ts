@@ -363,9 +363,17 @@ export async function settleRun(home: string, record: RunRecord, deps: SettleDep
   if (changed.length) {
     throw new Refusal('StopUnconfirmed', `${found.length ? 'The processes were ended' : 'No process of attempt ' + attempt.Number + ' was found'}, but ${changed[0]} changed while the worktree was watched for ${Math.round(quiet / 1000)} seconds; attempt ${attempt.Number} stays Running and the lane stays closed.`);
   }
-  endAttempt(home, record, attempt, 'Crashed', 'The launcher ended before it recorded how the attempt finished.', refsOf(wt(record)), Date.parse(attempt.StartedAt));
-  dropLane(home, record.Run, attempt.Number, api);
-  saveRun(home, record);
+  // The wait above is long enough for another launcher to settle this attempt and hand the worktree on, so what is
+  // written is the record as it is now, under the lock every transfer holds.
+  underPrepareLock(home, record.Run, api, fresh => {
+    const running = fresh.Attempts.find(a => a.Number === attempt.Number && a.Outcome === 'Running');
+    if (running) {
+      endAttempt(home, fresh, running, 'Crashed', 'The launcher ended before it recorded how the attempt finished.', refsOf(wt(fresh)), Date.parse(running.StartedAt));
+      dropLane(home, fresh.Run, running.Number, api);
+      saveRun(home, fresh);
+    }
+    Object.assign(record, fresh);
+  });
   return record;
 }
 
@@ -379,8 +387,8 @@ function takePrepareLock(home: string, work: string, api: ProcessApi): () => voi
   const mine: PrepareHolder = { Work: work, ...(() => { const s = selfIdentity(api); return { Pid: s.Pid, Started: s.Started }; })() };
   const current = takeLock<PrepareHolder>(file, JSON.stringify(mine), held => isAlive(api.List(), held.Pid, held.Started));
   if (current === null) return () => { removePath(file, { Force: true }); };
-  if (current === 'Raced') throw new Refusal('PrepareBusy', 'Another prepare took the lock while this one was starting.');
-  throw new Refusal('PrepareBusy', `A prepare for '${current.Work}' is running (process ${current.Pid}).`);
+  if (current === 'Raced') throw new Refusal('PrepareBusy', 'Another launcher took prepare.lock while this one was starting.');
+  throw new Refusal('PrepareBusy', `A prepare, removal or run record write for '${current.Work}' is running (process ${current.Pid}).`);
 }
 
 function endPrepareProcesses(record: RunRecord, api: ProcessApi): void {
@@ -457,6 +465,18 @@ export function openTaken(home: string, newRun: string, earlierRun: string): boo
   return true;
 }
 
+/**
+ * Ends a transfer that can no longer happen: the earlier run was accepted before it gave up the worktree, so the new
+ * run, which has nothing, is retired and the earlier one stays the owner.
+ */
+export function retireTaker(home: string, newRun: string, earlierRun: string): boolean {
+  const n = readRun(home, newRun), e = readRun(home, earlierRun);
+  if (!n || !e || n.State !== 'Preparing' || n.Takes !== earlierRun || n.Attempts.length || e.State !== 'Accepted') return false;
+  n.State = 'Superseded'; n.Worktree = null; n.Takes = null;
+  saveRun(home, n);
+  return true;
+}
+
 export type TransferStep = 'Taking' | 'Superseded' | 'Open';
 export interface OpenDeps { Api?: ProcessApi; Runner?: Runner; Again?: boolean; OnStep?: (step: TransferStep) => void }
 
@@ -464,6 +484,7 @@ export interface OpenDeps { Api?: ProcessApi; Runner?: Runner; Again?: boolean; 
 function finishTransfer(home: string, taker: RunRecord, deps: OpenDeps, api: ProcessApi): void {
   const earlier = taker.Takes;
   if (!earlier) return;
+  if (retireTaker(home, taker.Run, earlier)) return;
   if (markSuperseded(home, taker.Run, earlier)) deps.OnStep?.('Superseded');
   const fresh = readRun(home, taker.Run);
   if (fresh && fresh.State === 'Preparing' && fresh.Takes === earlier && readRun(home, earlier)?.State === 'Superseded') {
@@ -503,8 +524,10 @@ export function openRun(home: string, repoRoot: string, request: Request, engine
     if (taking) {
       finishTransfer(home, taking, deps, api);
       const finished = readRun(home, taking.Run) as RunRecord;
-      if (finished.State !== 'Open') throw new Refusal('PrepareBusy', `Run ${taking.Previous ?? taking.Takes} could not be handed over to ${finished.Run}, which is ${finished.State}; the earlier run still owns its worktree.`);
-      return { State: 'Prepared', Run: finished };
+      if (finished.State === 'Open') return { State: 'Prepared', Run: finished };
+      if (finished.State !== 'Superseded') throw new Refusal('PrepareBusy', `Run ${taking.Previous ?? taking.Takes} could not be handed over to ${finished.Run}, which is ${finished.State}; the earlier run still owns its worktree.`);
+      // Retired: the earlier run was accepted meanwhile, so this prepare is decided without the new one.
+      live.splice(live.indexOf(taking), 1);
     }
     const open = live.find(r => r.State === 'Open');
     if (open && (attemptsLeft(open) > 0 || !deps.Again)) {
@@ -584,19 +607,26 @@ const noRunning = (record: RunRecord) => {
   if (running) throw new Refusal('LaneBusy', `Attempt ${running.Number} of run ${record.Run} is still recorded as Running; settle it first.`);
 };
 
+/** Runs `act` on the record as it is under prepare.lock, so no transfer and no other close writes it meanwhile. */
+export function underPrepareLock<T>(home: string, id: string, api: ProcessApi, act: (record: RunRecord) => T): T {
+  const release = takePrepareLock(home, runOf(home, id).Work, api);
+  try { return act(runOf(home, id)); } finally { release(); }
+}
+
 /** The reviewer read the diff the latest attempt ended on. */
-export function reviewRun(home: string, id: string, reviewer: string, snapshot: string, now: () => Date = () => new Date()): RunRecord {
-  const record = runOf(home, id);
-  if (record.State !== 'Open') throw new Refusal('NotOpen', `Run ${id} is ${record.State}, not Open; there is nothing to review.`);
-  noRunning(record);
-  const latest = latestAttempt(record);
-  if (!latest || latest.EndSnapshot === null) throw new Refusal('ReviewStale', `Run ${id} has no finished attempt to review.`);
-  if (snapshot !== latest.EndSnapshot) throw new Refusal('ReviewStale', `Snapshot ${snapshot} is not where attempt ${latest.Number} ended (${latest.EndSnapshot}); read the diff of the latest attempt.`);
-  record.DiffReviewedAt = now().toISOString(); record.ReviewedSnapshot = snapshot;
-  record.Review = null;
-  saveRun(home, record);
-  void reviewer;
-  return record;
+export function reviewRun(home: string, id: string, reviewer: string, snapshot: string, now: () => Date = () => new Date(), api: ProcessApi = systemProcesses): RunRecord {
+  return underPrepareLock(home, id, api, record => {
+    if (record.State !== 'Open') throw new Refusal('NotOpen', `Run ${id} is ${record.State}, not Open; there is nothing to review.`);
+    noRunning(record);
+    const latest = latestAttempt(record);
+    if (!latest || latest.EndSnapshot === null) throw new Refusal('ReviewStale', `Run ${id} has no finished attempt to review.`);
+    if (snapshot !== latest.EndSnapshot) throw new Refusal('ReviewStale', `Snapshot ${snapshot} is not where attempt ${latest.Number} ended (${latest.EndSnapshot}); read the diff of the latest attempt.`);
+    record.DiffReviewedAt = now().toISOString(); record.ReviewedSnapshot = snapshot;
+    record.Review = null;
+    saveRun(home, record);
+    void reviewer;
+    return record;
+  });
 }
 
 /** The engine line for a run: the attempts of the run and of every run it continued. */
@@ -608,39 +638,41 @@ export function engineLineOf(home: string, record: RunRecord): string {
 }
 
 /** Records the result. An accepted run needs the review of exactly the snapshot the last attempt ended on. */
-export function closeRun(home: string, id: string, result: 'accepted' | 'rejected', reviewer: string, findings: string, now: () => Date = () => new Date()): { Run: RunRecord; EngineLine: string } {
-  const record = runOf(home, id);
-  if (record.State !== 'Open') throw new Refusal('NotOpen', `Run ${id} is ${record.State}, not Open; it takes no close.`);
-  noRunning(record);
-  const latest = latestAttempt(record);
-  if (result === 'accepted') {
-    if (!latest || latest.EndSnapshot === null || record.ReviewedSnapshot !== latest.EndSnapshot) {
-      throw new Refusal('ReviewMissing', `Run ${id} has no review of the snapshot attempt ${latest?.Number ?? 0} ended on; read its diff and record it with --reviewed first.`);
+export function closeRun(home: string, id: string, result: 'accepted' | 'rejected', reviewer: string, findings: string, now: () => Date = () => new Date(), api: ProcessApi = systemProcesses): { Run: RunRecord; EngineLine: string } {
+  return underPrepareLock(home, id, api, record => {
+    if (record.State !== 'Open') throw new Refusal('NotOpen', `Run ${id} is ${record.State}, not Open; it takes no close.`);
+    noRunning(record);
+    const latest = latestAttempt(record);
+    if (result === 'accepted') {
+      if (!latest || latest.EndSnapshot === null || record.ReviewedSnapshot !== latest.EndSnapshot) {
+        throw new Refusal('ReviewMissing', `Run ${id} has no review of the snapshot attempt ${latest?.Number ?? 0} ended on; read its diff and record it with --reviewed first.`);
+      }
     }
-  }
-  record.State = result === 'accepted' ? 'Accepted' : 'Rejected';
-  record.Delivery = result === 'accepted' && !record.Trial ? 'Pending' : 'None';
-  record.Review = { Result: result, Reviewer: reviewer, Findings: findings, ClosedAt: now().toISOString() };
-  saveRun(home, record);
-  return { Run: record, EngineLine: engineLineOf(home, record) };
+    record.State = result === 'accepted' ? 'Accepted' : 'Rejected';
+    record.Delivery = result === 'accepted' && !record.Trial ? 'Pending' : 'None';
+    record.Review = { Result: result, Reviewer: reviewer, Findings: findings, ClosedAt: now().toISOString() };
+    saveRun(home, record);
+    return { Run: record, EngineLine: engineLineOf(home, record) };
+  });
 }
 
 /** Records the commit and the pull request an accepted run has, each as soon as it exists. */
-export function recordDelivery(home: string, id: string, commit: string | null, pullRequest: string | null): RunRecord {
-  const record = runOf(home, id);
-  if (record.State !== 'Accepted' || record.Trial) throw new Refusal('NotOpen', `Run ${id} is ${record.Trial ? 'a trial' : record.State}; only an accepted run is delivered.`);
-  if (commit !== null) {
-    const r = gitIn(record.Repository, ['rev-parse', '--verify', '--quiet', `${commit}^{commit}`]);
-    if (r.code !== 0) throw new Refusal('NotOpen', `'${commit}' is not a commit in ${record.Repository}.`);
-    record.Commit = r.stdout.trim();
-  }
-  if (pullRequest !== null) {
-    if (!/^[1-9][0-9]*$/.test(pullRequest)) throw new Refusal('NotOpen', `'${pullRequest}' is not a pull request number.`);
-    record.PullRequest = pullRequest;
-  }
-  record.Delivery = record.Commit && record.PullRequest ? 'Delivered' : 'Pending';
-  saveRun(home, record);
-  return record;
+export function recordDelivery(home: string, id: string, commit: string | null, pullRequest: string | null, api: ProcessApi = systemProcesses): RunRecord {
+  return underPrepareLock(home, id, api, record => {
+    if (record.State !== 'Accepted' || record.Trial) throw new Refusal('NotOpen', `Run ${id} is ${record.Trial ? 'a trial' : record.State}; only an accepted run is delivered.`);
+    if (commit !== null) {
+      const r = gitIn(record.Repository, ['rev-parse', '--verify', '--quiet', `${commit}^{commit}`]);
+      if (r.code !== 0) throw new Refusal('NotOpen', `'${commit}' is not a commit in ${record.Repository}.`);
+      record.Commit = r.stdout.trim();
+    }
+    if (pullRequest !== null) {
+      if (!/^[1-9][0-9]*$/.test(pullRequest)) throw new Refusal('NotOpen', `'${pullRequest}' is not a pull request number.`);
+      record.PullRequest = pullRequest;
+    }
+    record.Delivery = record.Commit && record.PullRequest ? 'Delivered' : 'Pending';
+    saveRun(home, record);
+    return record;
+  });
 }
 
 /** Whether the session may run what is in the worktree: nothing was written yet, or the reviewer read exactly this diff. */

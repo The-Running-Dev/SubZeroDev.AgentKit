@@ -12,7 +12,7 @@ import {
 import type { Claude, Proof } from './lib/local-launch.ts';
 import {
   attemptsLeft, endAttempt, gitIn, headOf, isAlive, logFile, openRun, readRun, refsOf, runFolderOf, saveRun, selfIdentity,
-  ignoredFiles, settleRun, sha256, snapshotFiles, snapshotHash, systemProcesses, takeLane, token, tokenCarriers, updateLane, writeStartFiles,
+  ignoredFiles, settleRun, sha256, snapshotFiles, snapshotHash, systemProcesses, takeLane, token, tokenCarriers, underPrepareLock, updateLane, writeStartFiles,
   releaseLane, wt, closeRun, recordDelivery, removeRun, reviewRun, showRun, engineLineOf, listRuns, sameRepository,
 } from './lib/local-run.ts';
 import type { Attempt, Outcome, ProcessApi, Request, RunRecord } from './lib/local-run.ts';
@@ -121,6 +121,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
   if (findings !== null && !findings.trim()) throw new Refusal('NotOpen', 'The findings file is empty; give the criteria the earlier attempt failed.');
   if (record.Attempts.some(a => a.Outcome === 'Running')) {
     await settleRun(home, record, { Api: api, QuietMs: deps.QuietMs, Sleep: deps.Sleep });
+    if (record.State !== 'Open') throw new Refusal('NotOpen', `Run ${runId} is ${record.State}, not Open; it takes no attempt.`);
   }
   if (attemptsLeft(record) === 0) throw new Refusal('AttemptsSpent', `Run ${runId} has used its ${record.Trial ? 'one attempt' : 'two attempts'}.`);
 
@@ -179,7 +180,13 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
   record.Variables = Object.keys(plan.Env);
   record.Attempts.push(entry);
   writeStartFiles(home, record, number, { ...startFiles, ...ignoredFiles(wt(record)) });
-  saveRun(home, record);
+  // A close written since the record was read above must not be overwritten with this one.
+  try {
+    underPrepareLock(home, runId, api, now => {
+      if (now.State !== 'Open' || now.Attempts.length !== number - 1) throw new Refusal('LaneBusy', `Run ${runId} changed while this attempt was starting; read it again.`);
+      saveRun(home, record);
+    });
+  } catch (error) { releaseLane(home, holder); throw error; }
 
   const finish = (outcome: Outcome, detail: string) => {
     endAttempt(home, record, entry, outcome, scrub(detail, key), refsBefore, startedMs);
@@ -276,18 +283,18 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
 
 // ---- The other modes ----------------------------------------------------------------------------
 export function reviewed(deps: Deps, runId: string, reviewer: string, snapshot: string) {
-  const record = reviewRun(deps.Home, runId, reviewer, snapshot);
+  const record = reviewRun(deps.Home, runId, reviewer, snapshot, undefined, deps.Api);
   return { State: 'Reviewed', Run: record.Run, ReviewedSnapshot: record.ReviewedSnapshot };
 }
 export async function close(deps: Deps, runId: string, result: 'accepted' | 'rejected', reviewer: string, findingsFile: string | null) {
   const record = readRun(deps.Home, runId);
   if (record?.Attempts.some(a => a.Outcome === 'Running')) await settleRun(deps.Home, record, { Api: deps.Api, QuietMs: deps.QuietMs, Sleep: deps.Sleep });
   const findings = findingsFile === null ? '' : readFileSync(findingsFile, 'utf8');
-  const closed = closeRun(deps.Home, runId, result, reviewer, findings);
+  const closed = closeRun(deps.Home, runId, result, reviewer, findings, undefined, deps.Api);
   return { State: 'Closed', Run: closed.Run.Run, Result: result, Delivery: closed.Run.Delivery, EngineLine: closed.EngineLine };
 }
 export function delivered(deps: Deps, runId: string, commit: string | null, pullRequest: string | null) {
-  const record = recordDelivery(deps.Home, runId, commit, pullRequest);
+  const record = recordDelivery(deps.Home, runId, commit, pullRequest, deps.Api);
   return { State: record.Delivery, Run: record.Run, Commit: record.Commit, PullRequest: record.PullRequest };
 }
 export function show(deps: Deps, runId: string) {
