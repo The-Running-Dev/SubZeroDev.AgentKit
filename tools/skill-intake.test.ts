@@ -1020,6 +1020,24 @@ it('E03: on Windows the access list of every state path is read, whatever its na
   refused('UnsafeState', () => gate.list(home));
 }, { skip: windows });
 
+// A printed name is in the console's code page, so a non-ASCII account read back as another and matched no one.
+it('E03: on Windows the operator is known by identifier, not by the name USERNAME holds', base => {
+  const home = join(base, 'home');
+  gate.stage(home, ID, source(base));
+  const was = process.env.USERNAME;
+  process.env.USERNAME = 'né';
+  try { gate.list(home); } finally { process.env.USERNAME = was; }
+}, { skip: windows });
+
+it('E03: on Windows the folder above the state may be read by another account, and not changed', base => {
+  const home = join(base, 'home');
+  gate.stage(home, ID, source(base));
+  const parent = dirname(gate.stateRoot(home));
+  const grant = (rights: string) => assert.equal(spawnSync('icacls', [parent, '/grant:r', `*S-1-1-0:${rights}`]).status, 0);
+  for (const rights of ['(RX)', '(OI)(CI)(IO)(F)', '(OI)(CI)(GR,GE)']) { grant(rights); gate.list(home); }
+  for (const rights of ['(WD)', '(AD)', '(DC)', '(M)']) { grant(rights); refused('UnsafeState', () => gate.list(home)); }
+}, { skip: windows });
+
 // Every name the kit writes is printable ASCII. Another can be read back as a different one, and what judges it then misses it.
 it('E03: a name below the state root that is not printable ASCII is refused', base => {
   const home = join(base, 'home');
