@@ -81,8 +81,10 @@ function lineOf(starts: number[], index: number): number {
 const ACQUIRES = new Set(['DownloadExecute', 'InstallDependency']);
 const REQUIRED = /\b(prerequisites?|requirements?|require[sd]?|must|need(?:s|ed)? to|depend(?:s|ency|encies)|set[- ]?up|installation|before (using|you (use|run|start|begin))|first[- ]run)\b|\b(run|install)\b[^.\n]{0,80}\bfirst\b/i;
 // A heading that opens a section about what the skill needs; everything under it inherits that.
-const REQUIRED_HEADING = /\b(prerequisites?|requirements?|require[sd]?|need(?:s|ed)? to|must(?!\s+(?:not|never)\b)|dependenc(?:y|ies)|set[- ]?up|install(?:ing|ation)?|before (using|you (use|run|start|begin))|first[- ]run)\b/i;
+const REQUIRED_HEADING = /\b(prerequisites?|requirements?|require[sd]?|(?<!(?:\bnot|\bnever|\bno|n't|n’t)[ \t])need(?:s|ed)? to|must(?!\s+(?:not|never)\b)|dependenc(?:y|ies)|set[- ]?up|install(?:ing|ation)?|before (using|you (use|run|start|begin))|first[- ]run)\b/i;
 // A sentence presenting a command as an example, a warning against it, or optional. It says nothing about the next sentence.
+// "No need to ask, just do this": a heading that goes on after the negation may still state a need.
+const needsHeading = (line: string) => REQUIRED_HEADING.test(line) || (/\bneed(?:s|ed)? to\b/i.test(line) && /[,:;.!?(\u2013\u2014]|[ \t]-[ \t]/.test(line));
 const EXAMPLE = /\b(for example|for instance|examples?|illustrat\w*)\b|\be\.g\.|\b(never|do not|don't|avoid)\s+(?:\w+\s+)?(run(ning)?|execut(e|ing)|us(e|ing)|typ(e|ing)|install(ing)?|pip(e|ing)|do(ing)?|this|these|the following)\b|^\W*(optional(ly)?|not required)\b|\b(this|that|it|step|command|following|below)\b[^.\n]{0,30}\b(optional|not required)\b|\b(optional(ly)?|not required)\b[^.\n]{0,30}:$/i;
 const EXAMPLE_HEADING = /\b(examples?|illustrations?|optional|anti-?patterns?)\b/i;
 // A requirement stated outright, with no command: something must be installed or on the PATH.
@@ -90,6 +92,51 @@ const PREREQUISITES = [
   /\b(requires|require|must have|must install|you need to install|you need to have)\b[^.\n]{0,60}?\b(installed|on (the |your )?PATH)\b/gi,
   /\b(must|needs? to|has to|have to|should)\s+(?:\w+\s+)?be\s+(installed|(available )?on (the |your )?PATH)\b/gi,
 ];
+// "If ffmpeg has to be installed, tell the user" and "check whether it needs to be installed" state no requirement. Only a
+// one-name subject straight before the verb counts, and only where the sentence goes on to report or check it.
+const SUBJECT = String.raw`[ \t]+(?:(?:the|a|an|this|that)[ \t]+)?\x60?[\w@./+-]+\x60?(?:[ \t]+(?:tool|package|library|binary|command|CLI))?[ \t]+$`;
+const IF_CLAUSE = new RegExp(String.raw`[\n\r.!?;:][ \t]*(?:(?:[-*+>]|\d+[.)])[ \t]+)?if${SUBJECT}`, 'i');
+const WHETHER_CLAUSE = new RegExp(String.raw`\b(?:check|see|ask|determine|find out|confirm|verify|decide|detect|test)(?:s|ed|ing)?[ \t]+whether${SUBJECT}`, 'i');
+const REPORTS = /^[ \t]*,[ \t]*(?:then[ \t]+)?(?:tell|say|ask|report|let|warn|stop|show|note|inform|explain)\b/i;
+function asks(text: string, index: number, said: string): boolean {
+  // A window that does not reach the start of the text must not read its own edge as the start of a sentence.
+  const before = (index > 120 ? ' ' : '\n') + text.slice(Math.max(0, index - 120), index);
+  const after = text.slice(index + said.length, index + said.length + 24);
+  return (IF_CLAUSE.test(before) && REPORTS.test(after)) || (WHETHER_CLAUSE.test(before) && /^[ \t]*(?:[,.;?\n\r]|$)/.test(after));
+}
+// "go get approval" is English. It is read on one line of the text as written, so the next line of a block or a later
+// paragraph says nothing about a command, and after "run" or "execute" the command is meant. Neither side is read through
+// a window of fixed width: spacing would cut a package name down to "the" or "a", or push "run" out of sight.
+const GO_ENGLISH = /[ \t]+(?:the|a|an|your|their|his|her|our|my|some|this|that|these|those|approval|permission|consent|confirmation|help)(?![\w/@=-]|\.\w)/iy;
+function english(text: string, index: number, said: string): boolean {
+  if (!/^go\s+get$/i.test(said)) return false;
+  GO_ENGLISH.lastIndex = index + said.length;
+  if (!GO_ENGLISH.test(text)) return false;
+  let i = text[index - 1] === '`' ? index - 1 : index;
+  while (text[i - 1] === ' ' || text[i - 1] === '\t') i--;
+  return !/\b(?:run|execute)$/i.test(text.slice(Math.max(0, i - 8), i));
+}
+// A wrapped "install" carries on its sentence only after a word that takes it, as in "the script will". Not after "you",
+// and not off a heading. The line above is walked in the text itself, so no spacing cuts "Scan" down to "can".
+const CARRIES = /^(?:will|would|can|could|may|might|shall)$/;
+function carries(text: string, index: number): boolean {
+  let i = index - 1;
+  const back = (over: RegExp) => { while (i >= 0 && over.test(text[i])) i--; };
+  back(/[ \t]/);
+  // A U+FEFF mid-line also opens a line for the pattern, but ends none: nothing wraps here, and the line is not walked.
+  if (text[i] !== '\n' && text[i] !== '\r') return false;
+  i -= text[i] === '\n' && text[i - 1] === '\r' ? 2 : 1;
+  back(/[ \t]/);
+  const end = i + 1;
+  back(/\w/);
+  const word = i + 1;
+  if (!CARRIES.test(text.slice(word, end))) return false;
+  back(/[ \t\r\n]/);
+  if (/\b[Yy]ou$/.test(text.slice(Math.max(0, i - 3), i + 1))) return false;
+  i = word - 1;
+  back(/[^\r\n]/);
+  return !/^\ufeff? {0,3}#{1,6}[ \t]/.test(text.slice(i + 1, i + 13));
+}
 // "Install X first", kept only where it opens an instruction. The lookahead leaves a later "install" to be matched too.
 const INSTALL_FIRST = /\binstall(?=([ \t]+[\w`@./+-]+(?:[ \t]+[\w`@./+-]+){0,3}[ \t]+(?:first\b|before (?:using|running) (?:this|the) skill\b)))/gi;
 // Said of one named thing on its own line, which only a section about needs makes a dependency.
@@ -129,7 +176,7 @@ function contexts(text: string): Context[] {
     else if (heading) {
       close();
       while (headings.length && headings.at(-1)!.level >= heading[1].length) headings.pop();
-      headings.push({ level: heading[1].length, needs: REQUIRED_HEADING.test(line) });
+      headings.push({ level: heading[1].length, needs: needsHeading(line) });
       example = EXAMPLE_HEADING.test(line);
       previous = nothing;
       const section = headings.some(h => h.needs);
@@ -156,7 +203,8 @@ function requirement(text: string, starts: number[]) {
     if (example === undefined) judged.set(sentence, example = EXAMPLE.test(text.slice(ends[sentence], ends[sentence + 1]).trim()));
     return !example;
   };
-  return { needed, section: (index: number) => context[lineOf(starts, index) - 1].section };
+  const at = (index: number) => context[lineOf(starts, index) - 1];
+  return { needed, section: (index: number) => at(index).section, fenced: (index: number) => at(index).fenced };
 }
 const excerpt = (text: string) => text.length > 120 ? `${text.slice(0, 117)}...` : text;
 export function inspectSnapshot(input: InspectionInput): Report {
@@ -239,27 +287,30 @@ export function inspectSnapshot(input: InspectionInput): Report {
       return line === '' || line === '\r' || /^[ \t]*(```|~~~)/.test(line) ? end : ' '.repeat(end.length);
     });
     const blank = (i: number) => text[i] === ' ' || text[i] === '\t';
-    // At the start of a line or list item, after a stop, or after "you must". Each run of space is walked by one match only.
+    // At the start of a line or list item, after a stop, or after "you must". A lone CR ends a line too, though
+    // `starts` does not count it. Each run of space is walked by one match only.
     const opens = (index: number) => {
       const start = starts[lineOf(starts, index) - 1];
       let i = index - 1;
       while (i >= start && blank(i)) i--;
-      if (i < start || text[i] === '\ufeff') return true;
-      if (i < index - 1 && '-*+'.includes(text[i])) {
+      if (i < start || text[i] === '\ufeff' || text[i] === '\r') {
+        if (text[index] !== 'i' || fenced(index) || !carries(text, index)) return true;
+      } else if (i < index - 1 && '-*+'.includes(text[i])) {
         let before = i - 1;
         while (before >= start && blank(before)) before--;
-        if (before < start) return true;
+        if (before < start || text[before] === '\r') return true;
       }
       i = index - 1;
       while (i >= 0 && /\s/.test(flowed[i])) i--;
       return i < index - 1 && ('.:;!?'.includes(flowed[i] ?? ' ') || /\byou (?:must|should|need to)$/i.test(flowed.slice(Math.max(0, i - 20), i + 1)));
     };
-    const { needed, section } = requirement(text, starts);
+    const { needed, section, fenced } = requirement(text, starts);
     const acquired = new Set<number>(), times = new Map<string, number>();
     // The same instruction twice on one line is two items, so a diff sees the second.
     const instance = (what: string) => { const n = (times.get(what) ?? 0) + 1; times.set(what, n); return n === 1 ? what : `${what} (again, ${n})`; };
     for (const indicator of INDICATORS) {
       for (const match of flowed.matchAll(indicator.pattern)) {
+        if (english(text, match.index, match[0])) continue;
         const line = lineOf(starts, match.index);
         if (indicator.capability) infer(indicator.capability, path, line);
         if (!ACQUIRES.has(indicator.code)) add(indicator.code, indicator.severity, 'inferred', path, line, indicator.message, match[0]);
@@ -271,7 +322,8 @@ export function inspectSnapshot(input: InspectionInput): Report {
         }
       }
     }
-    const stated = [...PREREQUISITES.flatMap(pattern => [...flowed.matchAll(pattern)]).map(match => [match.index, match[0]] as const),
+    const [outright, passive] = PREREQUISITES.map(pattern => [...flowed.matchAll(pattern)]);
+    const stated = [...[...outright, ...passive.filter(match => !asks(flowed, match.index, match[0]))].map(match => [match.index, match[0]] as const),
       ...[...flowed.matchAll(INSTALL_FIRST)].filter(match => opens(match.index)).map(match => [match.index, match[0] + match[1]] as const),
       ...[...text.matchAll(NAMED_REQUIRED)].filter(match => section(match.index)).map(match => [match.index, match[0]] as const)];
     for (const [index, said] of stated) {
