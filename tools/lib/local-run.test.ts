@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -101,9 +102,10 @@ test('a take of prepare.lock removes the day-old lock files a killed process lef
   saveRun(home, { Run: 'run-1', Work: 'w1' } as RunRecord);
   const old = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
   const left = ['lock.7.0a1b2c3d.tmp', 'lock.7.tmp', 'lock.0123456789abcdef.claim', 'prepare.lock.0123456789abcdef.claim.fedcba9876543210.claim'];
-  const kept = ['lock', 'notes.tmp'];
+  const live = `lock.${createHash('sha256').update('{}').digest('hex').slice(0, 16)}.claim`;
+  const kept = ['lock', 'notes.tmp', live];
   for (const name of [...left, ...kept]) { writeFileSync(join(runsDir(home), name), '{}'); utimesSync(join(runsDir(home), name), old, old); }
   writeFileSync(join(runsDir(home), 'lock.8.tmp'), '{}');
   underPrepareLock(home, 'run-1', { List: () => [], Kill: () => undefined }, () => undefined);
-  assert.deepEqual(readdirSync(runsDir(home)).sort(), ['lock', 'lock.8.tmp', 'notes.tmp', 'run-1']);
+  assert.deepEqual(readdirSync(runsDir(home)).sort(), ['lock', live, 'lock.8.tmp', 'notes.tmp', 'run-1']);
 });
