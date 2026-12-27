@@ -105,14 +105,36 @@ function asks(text: string, index: number, said: string): boolean {
   return (IF_CLAUSE.test(before) && REPORTS.test(after)) || (WHETHER_CLAUSE.test(before) && /^[ \t]*(?:[,.;?\n\r]|$)/.test(after));
 }
 // "go get approval" is English. It is read on one line of the text as written, so the next line of a block or a later
-// paragraph says nothing about a command, and after "run" or "execute" the command is meant.
-const GO_ENGLISH = /^[ \t]+(?:the|a|an|your|their|his|her|our|my|some|this|that|these|those|approval|permission|consent|confirmation|help)(?![\w/@=-]|\.\w)/i;
+// paragraph says nothing about a command, and after "run" or "execute" the command is meant. Neither side is read through
+// a window of fixed width: spacing would cut a package name down to "the" or "a", or push "run" out of sight.
+const GO_ENGLISH = /[ \t]+(?:the|a|an|your|their|his|her|our|my|some|this|that|these|those|approval|permission|consent|confirmation|help)(?![\w/@=-]|\.\w)/iy;
 function english(text: string, index: number, said: string): boolean {
-  return /^go\s+get$/i.test(said) && GO_ENGLISH.test(text.slice(index + said.length, index + said.length + 40))
-    && !/\b(?:run|execute)[ \t]+`?$/i.test(text.slice(Math.max(0, index - 12), index));
+  if (!/^go\s+get$/i.test(said)) return false;
+  GO_ENGLISH.lastIndex = index + said.length;
+  if (!GO_ENGLISH.test(text)) return false;
+  let i = text[index - 1] === '`' ? index - 1 : index;
+  while (text[i - 1] === ' ' || text[i - 1] === '\t') i--;
+  return !/\b(?:run|execute)$/i.test(text.slice(Math.max(0, i - 8), i));
 }
-// A wrapped "install" carries on its sentence only after a word that takes it, as in "the script will". Not after "you".
-const CARRIES = /(?<!\b[Yy]ou[ \t\r\n]{1,3})\b(?:will|would|can|could|may|might|shall)[ \t]*(?:\r\n|\r|\n)[ \t]*$/;
+// A wrapped "install" carries on its sentence only after a word that takes it, as in "the script will". Not after "you",
+// and not off a heading. The line above is walked in the text itself, so no spacing cuts "Scan" down to "can".
+const CARRIES = /^(?:will|would|can|could|may|might|shall)$/;
+function carries(text: string, index: number): boolean {
+  let i = index - 1;
+  const back = (over: RegExp) => { while (i >= 0 && over.test(text[i])) i--; };
+  back(/[ \t]/);
+  i -= text[i] === '\n' && text[i - 1] === '\r' ? 2 : 1;
+  back(/[ \t]/);
+  const end = i + 1;
+  back(/\w/);
+  const word = i + 1;
+  if (!CARRIES.test(text.slice(word, end))) return false;
+  back(/[ \t\r\n]/);
+  if (/\b[Yy]ou$/.test(text.slice(Math.max(0, i - 3), i + 1))) return false;
+  i = word - 1;
+  back(/[^\r\n]/);
+  return !/^\ufeff? {0,3}#{1,6}[ \t]/.test(text.slice(i + 1, i + 13));
+}
 // "Install X first", kept only where it opens an instruction. The lookahead leaves a later "install" to be matched too.
 const INSTALL_FIRST = /\binstall(?=([ \t]+[\w`@./+-]+(?:[ \t]+[\w`@./+-]+){0,3}[ \t]+(?:first\b|before (?:using|running) (?:this|the) skill\b)))/gi;
 // Said of one named thing on its own line, which only a section about needs makes a dependency.
@@ -270,7 +292,7 @@ export function inspectSnapshot(input: InspectionInput): Report {
       let i = index - 1;
       while (i >= start && blank(i)) i--;
       if (i < start || text[i] === '\ufeff' || text[i] === '\r') {
-        if (text[index] !== 'i' || fenced(index) || !CARRIES.test(text.slice(Math.max(0, index - 40), index))) return true;
+        if (text[index] !== 'i' || fenced(index) || !carries(text, index)) return true;
       } else if (i < index - 1 && '-*+'.includes(text[i])) {
         let before = i - 1;
         while (before >= start && blank(before)) before--;
