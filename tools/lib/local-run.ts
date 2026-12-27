@@ -1,9 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { run } from './process.ts';
-import { removePath, renamePath } from './held-files.ts';
+import { removePath, renamePath, retryHeld } from './held-files.ts';
 import type { Runner } from './process.ts';
 import { createGh } from './github.ts';
 import { Refusal } from './local-launch.ts';
@@ -106,6 +106,45 @@ export function withDescendants(procs: Proc[], roots: Proc[]): Proc[] {
   return [...seen.values()];
 }
 
+// ---- Lock files -------------------------------------------------------------------------------
+/** Writes beside `file` and moves over it, so a reader sees the old bytes or the new ones, never a part. */
+function replaceFile(file: string, text: string): void {
+  const temp = `${file}.${process.pid}.tmp`;
+  writeFileSync(temp, text);
+  renamePath(temp, file);
+}
+/** `file` appears already holding `text`. False when a file is there. */
+function publishLock(file: string, text: string): boolean {
+  const temp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  writeFileSync(temp, text);
+  try { retryHeld(() => linkSync(temp, file)); return true; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false; throw error; }
+  finally { removePath(temp, { Force: true }); }
+}
+/**
+ * Null when `file` now holds `mine`; the holder when it is there; 'Raced' when another caller got in first.
+ * A lock whose holder is gone, or that cannot be read, is replaced by one caller only: the one that holds the
+ * claim on those exact bytes. The claim is a lock of this kind, so one left by a dead caller is taken over too.
+ */
+function takeLock<H>(file: string, mine: string, alive: (holder: H) => boolean): H | 'Raced' | null {
+  for (let tries = 0; tries < 3; tries++) {
+    if (publishLock(file, mine)) return null;
+    let current: string;
+    try { current = readFileSync(file, 'utf8'); } catch { continue; }
+    let holder: H | null = null;
+    try { holder = JSON.parse(current) as H; } catch { /* unreadable: stale */ }
+    if (holder && alive(holder)) return holder;
+    const claim = `${file}.${sha(current).slice(0, 16)}.claim`;
+    if (takeLock(claim, mine, alive) !== null) return 'Raced';
+    try {
+      let now: string | null = null;
+      try { now = readFileSync(file, 'utf8'); } catch { /* released meanwhile: the next try publishes */ }
+      if (now === current) { replaceFile(file, mine); return null; }
+    } finally { removePath(claim, { Force: true }); }
+  }
+  return 'Raced';
+}
+
 // ---- The lane ---------------------------------------------------------------------------------
 export interface LaneHolder { Run: string; Attempt: number; LauncherPid: number; LauncherStarted: string; ChildPid: number | null; ChildStarted: string | null }
 const laneFile = (home: string) => join(runsDir(home), 'lock');
@@ -114,24 +153,18 @@ export const readLane = (home: string): LaneHolder | null => { try { return JSON
 /** Throws LaneBusy while the holder's launcher or child is there. A lock whose processes are gone is taken over. */
 export function takeLane(home: string, holder: LaneHolder, api: ProcessApi = systemProcesses): () => void {
   mkdirSync(runsDir(home), { recursive: true });
-  const file = laneFile(home);
-  for (let tries = 0; tries < 3; tries++) {
-    try { writeFileSync(file, `${JSON.stringify(holder)}\n`, { flag: 'wx' }); return () => releaseLane(home, holder); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
-    const current = readLane(home);
-    if (current) {
-      const procs = api.List();
-      if (isAlive(procs, current.LauncherPid, current.LauncherStarted) || isAlive(procs, current.ChildPid, current.ChildStarted)) {
-        throw new Refusal('LaneBusy', `Attempt ${current.Attempt} of run ${current.Run} holds the lane (launcher ${current.LauncherPid}${current.ChildPid ? `, child ${current.ChildPid}` : ''}).`);
-      }
-    }
-    removePath(file, { Force: true });
-  }
-  throw new Refusal('LaneBusy', 'The lane was taken by another attempt while this one was starting.');
+  // A claim on a stale lock is held by the launcher that wrote it, so the same test covers it.
+  const current = takeLock<LaneHolder>(laneFile(home), `${JSON.stringify(holder)}\n`, held => {
+    const procs = api.List();
+    return isAlive(procs, held.LauncherPid, held.LauncherStarted) || isAlive(procs, held.ChildPid, held.ChildStarted);
+  });
+  if (current === null) return () => releaseLane(home, holder);
+  if (current === 'Raced') throw new Refusal('LaneBusy', 'The lane was taken by another attempt while this one was starting.');
+  throw new Refusal('LaneBusy', `Attempt ${current.Attempt} of run ${current.Run} holds the lane (launcher ${current.LauncherPid}${current.ChildPid ? `, child ${current.ChildPid}` : ''}).`);
 }
 export function updateLane(home: string, patch: Partial<LaneHolder>): void {
   const current = readLane(home);
-  if (current) writeFileSync(laneFile(home), `${JSON.stringify({ ...current, ...patch })}\n`);
+  if (current) replaceFile(laneFile(home), `${JSON.stringify({ ...current, ...patch })}\n`);
 }
 export function releaseLane(home: string, holder: LaneHolder): void {
   const current = readLane(home);
@@ -325,17 +358,10 @@ function takePrepareLock(home: string, work: string, api: ProcessApi): () => voi
   mkdirSync(runsDir(home), { recursive: true });
   const file = prepareLockFile(home);
   const mine: PrepareHolder = { Work: work, ...(() => { const s = selfIdentity(api); return { Pid: s.Pid, Started: s.Started }; })() };
-  for (let tries = 0; tries < 3; tries++) {
-    try { writeFileSync(file, JSON.stringify(mine), { flag: 'wx' }); return () => { removePath(file, { Force: true }); }; }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
-    let current: PrepareHolder | null = null;
-    try { current = JSON.parse(readFileSync(file, 'utf8')) as PrepareHolder; } catch { /* unreadable: stale */ }
-    if (current && isAlive(api.List(), current.Pid, current.Started)) {
-      throw new Refusal('PrepareBusy', `A prepare for '${current.Work}' is running (process ${current.Pid}).`);
-    }
-    removePath(file, { Force: true });
-  }
-  throw new Refusal('PrepareBusy', 'Another prepare took the lock while this one was starting.');
+  const current = takeLock<PrepareHolder>(file, JSON.stringify(mine), held => isAlive(api.List(), held.Pid, held.Started));
+  if (current === null) return () => { removePath(file, { Force: true }); };
+  if (current === 'Raced') throw new Refusal('PrepareBusy', 'Another prepare took the lock while this one was starting.');
+  throw new Refusal('PrepareBusy', `A prepare for '${current.Work}' is running (process ${current.Pid}).`);
 }
 
 function endPrepareProcesses(record: RunRecord, api: ProcessApi): void {

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { attempt, close, prepare, prepareSettled, remove, show } from './invoke-local-implementer.ts';
@@ -529,6 +529,58 @@ test('S62.5 a lock whose launcher and child are gone is taken over; one whose la
     const alive = procsOf([{ Pid: 4_000_001, Ppid: 1, Started: 'long ago', Command: 'client' }]);
     assert.throws(() => takeLane(r.Home, mine, alive), (e: unknown) => e instanceof Refusal && e.Code === 'LaneBusy');
     assert.equal(readLane(r.Home)?.Run, 'a');
+  } finally { await r.Done(); }
+});
+
+const laneOf = (Run: string, LauncherPid: number) => ({ Run, Attempt: 1, LauncherPid, LauncherStarted: Run, ChildPid: null, ChildStarted: null });
+const liveProc = (Pid: number, Started: string): Proc => ({ Pid, Ppid: 1, Started, Command: 'launcher' });
+/** Every process is gone, except that `during` runs inside the listing numbered `at`, before it answers. */
+const interrupted = (at: number, during: () => void, after: Proc[]): ProcessApi => {
+  let calls = 0;
+  return { List: () => { calls++; if (calls === at) { during(); return []; } return calls > at ? after : []; }, Kill: () => {} };
+};
+
+test('S62.5 two callers that both see a stale lane cannot both take it', async () => {
+  const r = await rig();
+  try {
+    mkdirSync(runsOf(r), { recursive: true });
+    writeFileSync(join(runsOf(r), 'lock'), JSON.stringify(laneOf('dead', 4_000_000)));
+    const b = [liveProc(222, 'b')];
+    const a = interrupted(1, () => { takeLane(r.Home, laneOf('b', 222), procsOf(b)); }, b);
+    assert.throws(() => takeLane(r.Home, laneOf('a', 111), a), (e: unknown) => e instanceof Refusal && e.Code === 'LaneBusy');
+    assert.equal(readLane(r.Home)?.Run, 'b');
+  } finally { await r.Done(); }
+});
+
+test('S62.5 a claim left by a dead caller does not keep the lane; one a live caller holds does', async () => {
+  const r = await rig();
+  try {
+    mkdirSync(runsOf(r), { recursive: true });
+    const lock = join(runsOf(r), 'lock');
+    const stale = JSON.stringify(laneOf('dead', 4_000_000));
+    const claim = `${lock}.${sha256(stale).slice(0, 16)}.claim`;
+    writeFileSync(lock, stale);
+    writeFileSync(claim, JSON.stringify(laneOf('claimant', 222)));
+    assert.throws(() => takeLane(r.Home, laneOf('a', 111), procsOf([liveProc(222, 'claimant')])), (e: unknown) => e instanceof Refusal && e.Code === 'LaneBusy');
+    assert.equal(readFileSync(lock, 'utf8'), stale);
+    const release = takeLane(r.Home, laneOf('a', 111), procsOf([]));
+    assert.equal(readLane(r.Home)?.Run, 'a');
+    release();
+    assert.deepEqual(readdirSync(runsOf(r)).filter(f => f.startsWith('lock')), []);
+  } finally { await r.Done(); }
+});
+
+test('S62.2 a prepare that read a stale prepare.lock does not remove the one another prepare has written since', async () => {
+  const r = await rig();
+  try {
+    mkdirSync(runsOf(r), { recursive: true });
+    const lock = join(runsOf(r), 'prepare.lock');
+    writeFileSync(lock, JSON.stringify({ Work: 'dead', Pid: 4_000_000, Started: 'long ago' }));
+    const other = JSON.stringify({ Work: 'other', Pid: 222, Started: 'b' });
+    // The first listing is this process asking who it is; the second is its look at the stale holder.
+    const api = interrupted(2, () => writeFileSync(lock, other), [liveProc(222, 'b')]);
+    await refused(() => openRun(r.Home, r.Repo, r.Request, engineOf(r), false, { Api: api }), 'PrepareBusy');
+    assert.equal(readFileSync(lock, 'utf8'), other);
   } finally { await r.Done(); }
 });
 
