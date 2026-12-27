@@ -144,7 +144,7 @@ const DRAIN_MS = 2_000;
 function finishedBefore(path: string): string {
   const names = existsSync(path) ? readFileSync(path, 'utf8').split('\n').slice(0, -1) : [];
   return names.length === 0 ? '\nNo test finished before the time limit.\n'
-    : `\nTests finished before the time limit: ${names.length}. The last was ${names[names.length - 1]}.\n`;
+    : `\nTests finished before the time limit: ${names.length}. The last was ${names[names.length - 1]}; its t.after cleanup may still have been running.\n`;
 }
 
 export function runFile(path: string, name: string, eventsDir: string, index: number, timeoutMs: number, timers: RunTimers = {}): Promise<FileRun> {

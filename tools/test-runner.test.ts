@@ -208,7 +208,7 @@ test('stuck', () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
   });
   const result = runner(root, [], 5_000);
   assert.equal(result.code, 1, result.stdout + result.stderr);
-  assert.match(result.stdout + result.stderr, /Tests finished before the time limit: 2\. The last was "second"\./);
+  assert.match(result.stdout + result.stderr, /Tests finished before the time limit: 2\. The last was "second"; its t\.after cleanup may still have been running\./);
 });
 
 // A timer the test fires by hand. `armed` settles when the runner arms it; `fire` runs the callback
