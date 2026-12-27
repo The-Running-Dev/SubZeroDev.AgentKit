@@ -45,17 +45,22 @@ const occupied = (path: string): never => {
 const HARMLESS = new Set(['R', 'RX', 'RD', 'RA', 'REA', 'X', 'S', 'RC', 'GR', 'GE', 'AS', 'I', 'OI', 'CI', 'IO', 'NP']);
 
 /**
- * The accounts beyond the operator, SYSTEM and Administrators that an `icacls` listing lets in. It runs in the folder, so
- * each block starts with a relative path holding no space. `writersOnly` ignores what cannot change the folder itself.
+ * The accounts beyond the operator, SYSTEM and Administrators that an `icacls` listing lets in. It runs in the folder;
+ * `writersOnly` lists that folder alone, and ignores what cannot change it. Without it the whole tree is listed.
  */
 function strangers(directory: string, writersOnly: boolean): string[] {
-  const listing = run('icacls', writersOnly ? ['.'] : ['.', '/T', '/C'], { cwd: directory });
+  // The tree is named in the `\\?\` form, or `icacls` passes over a name ending in a dot or space and still exits 0.
+  const shown = writersOnly ? '.' : toNamespacedPath(directory);
+  const listing = run('icacls', writersOnly ? [shown] : [shown, '/T', '/C'], { cwd: directory });
   if (listing.code !== 0 || !listing.stdout.trim()) exposed(`Could not read who can reach ${directory}; it is treated as unsafe.`);
   const found = new Set<string>(), user = currentAccount();
+  // Each block starts with the path as it was named; the console's code page garbles what is not ASCII in it.
+  const named = new RegExp(`^${shown.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[^ -~]+/g, '.+?')}`);
   for (const block of listing.stdout.split(/\r?\n[ \t]*\r?\n/)) {
     // Continuation lines are indented to where the first line's path ends, which holds for a path with spaces too.
-    const indent = /\n( +)/.exec(block)?.[1].length;
-    for (const [, principal, rights] of (indent ? block.slice(indent) : block.replace(/^\S+ /, '')).matchAll(/(?:^|\s)([^\s:()][^:\r\n]*?):((?:\([^)]*\))+)/g)) {
+    const indent = /\n( +)/.exec(block)?.[1].length, rest = block.replace(named, '');
+    const rules = indent ? rest.slice(Math.max(0, indent - shown.length)) : rest.replace(/^\S* /, '');
+    for (const [, principal, rights] of rules.matchAll(/(?:^|\s)([^\s:()][^:\r\n]*?):((?:\([^)]*\))+)/g)) {
       const marks = [...rights.matchAll(/\(([^)]*)\)/g)].flatMap(m => m[1].split(','));
       if (marks.includes('DENY') || allowedAccount(principal, user)) continue;
       if (writersOnly && (marks.includes('IO') || marks.every(mark => HARMLESS.has(mark)))) continue;
