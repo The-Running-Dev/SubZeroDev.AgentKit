@@ -2,7 +2,7 @@
 // Nothing here changes the mode, owner or access list of anything that was already there.
 import { randomUUID } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep, toNamespacedPath } from 'node:path';
 import { removePath, renamePath, retryHeld } from './held-files.ts';
 import { allowedAccount, currentAccount, defaultHome, stateDir } from './local-engines.ts';
 import { run } from './process.ts';
@@ -82,7 +82,9 @@ const OWNER_SCRIPT = [
 export function ownersOf(paths: string[]): Owners {
   // By its full path, so that no program of the same name in the working folder is run instead.
   const shell = join(process.env.SystemRoot!, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const read = run(shell, ['-NoProfile', '-NonInteractive', '-Command', OWNER_SCRIPT], { input: paths.map(path => `${path}\n`).join(''), timeout: 60000 });
+  // In the `\\?\` form, or .NET refuses a long path and drops a name's trailing dot or space, answering for another one.
+  const input = paths.map(path => `${toNamespacedPath(path)}\n`).join('');
+  const read = run(shell, ['-NoProfile', '-NonInteractive', '-Command', OWNER_SCRIPT], { input, timeout: 60000 });
   const [user, ...owners] = read.stdout.trim().split(/\r?\n/);
   if (read.code !== 0) exposed(`Could not read who owns the state folder; it is treated as unsafe. ${read.stderr.trim()}`);
   return { user, owners };

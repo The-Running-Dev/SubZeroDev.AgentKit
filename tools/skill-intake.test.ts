@@ -1015,6 +1015,14 @@ it('E03: on Windows the owners are read as they are, and a path that has gone ha
   assert.equal(owners[3], owners[0]);
 }, { skip: windows });
 
+it('E03: on Windows the owner of a long path, or of a name ending in a dot or space, is that entry\'s own', base => {
+  // Without the `\\?\` form .NET calls a name ending so gone, and refuses a long path where long paths are not enabled.
+  const paths = [put(base, 'trail.', 'x'), put(base, 'space ', 'x'), put(base, join('a'.repeat(120), 'b'.repeat(120), 'c.json'), 'x')];
+  assert.ok(paths[2].length > 260);
+  const { owners: [own, ...read] } = ownersOf([base, ...paths]);
+  assert.deepEqual(read, paths.map(() => own));
+}, { skip: windows });
+
 it('F01-F04, F07: code and log text are not links, and real references are still followed', () => {
   for (const [path, text] of [
     ['a.md', 'value = data[index]: int\n'], ['a.md', '    total[row]: float = 0\n'], ['a.md', '[INFO]: started\n'],
