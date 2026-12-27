@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, toNamespacedPath } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { git, put, removeTree, temp } from './lib/fixtures.ts';
 import * as gate from './lib/skill-gate.ts';
@@ -1004,6 +1004,20 @@ it('E03: on Windows a state path another account owns is refused', base => {
     refused('UnsafeState', () => gate.list(home)); // an answer that leaves a path out is not an answer
   } finally { gate.seams.owners = undefined; }
   assert.equal(acl(root), before);
+}, { skip: windows });
+
+// `icacls` passes over a name ending in a dot in its plain form, says so, and still exits 0.
+it('E03: on Windows the access list of every state path is read, whatever its name', base => {
+  // A space and non-ASCII text in the home, so that each listed path holds both.
+  const home = join(base, 'né 日 home');
+  gate.stage(home, ID, source(base));
+  const path = toNamespacedPath(join(gate.stateRoot(home), 'trail.'));
+  writeFileSync(path, 'x');
+  // One entry alone, which the listing puts on the same line as the path.
+  assert.equal(spawnSync('icacls', [path, '/inheritance:r', '/grant:r', `${userInfo().username}:F`]).status, 0);
+  gate.list(home);
+  assert.equal(spawnSync('icacls', [path, '/grant', '*S-1-1-0:R']).status, 0);
+  refused('UnsafeState', () => gate.list(home));
 }, { skip: windows });
 
 it('E03: on Windows the owners are read as they are, and a path that has gone has none', base => {
