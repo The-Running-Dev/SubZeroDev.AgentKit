@@ -125,7 +125,9 @@ export async function reachEngine(engine: LocalEngine, waitMs = 5000): Promise<{
   try {
     const response = await fetch(url, {
       method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(waitMs),
-      headers: { 'content-type': 'application/json' }, body: '{}',
+      // Its own connection every time: a pooled one the server has dropped while this process was busy reads as
+      // no answer at all.
+      headers: { 'content-type': 'application/json', connection: 'close' }, body: '{}',
     });
     await response.body?.cancel();
     if (response.status >= 300 && response.status < 400) return { Reachable: false, Detail: `The address redirected (HTTP ${response.status}); a redirect is not followed.` };

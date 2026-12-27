@@ -154,6 +154,17 @@ test('S60.5 an address that answers 200, 401 or 404 is reachable; a redirect, or
   assert.equal(closed.Reachable, false); assert.match(closed.Detail, /No answer/);
 });
 
+// A kept connection the server has since dropped answers ECONNRESET to a process that was too busy to notice.
+test('S60.5 every probe opens its own connection', async () => {
+  const { server, base } = await standIn();
+  let connections = 0;
+  server.on('connection', () => { connections += 1; });
+  try {
+    for (let probe = 0; probe < 3; probe += 1) assert.equal((await reachEngine(engineOf({ Address: `${base}/ok` }))).Reachable, true);
+    assert.equal(connections, 3);
+  } finally { server.close(); }
+});
+
 async function cli(args: string[], home: string): Promise<{ code: number; stdout: string; stderr: string }> {
   return await new Promise(done => {
     execFile(process.execPath, [join(root, 'tools/local-engines.ts'), ...args], { env: { ...process.env, HOME: home, USERPROFILE: home } },
