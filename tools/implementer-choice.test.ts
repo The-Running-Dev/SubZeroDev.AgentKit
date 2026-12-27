@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, symlinkSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -386,6 +386,42 @@ test('S64.1a S64.3a a /next read that names a slice is Held even with no engine 
     const plain = await say([], off, main);
     assert.equal(plain.code, 0); assert.equal(plain.json.Choice, 'session'); assert.equal(plain.json.Source, 'NoEngine');
   } finally { removeTree(main); removeTree(other); removeTree(home); }
+});
+
+test('F5 (#640) a write waits for the writer that holds the lock, and a lock that stays refuses it without writing', async () => {
+  const { main, other, home } = kept();
+  const lock = join(main, '.git', 'agentkit-implementer.lock');
+  try {
+    const first = await say(['--set', 'local:a'], home, main);
+    assert.equal(first.code, 0); assert.equal(existsSync(lock), false);
+    const id = first.json.Assignment as string;
+    writeFileSync(lock, 'another writer');
+    // A worktree shares the lock, as it shares the stored choice.
+    for (const [args, at] of [[['--set', 'session', '--replace'], other], [['--clear', '--assignment', id], main]] as const) {
+      const refused = await say([...args], home, at);
+      assert.equal(refused.code, 1, args.join(' ')); assert.match(refused.json.Unavailable, /agentkit-implementer\.lock/);
+    }
+    assert.equal(readFileSync(lock, 'utf8'), 'another writer');
+    assert.equal((await say(['--assignment', id], home, main)).json.Choice, 'local:a', 'nothing was written or cleared, and a read takes no lock');
+    const release = setTimeout(() => removeTree(lock), 3000);
+    const waited = await say(['--clear', '--assignment', id], home, main);
+    clearTimeout(release);
+    assert.equal(waited.code, 0, waited.stderr); assert.equal(existsSync(lock), false);
+    const both = await Promise.all([main, other].map(at => say(['--set', 'local:a'], home, at)));
+    assert.deepEqual(both.map(result => result.json.Held).sort(), [false, true]);
+  } finally { removeTree(main); removeTree(other); removeTree(home); }
+});
+
+test('F1 (#640 review) a --repo-root that is a link into the repository locks the real git directory', async () => {
+  const main = repo(); const home = homeWith(one); const holder = temp();
+  const link = join(holder, 'link');
+  mkdirSync(join(main, 'sub', 'deeper'), { recursive: true });
+  symlinkSync(join(main, 'sub', 'deeper'), link, 'junction');
+  try {
+    const set = await say(['--set', 'session'], home, link);
+    assert.equal(set.code, 0, set.json.Unavailable);
+    assert.equal((await say(['--clear', '--assignment', set.json.Assignment], home, link)).code, 0);
+  } finally { removeTree(holder); removeTree(main); removeTree(home); }
 });
 
 test('an unexpected read error becomes an Unavailable answer with its reason', () => {

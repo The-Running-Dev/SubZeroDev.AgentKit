@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { isMain, requireNode, writeJson } from './lib/runtime.ts';
 import { parseOptions } from './lib/options.ts';
 import { run } from './lib/process.ts';
+import { removePath } from './lib/held-files.ts';
 import { defaultHome, readLocalEngines } from './lib/local-engines.ts';
 import type { InvalidEngine, LocalEngine } from './lib/local-engines.ts';
 
@@ -134,10 +137,41 @@ function clearAll(root: string) {
   }
 }
 
+export const lockName = 'agentkit-implementer.lock';
+const lockWaitMs = 5000;
+
+// The checks and the writes below are separate git config calls, so one writer at a time does both. The lock is in the
+// common git directory, which every worktree shares. It is never taken over: one left behind is named for the user.
+function withChoiceLock<T>(root: string, action: () => T): T {
+  // Absolute, from git: a relative answer counts from the real directory, not from a linked --repo-root.
+  const directory = run('git', ['-C', root, 'rev-parse', '--path-format=absolute', '--git-common-dir']);
+  // Outside a repository there is nothing to share: a write fails on its own and a clear finds nothing.
+  if (directory.code !== 0) return action();
+  const path = join(directory.stdout.trim(), lockName);
+  for (const deadline = Date.now() + lockWaitMs; ;) {
+    try { writeFileSync(path, `${process.pid}\n`, { flag: 'wx' }); break; }
+    catch (error) {
+      // Windows answers EPERM or EACCES for a lock that is still being deleted.
+      const code = (error as NodeJS.ErrnoException).code ?? '';
+      if (!['EEXIST', 'EPERM', 'EACCES', 'EBUSY'].includes(code)) throw error;
+      if (Date.now() >= deadline) throw new Error(code === 'EEXIST' || existsSync(path)
+        ? `Another command is storing the writer choice (${path}). Delete that file only when none is running.`
+        : `The system refused to create ${path} (${code}), and no lock is there.`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+  }
+  try { return action(); } finally { removePath(path, { Force: true }); }
+}
+
 export function setChoice(root: string, engines: LocalEngine[], invalid: InvalidEngine[], value: string, slice: string | undefined, caller: string | undefined, replace: boolean): ImplementerChoice {
   const source = slice === undefined ? 'Assignment' : 'Slice';
   const check = resolve(value, source, engines, invalid, null);
   if (check.Unavailable !== null) return check;
+  return withChoiceLock(root, () => storeChoice(root, value, slice, caller, replace));
+}
+
+function storeChoice(root: string, value: string, slice: string | undefined, caller: string | undefined, replace: boolean): ImplementerChoice {
+  const source = slice === undefined ? 'Assignment' : 'Slice';
   const stored = readStored(root);
   if (slice !== undefined && stored.Assignment === null) return answer({ Source: source, Unavailable: 'A slice has no writer until the assignment has one: --set the assignment first, then --set the slice.' });
   let assignment = stored.Assignment;
@@ -148,8 +182,6 @@ export function setChoice(root: string, engines: LocalEngine[], invalid: Invalid
   if (assignment === null) {
     assignment = randomUUID();
     writeKey(root, keyAssignment, assignment);
-    // Two callers that both found nothing stored both write; the one whose identifier is gone is held.
-    if (readStored(root).Assignment !== assignment) return answer({ Held: true });
   }
   writeKey(root, slice === undefined ? keyValue : sliceKey(slice), value);
   writeKey(root, keySetAt, new Date().toISOString());
@@ -157,10 +189,12 @@ export function setChoice(root: string, engines: LocalEngine[], invalid: Invalid
 }
 
 export function clearChoice(root: string, caller: string | undefined): ImplementerChoice {
-  const stored = readStored(root);
-  if (stored.Assignment !== null && caller !== stored.Assignment) return answer({ Held: true });
-  clearAll(root);
-  return answer({});
+  return withChoiceLock(root, () => {
+    const stored = readStored(root);
+    if (stored.Assignment !== null && caller !== stored.Assignment) return answer({ Held: true });
+    clearAll(root);
+    return answer({});
+  });
 }
 
 /** The one call that hands the stored identifier to a caller that lost its own, on the user's word. */
