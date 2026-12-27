@@ -422,6 +422,7 @@ the file's whole process tree (`90-decisions.md`, 2026-12-09 — S42).
 ```ts
 export const SELECT_ALL_PATHS: readonly string[]; // package.json, package-lock.json, tsconfig.json, tools/package.json,
                                                    // tools/test-runner.ts, tools/lib/test-run.ts, tools/lib/test-reporter.ts,
+                                                   // tools/lib/test-progress.ts,
                                                    // tools/lib/test-selection.ts
 export interface SelectionInput {
   TestFiles: string[];                  // repo-relative, forward slashes

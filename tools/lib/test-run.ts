@@ -14,6 +14,8 @@ export interface FileRecord {
 }
 export interface RunTotals { Files: number; Tests: number; Passed: number; Failed: number; Skipped: number }
 export interface RunVerdict { Passed: boolean; Files: FileRecord[]; Totals: RunTotals } // Files sorted by Path
+// Names the file tools/lib/test-progress.ts appends each finished test's name to (#686).
+export const PROGRESS_ENV = 'AGENTKIT_TEST_PROGRESS';
 // Names the marker file tools/lib/test-reporter.ts writes when node:test loads it (#613).
 export const STARTED_ENV = 'AGENTKIT_TEST_STARTED';
 

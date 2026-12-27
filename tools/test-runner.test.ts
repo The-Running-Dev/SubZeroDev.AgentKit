@@ -17,7 +17,7 @@ function tree(t: TestContext, files: Record<string, string>) {
   t.after(() => removePath(root, { Recursive: true, Force: true }));
   mkdirSync(join(root, 'tools', 'lib'), { recursive: true });
   copyFileSync(new URL('../package.json', import.meta.url), join(root, 'package.json'));
-  for (const path of ['package.json', 'test-runner.ts', 'lib/runtime.ts', 'lib/test-run.ts', 'lib/test-reporter.ts', 'lib/test-selection.ts', 'lib/held-files.ts']) {
+  for (const path of ['package.json', 'test-runner.ts', 'lib/runtime.ts', 'lib/test-run.ts', 'lib/test-reporter.ts', 'lib/test-progress.ts', 'lib/test-selection.ts', 'lib/held-files.ts']) {
     copyFileSync(new URL(`./${path}`, import.meta.url), join(root, 'tools', path));
   }
   for (const [path, text] of Object.entries(files)) {
@@ -195,6 +195,20 @@ test('never settles', () => new Promise(() => {
   ]);
   assert.equal(verdict.Passed, false);
   assert.ok(await gone(await readPid(pids)), 'the child the hung file started is still running');
+});
+
+test('a timed-out file says how far its synchronous tests got', t => {
+  const root = tree(t, {
+    'tools/slow.test.ts': `
+import { test } from 'node:test';
+test('first', () => {});
+test('second', () => {});
+test('stuck', () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); });
+`,
+  });
+  const result = runner(root, [], 5_000);
+  assert.equal(result.code, 1, result.stdout + result.stderr);
+  assert.match(result.stdout + result.stderr, /Tests finished before the time limit: 2\. The last was "second"\./);
 });
 
 // A timer the test fires by hand. `armed` settles when the runner arms it; `fire` runs the callback
