@@ -3,7 +3,7 @@ import { userInfo } from 'node:os';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve, toNamespacedPath } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { git, put, removeTree, temp } from './lib/fixtures.ts';
@@ -1019,6 +1019,57 @@ it('E03: on Windows the access list of every state path is read, whatever its na
   assert.equal(spawnSync('icacls', [path, '/grant', '*S-1-1-0:R']).status, 0);
   refused('UnsafeState', () => gate.list(home));
 }, { skip: windows });
+
+// Every name the kit writes is printable ASCII. Another can be read back as a different one, and what judges it then misses it.
+it('E03: a name below the state root that is not printable ASCII is refused', base => {
+  const home = join(base, 'home');
+  gate.stage(home, ID, source(base));
+  const root = gate.stateRoot(home);
+  for (const path of [join(root, 'né.json'), join(root, 'quarantine', 'del\x7f')]) {
+    writeFileSync(path, 'x');
+    refused('UnsafeState', () => gate.list(home));
+    refused('UnsafeState', () => gate.stage(home, ID, source(base, VALID, 'again')));
+    removeTree(path);
+  }
+  gate.list(home);
+});
+
+// Each pair is two bytes of the console's code page that read as one UTF-8 character, so the listing seemed shorter.
+it('E03: on Windows a name cannot hide its own access list', base => {
+  const home = join(base, 'home');
+  gate.stage(home, ID, source(base));
+  const path = join(gate.stateRoot(home), `${'├⌐'.repeat(12)}.json`);
+  writeFileSync(path, 'x');
+  assert.equal(spawnSync('icacls', [path, '/grant', '*S-1-1-0:R']).status, 0);
+  refused('UnsafeState', () => gate.list(home));
+}, { skip: windows });
+
+// Node reads an unpaired surrogate back as another character, so the entry under that name seems to have gone.
+it('E03: on Windows a junction whose name has an unpaired surrogate is refused', base => {
+  const home = join(base, 'home'), target = join(base, 'elsewhere');
+  gate.stage(home, ID, source(base));
+  mkdirSync(target);
+  // Only PowerShell can name it. Windows PowerShell must not inherit the module path of a newer one.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'psmodulepath'));
+  const powershell = (command: string) => {
+    const done = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference='Stop'; ${command}`],
+      { env: { ...env, LINK: join(gate.stateRoot(home), 'j'), TARGET: target }, encoding: 'utf8' });
+    assert.equal(done.status, 0, done.stderr);
+  };
+  powershell('New-Item -ItemType Junction -Path ($env:LINK + [char]0xD800) -Target $env:TARGET | Out-Null');
+  try { refused('UnsafeState', () => gate.list(home)); }
+  finally { powershell('[System.IO.Directory]::Delete($env:LINK + [char]0xD800)'); }
+}, { skip: windows });
+
+// The same on Linux, where a name need not be UTF-8. macOS refuses to make one.
+it('E03: on Linux a link whose name is not UTF-8 is refused', base => {
+  const home = join(base, 'home');
+  gate.stage(home, ID, source(base));
+  const link = Buffer.concat([Buffer.from(join(gate.stateRoot(home), 'j')), Buffer.from([0xff])]);
+  symlinkSync(base, link);
+  try { refused('UnsafeState', () => gate.list(home)); }
+  finally { unlinkSync(link); } // held-files: direct — the helper takes a string, and this name is not UTF-8
+}, { skip: process.platform !== 'linux' && 'Linux only' });
 
 it('E03: on Windows the owners are read as they are, and a path that has gone has none', base => {
   const { user, owners } = ownersOf([base, process.env.SystemRoot!, join(base, 'gone'), put(base, 'né [1].txt', 'x')]);

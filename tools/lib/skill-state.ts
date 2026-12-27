@@ -108,6 +108,20 @@ function present<T>(read: () => T): T | undefined {
   try { return read(); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
 }
 
+/**
+ * The names in a folder of the state. Every one this kit writes is printable ASCII; another can be read back as a
+ * different one, and then its entry seems gone or its access list is read from the wrong place.
+ */
+function names(directory: string): string[] {
+  const found = present(() => readdirSync(directory)) ?? [];
+  const odd = found.find(name => !/^[ -~]+$/.test(name));
+  if (odd !== undefined) {
+    const shown = JSON.stringify(odd).replace(/[^ -~]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+    exposed(`${directory} holds a name this kit does not write: ${shown}. Move it out of the state folder.`);
+  }
+  return found;
+}
+
 function privateTree(path: string): void {
   const found = present(() => lstatSync(path));
   if (!found) return;
@@ -116,7 +130,7 @@ function privateTree(path: string): void {
     if (found.uid !== process.getuid!()) exposed(`Another account owns ${path}.`);
     if (found.mode & 0o077) exposed(`Others can reach ${path} (mode ${(found.mode & 0o777).toString(8)}). Once you have checked it, run: chmod -R go-rwx "${path}"`);
   }
-  if (found.isDirectory()) for (const name of present(() => readdirSync(path)) ?? []) privateTree(join(path, name));
+  if (found.isDirectory()) for (const name of names(path)) privateTree(join(path, name));
 }
 
 /**
@@ -150,7 +164,7 @@ function lookPrivate(home: string): void {
       if (!found) return;
       if (found.isSymbolicLink()) exposed(`A link or junction is in the state folder: ${path}. Remove it.`);
       owned.push(path);
-      if (found.isDirectory()) for (const name of present(() => readdirSync(path)) ?? []) links(join(path, name));
+      if (found.isDirectory()) for (const name of names(path)) links(join(path, name));
     };
     links(root);
     checkOwners(owned);
