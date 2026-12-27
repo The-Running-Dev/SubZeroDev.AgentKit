@@ -68,7 +68,9 @@ const ACCESS_SCRIPT = [
     ';if(@($me,\'S-1-5-18\',\'S-1-5-32-544\') -notcontains $n){try{$n=$i.Translate([System.Security.Principal.NTAccount]).Value}catch{}}' +
     ';$r+="$($i.Value)|$($a.AccessMask)|$([int]$a.AceFlags -band 8)|$n"}}}' +
     ';$out.WriteLine($r -join "`t")}' +
-    "catch{$e=$_.Exception.GetBaseException();if($e -is [System.IO.FileNotFoundException] -or $e -is [System.IO.DirectoryNotFoundException]){$out.WriteLine('-')}else{throw}}}",
+    "catch{$e=$_.Exception.GetBaseException();if($e -is [System.IO.FileNotFoundException] -or $e -is [System.IO.DirectoryNotFoundException] -or " +
+    // A path whose folder has gone too is reported as error 3, with no type of its own.
+    "($e -is [System.InvalidOperationException] -and $e.Message -match '\\b3\\b')){$out.WriteLine('-')}else{throw}}}",
   '$out.Flush()',
 ].join(';');
 

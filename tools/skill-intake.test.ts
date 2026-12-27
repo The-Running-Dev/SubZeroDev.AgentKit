@@ -1101,12 +1101,13 @@ it('E03: on Linux a link whose name is not UTF-8 is refused', base => {
 }, { skip: process.platform !== 'linux' && 'Linux only' });
 
 it('E03: on Windows the owners are read as they are, and a path that has gone has none', base => {
-  const { user, owners } = ownersOf([base, process.env.SystemRoot!, join(base, 'gone'), put(base, 'né [1].txt', 'x')]);
+  const { user, owners } = ownersOf([base, process.env.SystemRoot!, join(base, 'gone'), put(base, 'né [1].txt', 'x'), join(base, 'gone', 'deeper')]);
   assert.match(user, /^S-1-/);
   assert.ok([user, 'S-1-5-32-544'].includes(owners[0]), owners[0]);
   assert.match(owners[1], /^S-1-5-80-/, 'the Windows folder is TrustedInstaller\'s');
   assert.equal(owners[2], '-');
   assert.equal(owners[3], owners[0]);
+  assert.equal(owners[4], '-', 'its folder has gone too');
 }, { skip: windows });
 
 it('E03: on Windows the owner of a long path, or of a name ending in a dot or space, is that entry\'s own', base => {
