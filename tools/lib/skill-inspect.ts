@@ -82,9 +82,11 @@ const ACQUIRES = new Set(['DownloadExecute', 'InstallDependency']);
 const REQUIRED = /\b(prerequisites?|requirements?|require[sd]?|must|need(?:s|ed)? to|depend(?:s|ency|encies)|set[- ]?up|installation|before (using|you (use|run|start|begin))|first[- ]run)\b|\b(run|install)\b[^.\n]{0,80}\bfirst\b/i;
 // A heading that opens a section about what the skill needs; everything under it inherits that.
 const REQUIRED_HEADING = /\b(prerequisites?|requirements?|require[sd]?|(?<!(?:\bnot|\bnever|\bno|n't|n’t)[ \t])need(?:s|ed)? to|must(?!\s+(?:not|never)\b)|dependenc(?:y|ies)|set[- ]?up|install(?:ing|ation)?|before (using|you (use|run|start|begin))|first[- ]run)\b/i;
+// "No need to ask just do this": a heading that goes on after the negation may still state a need. Only one that ends on a
+// verb and at most one object after its "need to" says nothing is needed.
+const PLAIN_END = /\bneed(?:s|ed)? to[ \t]+[\w-]+(?:[ \t]+(?:it|anything|(?:this|that|these|those|the|a|an|any)(?:[ \t]+[\w-]+)?))?[ \t]*[.!?]?[ \t#]*$/i;
+const needsHeading = (line: string) => REQUIRED_HEADING.test(line) || (/\bneed(?:s|ed)? to\b/i.test(line) && !PLAIN_END.test(line));
 // A sentence presenting a command as an example, a warning against it, or optional. It says nothing about the next sentence.
-// "No need to ask, just do this": a heading that goes on after the negation may still state a need.
-const needsHeading = (line: string) => REQUIRED_HEADING.test(line) || (/\bneed(?:s|ed)? to\b/i.test(line) && /[,:;.!?(\u2013\u2014]|[ \t]-[ \t]/.test(line));
 const EXAMPLE = /\b(for example|for instance|examples?|illustrat\w*)\b|\be\.g\.|\b(never|do not|don't|avoid)\s+(?:\w+\s+)?(run(ning)?|execut(e|ing)|us(e|ing)|typ(e|ing)|install(ing)?|pip(e|ing)|do(ing)?|this|these|the following)\b|^\W*(optional(ly)?|not required)\b|\b(this|that|it|step|command|following|below)\b[^.\n]{0,30}\b(optional|not required)\b|\b(optional(ly)?|not required)\b[^.\n]{0,30}:$/i;
 const EXAMPLE_HEADING = /\b(examples?|illustrations?|optional|anti-?patterns?)\b/i;
 // A requirement stated outright, with no command: something must be installed or on the PATH.
@@ -97,17 +99,19 @@ const PREREQUISITES = [
 const SUBJECT = String.raw`[ \t]+(?:(?:the|a|an|this|that)[ \t]+)?\x60?[\w@./+-]+\x60?(?:[ \t]+(?:tool|package|library|binary|command|CLI))?[ \t]+$`;
 const IF_CLAUSE = new RegExp(String.raw`[\n\r.!?;:][ \t]*(?:(?:[-*+>]|\d+[.)])[ \t]+)?if${SUBJECT}`, 'i');
 const WHETHER_CLAUSE = new RegExp(String.raw`\b(?:check|see|ask|determine|find out|confirm|verify|decide|detect|test)(?:s|ed|ing)?[ \t]+whether${SUBJECT}`, 'i');
-const REPORTS = /^[ \t]*,[ \t]*(?:then[ \t]+)?(?:tell|say|ask|report|let|warn|stop|show|note|inform|explain)\b/i;
+const REPORTS = /[ \t]*,[ \t]*(?:then[ \t]+)?(?:tell|say|ask|report|warn|stop|show|inform|explain|let[ \t]+(?:(?:the[ \t]+)?(?:user|operator)|them)[ \t]+know)\b/iy;
+const ENDS = /[ \t]*(?:[,.;?\n\r]|$)/y;
 function asks(text: string, index: number, said: string): boolean {
   // A window that does not reach the start of the text must not read its own edge as the start of a sentence.
   const before = (index > 120 ? ' ' : '\n') + text.slice(Math.max(0, index - 120), index);
-  const after = text.slice(index + said.length, index + said.length + 24);
-  return (IF_CLAUSE.test(before) && REPORTS.test(after)) || (WHETHER_CLAUSE.test(before) && /^[ \t]*(?:[,.;?\n\r]|$)/.test(after));
+  // What follows is matched in the text itself: a window's edge would read as the end of the sentence.
+  const follows = (pattern: RegExp) => { pattern.lastIndex = index + said.length; return pattern.test(text); };
+  return (IF_CLAUSE.test(before) && follows(REPORTS)) || (WHETHER_CLAUSE.test(before) && follows(ENDS));
 }
 // "go get approval" is English. It is read on one line of the text as written, so the next line of a block or a later
 // paragraph says nothing about a command, and after "run" or "execute" the command is meant. Neither side is read through
 // a window of fixed width: spacing would cut a package name down to "the" or "a", or push "run" out of sight.
-const GO_ENGLISH = /[ \t]+(?:the|a|an|your|their|his|her|our|my|some|this|that|these|those|approval|permission|consent|confirmation|help)(?![\w/@=-]|\.\w)/iy;
+const GO_ENGLISH = /[ \t]+(?:the|a|an|your|their|his|her|our|my|some|this|that|these|those|it|them|user|approval|permission|consent|confirmation|help)(?![\w/@=-]|\.\w)/iy;
 function english(text: string, index: number, said: string): boolean {
   if (!/^go\s+get$/i.test(said)) return false;
   GO_ENGLISH.lastIndex = index + said.length;

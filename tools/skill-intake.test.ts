@@ -890,6 +890,10 @@ it('C02: a question, the English "go get", a negated heading and a wrapped line 
   [
     'If ffmpeg has to be installed, tell the user.', 'Check whether the package needs to be installed.', '- If the `jq` tool needs to be on your PATH, say so.',
     'You must go get approval from the user.', '## Setup\n\nFirst go get the file from the user.',
+    'You must go get user approval.', '## Setup\n\nIf the file is missing, go get it.',
+    'If ffmpeg has to be installed, let the user know.', `Check whether ffmpeg must be installed${' '.repeat(30)}.`,
+    ...['## 1. You do not need to do this', '## Note: no need to do this.', '## No need to run anything ##']
+      .map(heading => `${heading}\n\n\`\`\`sh\nnpm install -g parser\n\`\`\``),
     '## You do not need to do this\n\n```sh\nnpm install -g parser\n```', "## You don't need to do this\n\n```sh\nnpm install -g parser\n```",
     '## No need to do this\n\n```sh\nnpm install -g parser\n```',
     'The script will\ninstall parser first.', 'The script will\r\ninstall parser first.', 'The script will\rinstall parser first.',
@@ -911,6 +915,10 @@ it('C02: the wording next to those still states a requirement', base => {
     '## Setup\n\n    cd tool\n    install ffmpeg first',
     '## Setup\n\n    go get\n\nThe parser is then ready.', '## Setup\n\n    go get\n    help', sh('go get\nthis'), 'You must run go get the usual way.',
     'If something must be installed, it is ffmpeg.', 'If Node must be installed, so must ffmpeg.', 'It is not a question of whether ffmpeg must be installed.',
+    'If something must be installed, note that it is ffmpeg.', 'If something must be installed, let it be ffmpeg.',
+    `Verify whether ffmpeg must be installed${' '.repeat(24)}because it must.`,
+    ...['## No need to ask just do this', '## No need to ask -- do this', '## No need to ask but do this']
+      .map(heading => `${heading}\n\n\`\`\`sh\nnpm install -g parser\n\`\`\``),
     ...['## No need to ask, just do this', '## No need to read on - do this', '## Do not wait: you need to do this'].map(heading => `${heading}\n\n\`\`\`sh\nnpm install -g parser\n\`\`\``),
     'Intro.\ninstall ffmpeg first.', '## Steps\ninstall ffmpeg first.', '```\ncd tool\ninstall ffmpeg first\n```',
     // Spacing wider than a reader's window.
