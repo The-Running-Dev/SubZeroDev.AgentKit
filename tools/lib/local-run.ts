@@ -363,9 +363,17 @@ export async function settleRun(home: string, record: RunRecord, deps: SettleDep
   if (changed.length) {
     throw new Refusal('StopUnconfirmed', `${found.length ? 'The processes were ended' : 'No process of attempt ' + attempt.Number + ' was found'}, but ${changed[0]} changed while the worktree was watched for ${Math.round(quiet / 1000)} seconds; attempt ${attempt.Number} stays Running and the lane stays closed.`);
   }
-  endAttempt(home, record, attempt, 'Crashed', 'The launcher ended before it recorded how the attempt finished.', refsOf(wt(record)), Date.parse(attempt.StartedAt));
-  dropLane(home, record.Run, attempt.Number, api);
-  saveRun(home, record);
+  // The wait above is long enough for another launcher to settle this attempt and hand the worktree on, so what is
+  // written is the record as it is now, under the lock every transfer holds.
+  underPrepareLock(home, record.Run, api, fresh => {
+    const running = fresh.Attempts.find(a => a.Number === attempt.Number && a.Outcome === 'Running');
+    if (running) {
+      endAttempt(home, fresh, running, 'Crashed', 'The launcher ended before it recorded how the attempt finished.', refsOf(wt(fresh)), Date.parse(running.StartedAt));
+      dropLane(home, fresh.Run, running.Number, api);
+      saveRun(home, fresh);
+    }
+    Object.assign(record, fresh);
+  });
   return record;
 }
 

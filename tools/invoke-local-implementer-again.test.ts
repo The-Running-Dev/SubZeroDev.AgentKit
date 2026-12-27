@@ -561,6 +561,25 @@ const interrupted = (at: number, during: () => void, after: Proc[]): ProcessApi 
   return { List: () => { calls++; if (calls === at) { during(); return []; } return calls > at ? after : []; }, Kill: () => {} };
 };
 
+test('S62.5 a settle that finishes after another launcher handed the run over writes nothing back', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    fake(r, p.Run); running(r, p.Run);
+    const api = procsOf([]);
+    const retry = (sleep: () => Promise<void>) => prepareSettled(settle(r, api, sleep), r.Repo, 'local1', r.Request, false, true);
+    let handedOver = false;
+    await retry(async () => {
+      if (handedOver) return;
+      handedOver = true;
+      await retry(async () => undefined);
+    });
+    assert.ok(handedOver);
+    assert.equal(recordOf(r, p.Run).State, 'Superseded');
+    assert.deepEqual(listRuns(r.Home).filter(x => x.State === 'Open').map(x => x.Previous), [p.Run]);
+  } finally { await r.Done(); }
+});
+
 test('S62.5 two callers that both see a stale lane cannot both take it', async () => {
   const r = await rig();
   try {

@@ -121,6 +121,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
   if (findings !== null && !findings.trim()) throw new Refusal('NotOpen', 'The findings file is empty; give the criteria the earlier attempt failed.');
   if (record.Attempts.some(a => a.Outcome === 'Running')) {
     await settleRun(home, record, { Api: api, QuietMs: deps.QuietMs, Sleep: deps.Sleep });
+    if (record.State !== 'Open') throw new Refusal('NotOpen', `Run ${runId} is ${record.State}, not Open; it takes no attempt.`);
   }
   if (attemptsLeft(record) === 0) throw new Refusal('AttemptsSpent', `Run ${runId} has used its ${record.Trial ? 'one attempt' : 'two attempts'}.`);
 
