@@ -10,7 +10,7 @@ import type { Rig } from './lib/local-rig.ts';
 import { removePath } from './lib/held-files.ts';
 import { Refusal } from './lib/local-launch.ts';
 import {
-  closeRun, deliveredSoFar, listRuns, markSuperseded, openRun, openTaken, readLane, reviewRun, saveRun, sessionMayRun, sha256,
+  closeRun, deliveredSoFar, listRuns, markSuperseded, openRun, openTaken, readLane, reviewRun, saveRun, sessionMayRun, settleRun, sha256,
   snapshotFiles, snapshotHash, systemProcesses, takeLane, treeOf, wt,
 } from './lib/local-run.ts';
 import type { Attempt, Proc, ProcessApi, RunRecord, TransferStep } from './lib/local-run.ts';
@@ -567,6 +567,21 @@ test('S62.5 a claim left by a dead caller does not keep the lane; one a live cal
     assert.equal(readLane(r.Home)?.Run, 'a');
     release();
     assert.deepEqual(readdirSync(runsOf(r)).filter(f => f.startsWith('lock')), []);
+  } finally { await r.Done(); }
+});
+
+test('S62.4 settling a crashed attempt does not remove the lane another run has taken since it was read', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    running(r, p.Run);
+    writeFileSync(join(runsOf(r), 'lock'), JSON.stringify(laneOf(p.Run, 4_000_000)));
+    const b = [liveProc(222, 'b')];
+    // The first listing looks for the launcher; the second is this process asking who it is, after it read the lane.
+    const api = interrupted(2, () => { takeLane(r.Home, laneOf('b', 222), procsOf(b)); }, b);
+    await settleRun(r.Home, recordOf(r, p.Run), { Api: api, QuietMs: 0, Sleep: async () => undefined });
+    assert.equal(recordOf(r, p.Run).Attempts[0].Outcome, 'Crashed');
+    assert.equal(readLane(r.Home)?.Run, 'b');
   } finally { await r.Done(); }
 });
 

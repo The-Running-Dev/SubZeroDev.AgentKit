@@ -121,6 +121,18 @@ function publishLock(file: string, text: string): boolean {
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false; throw error; }
   finally { removePath(temp, { Force: true }); }
 }
+/** Runs `act` while this caller holds the claim on the bytes `current`, and only if `file` still holds them. */
+function withClaim<H>(file: string, current: string, mine: string, alive: (holder: H) => boolean, act: () => void): 'Done' | 'Changed' | 'Raced' {
+  const claim = `${file}.${sha(current).slice(0, 16)}.claim`;
+  if (takeLock(claim, mine, alive) !== null) return 'Raced';
+  try {
+    let now: string | null = null;
+    try { now = readFileSync(file, 'utf8'); } catch { /* released meanwhile */ }
+    if (now !== current) return 'Changed';
+    act();
+    return 'Done';
+  } finally { removePath(claim, { Force: true }); }
+}
 /**
  * Null when `file` now holds `mine`; the holder when it is there; 'Raced' when another caller got in first.
  * A lock whose holder is gone, or that cannot be read, is replaced by one caller only: the one that holds the
@@ -134,13 +146,9 @@ function takeLock<H>(file: string, mine: string, alive: (holder: H) => boolean):
     let holder: H | null = null;
     try { holder = JSON.parse(current) as H; } catch { /* unreadable: stale */ }
     if (holder && alive(holder)) return holder;
-    const claim = `${file}.${sha(current).slice(0, 16)}.claim`;
-    if (takeLock(claim, mine, alive) !== null) return 'Raced';
-    try {
-      let now: string | null = null;
-      try { now = readFileSync(file, 'utf8'); } catch { /* released meanwhile: the next try publishes */ }
-      if (now === current) { replaceFile(file, mine); return null; }
-    } finally { removePath(claim, { Force: true }); }
+    const taken = withClaim(file, current, mine, alive, () => replaceFile(file, mine));
+    if (taken === 'Done') return null;
+    if (taken === 'Raced') return 'Raced';
   }
   return 'Raced';
 }
@@ -150,14 +158,26 @@ export interface LaneHolder { Run: string; Attempt: number; LauncherPid: number;
 const laneFile = (home: string) => join(runsDir(home), 'lock');
 export const readLane = (home: string): LaneHolder | null => { try { return JSON.parse(readFileSync(laneFile(home), 'utf8')) as LaneHolder; } catch { return null; } };
 
+const laneHeld = (api: ProcessApi) => (held: LaneHolder): boolean => {
+  const procs = api.List();
+  return isAlive(procs, held.LauncherPid, held.LauncherStarted) || isAlive(procs, held.ChildPid, held.ChildStarted);
+};
+/** Removes the lane a settled attempt left, unless another caller has taken it, or is taking it, since. */
+function dropLane(home: string, run: string, attempt: number, api: ProcessApi): void {
+  const file = laneFile(home);
+  let current: string, lane: LaneHolder;
+  try { current = readFileSync(file, 'utf8'); lane = JSON.parse(current) as LaneHolder; } catch { return; }
+  if (lane.Run !== run || lane.Attempt !== attempt) return;
+  const self = selfIdentity(api);
+  const mine: LaneHolder = { Run: run, Attempt: attempt, LauncherPid: self.Pid, LauncherStarted: self.Started, ChildPid: null, ChildStarted: null };
+  withClaim(file, current, JSON.stringify(mine), laneHeld(api), () => removePath(file, { Force: true }));
+}
+
 /** Throws LaneBusy while the holder's launcher or child is there. A lock whose processes are gone is taken over. */
 export function takeLane(home: string, holder: LaneHolder, api: ProcessApi = systemProcesses): () => void {
   mkdirSync(runsDir(home), { recursive: true });
   // A claim on a stale lock is held by the launcher that wrote it, so the same test covers it.
-  const current = takeLock<LaneHolder>(laneFile(home), `${JSON.stringify(holder)}\n`, held => {
-    const procs = api.List();
-    return isAlive(procs, held.LauncherPid, held.LauncherStarted) || isAlive(procs, held.ChildPid, held.ChildStarted);
-  });
+  const current = takeLock<LaneHolder>(laneFile(home), `${JSON.stringify(holder)}\n`, laneHeld(api));
   if (current === null) return () => releaseLane(home, holder);
   if (current === 'Raced') throw new Refusal('LaneBusy', 'The lane was taken by another attempt while this one was starting.');
   throw new Refusal('LaneBusy', `Attempt ${current.Attempt} of run ${current.Run} holds the lane (launcher ${current.LauncherPid}${current.ChildPid ? `, child ${current.ChildPid}` : ''}).`);
@@ -344,8 +364,7 @@ export async function settleRun(home: string, record: RunRecord, deps: SettleDep
     throw new Refusal('StopUnconfirmed', `${found.length ? 'The processes were ended' : 'No process of attempt ' + attempt.Number + ' was found'}, but ${changed[0]} changed while the worktree was watched for ${Math.round(quiet / 1000)} seconds; attempt ${attempt.Number} stays Running and the lane stays closed.`);
   }
   endAttempt(home, record, attempt, 'Crashed', 'The launcher ended before it recorded how the attempt finished.', refsOf(wt(record)), Date.parse(attempt.StartedAt));
-  const lane = readLane(home);
-  if (lane && lane.Run === record.Run && lane.Attempt === attempt.Number) removePath(laneFile(home), { Force: true });
+  dropLane(home, record.Run, attempt.Number, api);
   saveRun(home, record);
   return record;
 }
