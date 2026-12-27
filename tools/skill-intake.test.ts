@@ -1075,6 +1075,35 @@ it('E03: on Windows the access list of every state path is read, whatever its na
   refused('UnsafeState', () => gate.list(home));
 }, { skip: windows });
 
+// A printed name is in the console's code page, so a non-ASCII account read back as another and matched no one.
+it('E03: on Windows the operator is known by identifier, not by the name USERNAME holds', base => {
+  const home = join(base, 'home');
+  gate.stage(home, ID, source(base));
+  const was = process.env.USERNAME;
+  process.env.USERNAME = 'né';
+  try { gate.list(home); } finally { process.env.USERNAME = was; }
+}, { skip: windows });
+
+it('E03: on Windows the folder above the state may be read by another account, and not changed', base => {
+  const home = join(base, 'home');
+  gate.stage(home, ID, source(base));
+  const parent = dirname(gate.stateRoot(home));
+  const grant = (rights: string) => assert.equal(spawnSync('icacls', [parent, '/grant:r', `*S-1-1-0:${rights}`]).status, 0);
+  for (const rights of ['(RX)', '(OI)(CI)(IO)(F)', '(OI)(CI)(GR,GE)']) { grant(rights); gate.list(home); }
+  for (const rights of ['(WD)', '(AD)', '(DC)', '(M)']) { grant(rights); refused('UnsafeState', () => gate.list(home)); }
+}, { skip: windows });
+
+// The folder is empty, so the entry is on nothing else: it shows only in what the folder would hand down.
+it('E03: on Windows a folder that would hand new records to another account is refused', base => {
+  const home = join(base, 'home');
+  gate.stage(home, ID, source(base));
+  const empty = join(gate.stateRoot(home), 'quarantine', 'empty');
+  mkdirSync(empty);
+  gate.list(home);
+  assert.equal(spawnSync('icacls', [empty, '/grant', '*S-1-1-0:(OI)(CI)(IO)F']).status, 0);
+  refused('UnsafeState', () => gate.list(home));
+}, { skip: windows });
+
 // Every name the kit writes is printable ASCII. Another can be read back as a different one, and what judges it then misses it.
 it('E03: a name below the state root that is not printable ASCII is refused', base => {
   const home = join(base, 'home');
@@ -1127,12 +1156,13 @@ it('E03: on Linux a link whose name is not UTF-8 is refused', base => {
 }, { skip: process.platform !== 'linux' && 'Linux only' });
 
 it('E03: on Windows the owners are read as they are, and a path that has gone has none', base => {
-  const { user, owners } = ownersOf([base, process.env.SystemRoot!, join(base, 'gone'), put(base, 'né [1].txt', 'x')]);
+  const { user, owners } = ownersOf([base, process.env.SystemRoot!, join(base, 'gone'), put(base, 'né [1].txt', 'x'), join(base, 'gone', 'deeper')]);
   assert.match(user, /^S-1-/);
   assert.ok([user, 'S-1-5-32-544'].includes(owners[0]), owners[0]);
   assert.match(owners[1], /^S-1-5-80-/, 'the Windows folder is TrustedInstaller\'s');
   assert.equal(owners[2], '-');
   assert.equal(owners[3], owners[0]);
+  assert.equal(owners[4], '-', 'its folder has gone too');
 }, { skip: windows });
 
 it('E03: on Windows the owner of a long path, or of a name ending in a dot or space, is that entry\'s own', base => {

@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep, toNamespacedPath } from 'node:path';
 import { removePath, renamePath, retryHeld } from './held-files.ts';
-import { allowedAccount, currentAccount, defaultHome, stateDir } from './local-engines.ts';
+import { currentAccount, defaultHome, stateDir } from './local-engines.ts';
 import { run } from './process.ts';
 import { Refusal } from './skill-snapshot.ts';
 
@@ -19,6 +19,7 @@ export const seams: {
 
 /** Security identifiers: the current user's, and each path's owner in the order asked, `-` for one that has gone. */
 export interface Owners { user: string; owners: string[] }
+interface Rule { sid: string; mask: number; inheritOnly: boolean; name: string }
 
 export const stateRoot = (home: string) => join(stateDir(home), 'third-party-skills');
 
@@ -41,63 +42,78 @@ const occupied = (path: string): never => {
   throw new Refusal('OccupiedDestination', `Something this command did not write is at ${path}. It is left as found: move it aside, then run the command again.`);
 };
 
-// What an account may hold without being able to change the folder, and the marks that only say how a right is inherited.
-const HARMLESS = new Set(['R', 'RX', 'RD', 'RA', 'REA', 'X', 'S', 'RC', 'GR', 'GE', 'AS', 'I', 'OI', 'CI', 'IO', 'NP']);
-
-/**
- * The accounts beyond the operator, SYSTEM and Administrators that an `icacls` listing lets in. It runs in the folder;
- * `writersOnly` lists that folder alone, and ignores what cannot change it. Without it the whole tree is listed.
- */
-function strangers(directory: string, writersOnly: boolean): string[] {
-  // The tree is named in the `\\?\` form, or `icacls` passes over a name ending in a dot or space and still exits 0.
-  const shown = writersOnly ? '.' : toNamespacedPath(directory);
-  const listing = run('icacls', writersOnly ? [shown] : [shown, '/T', '/C'], { cwd: directory });
-  if (listing.code !== 0 || !listing.stdout.trim()) exposed(`Could not read who can reach ${directory}; it is treated as unsafe.`);
-  const found = new Set<string>(), user = currentAccount();
-  // Each block starts with the path as it was named; the console's code page garbles what is not ASCII in it.
-  const named = new RegExp(`^${shown.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[^ -~]+/g, '.+?')}`);
-  for (const block of listing.stdout.split(/\r?\n[ \t]*\r?\n/)) {
-    // Continuation lines are indented to where the first line's path ends, which holds for a path with spaces too.
-    const indent = /\n( +)/.exec(block)?.[1].length, rest = block.replace(named, '');
-    const rules = indent ? rest.slice(Math.max(0, indent - shown.length)) : rest.replace(/^\S* /, '');
-    for (const [, principal, rights] of rules.matchAll(/(?:^|\s)([^\s:()][^:\r\n]*?):((?:\([^)]*\))+)/g)) {
-      const marks = [...rights.matchAll(/\(([^)]*)\)/g)].flatMap(m => m[1].split(','));
-      if (marks.includes('DENY') || allowedAccount(principal, user)) continue;
-      if (writersOnly && (marks.includes('IO') || marks.every(mark => HARMLESS.has(mark)))) continue;
-      found.add(principal.trim());
-    }
-  }
-  return [...found];
-}
+// The rights that cannot change a folder: reading, listing and running, with their generic forms.
+const HARMLESS = 0x1 | 0x8 | 0x20 | 0x80 | 0x20000 | 0x100000 | 0x1000000 | 0x20000000 | 0x80000000;
 
 // SYSTEM and Administrators, which may own the state beside the current user.
 const TRUSTED_OWNERS = ['S-1-5-18', 'S-1-5-32-544'];
 
-// Windows PowerShell, which is part of Windows, is the one reader of a path's owner as an identifier. Only .NET is
-// called, so no module has to load, and the paths arrive on standard input, never on the command line.
-const OWNER_SCRIPT = [
+// Windows PowerShell, which is part of Windows, is the one reader of a path's owner and access rules as identifiers:
+// `icacls` prints names in the console's code page, where a non-ASCII account reads back as another. Only .NET is
+// called, so no module has to load; the paths arrive on standard input, never on the command line; and the answer is
+// written to the stream itself, so the console's code page is neither used nor changed. Every path is read as a
+// folder's: the file form drops the entries a folder only hands down to what is made in it.
+const ACCESS_SCRIPT = [
   "$ErrorActionPreference='Stop'",
   '$in=[System.IO.StreamReader]::new([System.Console]::OpenStandardInput(),[System.Text.Encoding]::UTF8)',
-  '[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
-  "while($null -ne ($line=$in.ReadLine())){try{[System.IO.File]::GetAccessControl($line,'Owner').GetOwner([System.Security.Principal.SecurityIdentifier]).Value}" +
-    'catch{$e=$_.Exception.GetBaseException();if($e -is [System.IO.FileNotFoundException] -or $e -is [System.IO.DirectoryNotFoundException]){\'-\'}else{throw}}}',
+  '$out=[System.IO.StreamWriter]::new([System.Console]::OpenStandardOutput(),[System.Text.UTF8Encoding]::new($false))',
+  '$me=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
+  '$out.WriteLine($me)',
+  "while($null -ne ($line=$in.ReadLine())){try{$s=[System.Security.AccessControl.DirectorySecurity]::new($line,'Access,Owner')" +
+    ";$r=@($s.GetOwner([System.Security.Principal.SecurityIdentifier]).Value)" +
+    ';$d=[System.Security.AccessControl.RawSecurityDescriptor]::new($s.GetSecurityDescriptorBinaryForm(),0)' +
+    // No list at all lets everyone in.
+    ";if($null -eq $d.DiscretionaryAcl){$r+='S-1-1-0|268435456|0|Everyone'}" +
+    "else{foreach($a in $d.DiscretionaryAcl){if($a.AceQualifier -ne 'AccessDenied'){$i=$a.SecurityIdentifier;$n=$i.Value" +
+    ';if(@($me,\'S-1-5-18\',\'S-1-5-32-544\') -notcontains $n){try{$n=$i.Translate([System.Security.Principal.NTAccount]).Value}catch{}}' +
+    ';$r+="$($i.Value)|$($a.AccessMask)|$([int]$a.AceFlags -band 8)|$n"}}}' +
+    ';$out.WriteLine($r -join "`t")}' +
+    "catch{$e=$_.Exception.GetBaseException();if($e -is [System.IO.FileNotFoundException] -or $e -is [System.IO.DirectoryNotFoundException] -or " +
+    // A path whose folder has gone too is reported as error 3, with no type of its own.
+    "($e -is [System.InvalidOperationException] -and $e.Message -match '\\b3\\b')){$out.WriteLine('-')}else{throw}}}",
+  '$out.Flush()',
 ].join(';');
 
-/** Reads owners on Windows. It changes nothing, and fails closed where it cannot answer for every path. */
-export function ownersOf(paths: string[]): Owners {
+/** Reads owners and access rules on Windows. It changes nothing, and fails closed where it cannot answer for every path. */
+export function ownersOf(paths: string[]): Owners & { rules: Rule[][] } {
   // By its full path, so that no program of the same name in the working folder is run instead.
   const shell = join(process.env.SystemRoot!, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   // In the `\\?\` form, or .NET refuses a long path and drops a name's trailing dot or space, answering for another one.
   const input = paths.map(path => `${toNamespacedPath(path)}\n`).join('');
-  const read = run(shell, ['-NoProfile', '-NonInteractive', '-Command', OWNER_SCRIPT], { input, timeout: 60000 });
-  const [user, ...owners] = read.stdout.trim().split(/\r?\n/);
-  if (read.code !== 0) exposed(`Could not read who owns the state folder; it is treated as unsafe. ${read.stderr.trim()}`);
-  return { user, owners };
+  const read = run(shell, ['-NoProfile', '-NonInteractive', '-Command', ACCESS_SCRIPT], { input, timeout: 60000 });
+  const [user, ...lines] = read.stdout.trim().split(/\r?\n/);
+  if (read.code !== 0) exposed(`Could not read who can reach the state folder; it is treated as unsafe. ${read.stderr.trim()}`);
+  const answers = lines.map(line => line.split('\t'));
+  return {
+    user, owners: answers.map(([owner]) => owner),
+    rules: answers.map(([, ...rules]) => rules.map(rule => {
+      const [sid, mask, inheritOnly, name] = rule.split('|');
+      return { sid, mask: Number(mask), inheritOnly: inheritOnly !== '0', name };
+    })),
+  };
 }
 
-function checkOwners(paths: string[]): void {
+/**
+ * Refuses an account beyond the operator, SYSTEM and Administrators: one that can change `parent`, or that is let into
+ * anything from `root` down. Then an owner beyond them, on any path.
+ */
+function checkAccess(parent: string, root: string, paths: string[]): void {
   if (!paths.length) return;
-  const { user, owners } = (seams.owners ?? ownersOf)(paths);
+  const read = ownersOf(paths);
+  if (read.owners.length !== paths.length) exposed(`Could not read who can reach ${paths[0]} and what it holds; it is treated as unsafe.`);
+  const mine = [read.user, ...TRUSTED_OWNERS];
+  for (const folder of [parent, root]) {
+    const writersOnly = folder === parent, others = new Set<string>();
+    paths.forEach((path, i) => {
+      if ((path === parent) !== writersOnly) return;
+      for (const rule of read.rules[i]) {
+        if (mine.includes(rule.sid) || writersOnly && (rule.inheritOnly || !(rule.mask & ~HARMLESS))) continue;
+        others.add(rule.name);
+      }
+    });
+    if (others.size) exposed(`${[...others].join(', ')} can ${writersOnly ? 'change' : 'reach'} ${folder}. Leave only you, SYSTEM and Administrators, for example: icacls "${folder}" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"`);
+  }
+  const { user, owners } = seams.owners?.(paths) ?? read;
   if (owners.length !== paths.length) exposed(`Could not read who owns ${paths[0]} and what it holds; it is treated as unsafe.`);
   const at = owners.findIndex(owner => owner !== '-' && owner !== user && !TRUSTED_OWNERS.includes(owner));
   if (at >= 0) exposed(`Another account owns ${paths[at]}. Once you have checked it, run: takeown /f "${paths[at]}"`);
@@ -152,8 +168,6 @@ function lookPrivate(home: string): void {
     if (!found.isDirectory()) occupied(path);
     if (process.platform === 'win32') {
       if (path === parent) owned.push(path);
-      const others = strangers(path, path === parent);
-      if (others.length) exposed(`${others.join(', ')} can ${path === parent ? 'change' : 'reach'} ${path}. Leave only you, SYSTEM and Administrators, for example: icacls "${path}" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"`);
     } else if (path === parent && (found.uid !== process.getuid!() || found.mode & 0o022)) {
       exposed(`Others can change ${path}. Once you have checked it, run: chmod go-w "${path}"`);
     }
@@ -167,7 +181,7 @@ function lookPrivate(home: string): void {
       if (found.isDirectory()) for (const name of names(path)) links(join(path, name));
     };
     links(root);
-    checkOwners(owned);
+    checkAccess(parent, root, owned);
   } else privateTree(root);
 }
 
