@@ -127,7 +127,7 @@ export function publishRelease(input: ReleaseInput = {}, runner: Runner = run): 
     const view = createGh(runner).json<{ isDraft?: unknown }>(['release', 'view', tag, '-R', repository, '--json', 'isDraft'], { TimeoutMs: 60_000 });
     if (view.Ok && view.Data?.isDraft === false) return null;
     const why = view.Ok
-      ? `${tag} is tagged but its GitHub release is still a draft; attach any missing asset, then publish it with: gh release edit ${tag} -R ${repository} --draft=false`
+      ? `${tag} is tagged but its GitHub release is still a draft. Download the run's release-assets artifact, upload both files with: gh release upload ${tag} <archive> <checksum> -R ${repository} --clobber\nthen publish it with: gh release edit ${tag} -R ${repository} --draft=false --latest`
       : `${view.Detail}\n${tag} is tagged but its GitHub release is not confirmed; see the run that pushed the tag for the command that finishes it.`;
     return end('Refused', 'ReleaseNotConfirmed', why);
   };

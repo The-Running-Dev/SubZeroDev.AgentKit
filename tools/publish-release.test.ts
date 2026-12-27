@@ -191,7 +191,7 @@ test('a refused release after the push reports TagPushed with the command to fin
 test('a raised version releases only past a published newest release, never past a partial or draft one', { skip: noSsh }, () => {
   for (const [view, state, detail] of [
     [{ code: 1, stdout: '' }, 'Refused', /release refused[\s\S]*v1\.0\.0 is tagged but its GitHub release is not confirmed/],
-    [{ code: 0, stdout: '{"isDraft":true}' }, 'Refused', /still a draft[\s\S]*gh release edit v1\.0\.0 -R owner\/AgentKit --draft=false/],
+    [{ code: 0, stdout: '{"isDraft":true}' }, 'Refused', /release-assets[\s\S]*gh release upload v1\.0\.0 <archive> <checksum> -R owner\/AgentKit --clobber\nthen publish it with: gh release edit v1\.0\.0 -R owner\/AgentKit --draft=false --latest$/],
     [{ code: 0, stdout: '{"isDraft":false}' }, 'Released', /^$/],
   ] as const) {
     const s = setup({ tags: ['v1.0.0'], version: '1.1.0' }), gh = fakeGh(green, undefined, () => view);
