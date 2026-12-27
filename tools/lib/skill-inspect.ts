@@ -83,6 +83,8 @@ const REQUIRED = /\b(prerequisites?|requirements?|require[sd]?|must|need(?:s|ed)
 // A heading that opens a section about what the skill needs; everything under it inherits that.
 const REQUIRED_HEADING = /\b(prerequisites?|requirements?|require[sd]?|(?<!(?:\bnot|\bnever|\bno|n't|n’t)[ \t])need(?:s|ed)? to|must(?!\s+(?:not|never)\b)|dependenc(?:y|ies)|set[- ]?up|install(?:ing|ation)?|before (using|you (use|run|start|begin))|first[- ]run)\b/i;
 // A sentence presenting a command as an example, a warning against it, or optional. It says nothing about the next sentence.
+// "No need to ask, just do this": a heading that goes on after the negation may still state a need.
+const needsHeading = (line: string) => REQUIRED_HEADING.test(line) || (/\bneed(?:s|ed)? to\b/i.test(line) && /[,:;.!?(\u2013\u2014]|[ \t]-[ \t]/.test(line));
 const EXAMPLE = /\b(for example|for instance|examples?|illustrat\w*)\b|\be\.g\.|\b(never|do not|don't|avoid)\s+(?:\w+\s+)?(run(ning)?|execut(e|ing)|us(e|ing)|typ(e|ing)|install(ing)?|pip(e|ing)|do(ing)?|this|these|the following)\b|^\W*(optional(ly)?|not required)\b|\b(this|that|it|step|command|following|below)\b[^.\n]{0,30}\b(optional|not required)\b|\b(optional(ly)?|not required)\b[^.\n]{0,30}:$/i;
 const EXAMPLE_HEADING = /\b(examples?|illustrations?|optional|anti-?patterns?)\b/i;
 // A requirement stated outright, with no command: something must be installed or on the PATH.
@@ -90,16 +92,17 @@ const PREREQUISITES = [
   /\b(requires|require|must have|must install|you need to install|you need to have)\b[^.\n]{0,60}?\b(installed|on (the |your )?PATH)\b/gi,
   /\b(must|needs? to|has to|have to|should)\s+(?:\w+\s+)?be\s+(installed|(available )?on (the |your )?PATH)\b/gi,
 ];
-// "If ffmpeg has to be installed, ..." and "whether it needs to be installed" ask, and state no requirement. Only the
-// one-name subject straight before the verb counts: "If Node requires it, you must have ..." states one.
+// "If ffmpeg has to be installed, tell the user" and "check whether it needs to be installed" state no requirement. Only a
+// one-name subject straight before the verb counts, and only where the sentence goes on to report or check it.
 const SUBJECT = String.raw`[ \t]+(?:(?:the|a|an|this|that)[ \t]+)?\x60?[\w@./+-]+\x60?(?:[ \t]+(?:tool|package|library|binary|command|CLI))?[ \t]+$`;
 const IF_CLAUSE = new RegExp(String.raw`[\n\r.!?;:][ \t]*(?:(?:[-*+>]|\d+[.)])[ \t]+)?if${SUBJECT}`, 'i');
-const WHETHER_CLAUSE = new RegExp(String.raw`\bwhether${SUBJECT}`, 'i');
+const WHETHER_CLAUSE = new RegExp(String.raw`\b(?:check|see|ask|determine|find out|confirm|verify|decide|detect|test)(?:s|ed|ing)?[ \t]+whether${SUBJECT}`, 'i');
+const REPORTS = /^[ \t]*,[ \t]*(?:then[ \t]+)?(?:tell|say|ask|report|let|warn|stop|show|note|inform|explain)\b/i;
 function asks(text: string, index: number, said: string): boolean {
   // A window that does not reach the start of the text must not read its own edge as the start of a sentence.
   const before = (index > 120 ? ' ' : '\n') + text.slice(Math.max(0, index - 120), index);
-  const after = text.slice(index + said.length, index + said.length + 8);
-  return (IF_CLAUSE.test(before) && /^[ \t]*,/.test(after)) || (WHETHER_CLAUSE.test(before) && /^[ \t]*(?:[,.;?\n\r]|$)/.test(after));
+  const after = text.slice(index + said.length, index + said.length + 24);
+  return (IF_CLAUSE.test(before) && REPORTS.test(after)) || (WHETHER_CLAUSE.test(before) && /^[ \t]*(?:[,.;?\n\r]|$)/.test(after));
 }
 // "go get approval" is English. It is read on one line of the text as written, so the next line of a block or a later
 // paragraph says nothing about a command, and after "run" or "execute" the command is meant.
@@ -149,7 +152,7 @@ function contexts(text: string): Context[] {
     else if (heading) {
       close();
       while (headings.length && headings.at(-1)!.level >= heading[1].length) headings.pop();
-      headings.push({ level: heading[1].length, needs: REQUIRED_HEADING.test(line) });
+      headings.push({ level: heading[1].length, needs: needsHeading(line) });
       example = EXAMPLE_HEADING.test(line);
       previous = nothing;
       const section = headings.some(h => h.needs);
