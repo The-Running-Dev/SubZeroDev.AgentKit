@@ -388,6 +388,30 @@ test('S64.1a S64.3a a /next read that names a slice is Held even with no engine 
   } finally { removeTree(main); removeTree(other); removeTree(home); }
 });
 
+test('F5 (#640) a write waits for the writer that holds the lock, and a lock that stays refuses it without writing', async () => {
+  const { main, other, home } = kept();
+  const lock = join(main, '.git', 'agentkit-implementer.lock');
+  try {
+    const first = await say(['--set', 'local:a'], home, main);
+    assert.equal(first.code, 0); assert.equal(existsSync(lock), false);
+    const id = first.json.Assignment as string;
+    writeFileSync(lock, 'another writer');
+    // A worktree shares the lock, as it shares the stored choice.
+    for (const [args, at] of [[['--set', 'session', '--replace'], other], [['--clear', '--assignment', id], main]] as const) {
+      const refused = await say([...args], home, at);
+      assert.equal(refused.code, 1, args.join(' ')); assert.match(refused.json.Unavailable, /agentkit-implementer\.lock/);
+    }
+    assert.equal(readFileSync(lock, 'utf8'), 'another writer');
+    assert.equal((await say(['--assignment', id], home, main)).json.Choice, 'local:a', 'nothing was written or cleared, and a read takes no lock');
+    const release = setTimeout(() => removeTree(lock), 1500);
+    const waited = await say(['--clear', '--assignment', id], home, main);
+    clearTimeout(release);
+    assert.equal(waited.code, 0, waited.stderr); assert.equal(existsSync(lock), false);
+    const both = await Promise.all([main, other].map(at => say(['--set', 'local:a'], home, at)));
+    assert.deepEqual(both.map(result => result.json.Held).sort(), [false, true]);
+  } finally { removeTree(main); removeTree(other); removeTree(home); }
+});
+
 test('an unexpected read error becomes an Unavailable answer with its reason', () => {
   const fromError = failedChoice(new Error('boom'));
   assert.equal(fromError.Unavailable, 'The choice could not be read: boom');
