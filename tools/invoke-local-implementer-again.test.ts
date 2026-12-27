@@ -10,7 +10,7 @@ import type { Rig } from './lib/local-rig.ts';
 import { removePath } from './lib/held-files.ts';
 import { Refusal } from './lib/local-launch.ts';
 import {
-  closeRun, deliveredSoFar, listRuns, markSuperseded, openRun, openTaken, readLane, reviewRun, saveRun, sessionMayRun, settleRun, sha256,
+  closeRun, deliveredSoFar, listRuns, markSuperseded, openRun, openTaken, readLane, recordDelivery, reviewRun, saveRun, sessionMayRun, settleRun, sha256,
   snapshotFiles, snapshotHash, systemProcesses, takeLane, treeOf, wt,
 } from './lib/local-run.ts';
 import type { Attempt, Proc, ProcessApi, RunRecord, TransferStep } from './lib/local-run.ts';
@@ -252,17 +252,38 @@ test('S62.8c --prepare settles an attempt a killed launcher left running before 
   } finally { await s.Done(); }
 });
 
-test('S62.8d a handover that cannot finish because the earlier run was closed meanwhile is PrepareBusy, never Prepared for a run that is still Preparing', async () => {
+test('S62.8d a handover whose earlier run was accepted meanwhile is retired: --prepare reports that run Undelivered and it can be removed', async () => {
   const r = await rig();
   try {
     const p = spent(r);
     assert.throws(() => openRun(r.Home, r.Repo, r.Request, engineOf(r), false, { Api: r.Deps.Api, Again: true, OnStep: killedAt('Taking') }), /killed at/);
+    const taker = listRuns(r.Home).find(x => x.Takes === p.Run) as RunRecord;
     const last = recordOf(r, p.Run).Attempts[1];
     reviewRun(r.Home, p.Run, 'm', last.EndSnapshot as string);
     closeRun(r.Home, p.Run, 'accepted', 'm', 'ok');
-    const error = await refused(() => again(r), 'PrepareBusy');
-    assert.ok(error.message.includes('Preparing'), error.message);
+    const out = again(r);
+    assert.deepEqual([out.State, out.Run], ['Undelivered', p.Run]);
+    const retired = recordOf(r, taker.Run);
+    assert.deepEqual([retired.State, retired.Takes, retired.Worktree], ['Superseded', null, null]);
     assert.equal(recordOf(r, p.Run).State, 'Accepted');
+    remove(r.Deps, p.Run, true);
+    assert.equal(existsSync(p.Worktree), false);
+  } finally { await r.Done(); }
+});
+
+test('S62.6 review, close and delivery write nothing while a live launcher holds prepare.lock', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    makeFile(p.Worktree, 'b.txt');
+    const a = fake(r, p.Run);
+    writeFileSync(join(runsOf(r), 'prepare.lock'), JSON.stringify({ Work: 'other', Pid: 222, Started: 'b' }));
+    const api = procsOf([liveProc(222, 'b')]);
+    const before = bytesOf(r, p.Run);
+    await refused(() => reviewRun(r.Home, p.Run, 'm', a.EndSnapshot as string, undefined, api), 'PrepareBusy');
+    await refused(() => closeRun(r.Home, p.Run, 'rejected', 'm', 'no', undefined, api), 'PrepareBusy');
+    await refused(() => recordDelivery(r.Home, p.Run, null, '1', api), 'PrepareBusy');
+    assert.equal(bytesOf(r, p.Run), before);
   } finally { await r.Done(); }
 });
 

@@ -276,18 +276,18 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
 
 // ---- The other modes ----------------------------------------------------------------------------
 export function reviewed(deps: Deps, runId: string, reviewer: string, snapshot: string) {
-  const record = reviewRun(deps.Home, runId, reviewer, snapshot);
+  const record = reviewRun(deps.Home, runId, reviewer, snapshot, undefined, deps.Api);
   return { State: 'Reviewed', Run: record.Run, ReviewedSnapshot: record.ReviewedSnapshot };
 }
 export async function close(deps: Deps, runId: string, result: 'accepted' | 'rejected', reviewer: string, findingsFile: string | null) {
   const record = readRun(deps.Home, runId);
   if (record?.Attempts.some(a => a.Outcome === 'Running')) await settleRun(deps.Home, record, { Api: deps.Api, QuietMs: deps.QuietMs, Sleep: deps.Sleep });
   const findings = findingsFile === null ? '' : readFileSync(findingsFile, 'utf8');
-  const closed = closeRun(deps.Home, runId, result, reviewer, findings);
+  const closed = closeRun(deps.Home, runId, result, reviewer, findings, undefined, deps.Api);
   return { State: 'Closed', Run: closed.Run.Run, Result: result, Delivery: closed.Run.Delivery, EngineLine: closed.EngineLine };
 }
 export function delivered(deps: Deps, runId: string, commit: string | null, pullRequest: string | null) {
-  const record = recordDelivery(deps.Home, runId, commit, pullRequest);
+  const record = recordDelivery(deps.Home, runId, commit, pullRequest, deps.Api);
   return { State: record.Delivery, Run: record.Run, Commit: record.Commit, PullRequest: record.PullRequest };
 }
 export function show(deps: Deps, runId: string) {
