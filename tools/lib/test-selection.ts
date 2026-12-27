@@ -7,7 +7,7 @@ import { posix } from 'node:path';
 // A change to any of these can affect every test, so it selects them all.
 export const SELECT_ALL_PATHS: readonly string[] = [
   'package.json', 'package-lock.json', 'tsconfig.json', 'tools/package.json',
-  'tools/test-runner.ts', 'tools/lib/test-run.ts', 'tools/lib/test-reporter.ts', 'tools/lib/test-selection.ts',
+  'tools/test-runner.ts', 'tools/lib/test-run.ts', 'tools/lib/test-reporter.ts', 'tools/lib/test-progress.ts', 'tools/lib/test-selection.ts',
 ];
 
 // Tests that walk a folder or build a path inside it from parts, which the textual scan cannot see:
