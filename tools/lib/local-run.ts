@@ -381,12 +381,35 @@ export async function settleRun(home: string, record: RunRecord, deps: SettleDep
 const prepareLockFile = (home: string) => join(runsDir(home), 'prepare.lock');
 interface PrepareHolder { Work: string; Pid: number; Started: string }
 
+// A take lasts milliseconds, so a day-old temporary or claim file belongs to a process that was killed during one (#676).
+const LEFTOVER_MS = 24 * 60 * 60 * 1000;
+function sweepLeftovers(home: string): void {
+  const dir = runsDir(home);
+  // Gone meanwhile or held: tidying never stops or stalls a run, and the next take tries again.
+  const quietly = (act: () => void) => { try { act(); } catch { /* left for the next take */ } };
+  quietly(() => {
+    for (const name of readdirSync(dir)) {
+      if (!/^(?:prepare\.)?lock\..+\.(?:tmp|claim)$/.test(name)) continue;
+      quietly(() => {
+        const path = join(dir, name);
+        // A claim on the bytes its lock holds now still protects them; the next take of that lock removes it.
+        const claim = /^(.+)\.([0-9a-f]{16})\.claim$/.exec(name);
+        if (claim && existsSync(join(dir, claim[1])) && sha(readFileSync(join(dir, claim[1]), 'utf8')).slice(0, 16) === claim[2]) return;
+        if (Date.now() - statSync(path).mtimeMs > LEFTOVER_MS) removePath(path, { Force: true, TimeoutMs: 0 });
+      });
+    }
+  });
+}
+
 function takePrepareLock(home: string, work: string, api: ProcessApi): () => void {
   mkdirSync(runsDir(home), { recursive: true });
   const file = prepareLockFile(home);
   const mine: PrepareHolder = { Work: work, ...(() => { const s = selfIdentity(api); return { Pid: s.Pid, Started: s.Started }; })() };
   const current = takeLock<PrepareHolder>(file, JSON.stringify(mine), held => isAlive(api.List(), held.Pid, held.Started));
-  if (current === null) return () => { removePath(file, { Force: true }); };
+  if (current === null) {
+    sweepLeftovers(home);
+    return () => { removePath(file, { Force: true }); };
+  }
   if (current === 'Raced') throw new Refusal('PrepareBusy', 'Another launcher took prepare.lock while this one was starting.');
   throw new Refusal('PrepareBusy', `A prepare, removal or run record write for '${current.Work}' is running (process ${current.Pid}).`);
 }
