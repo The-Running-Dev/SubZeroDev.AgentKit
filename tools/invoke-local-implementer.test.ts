@@ -9,7 +9,7 @@ import { claude, filesUnder, KEY, quiet, recordOf, rig } from './lib/local-rig.t
 import { removePath } from './lib/held-files.ts';
 import type { Rig } from './lib/local-rig.ts';
 import { startStandIn } from './lib/stand-in-engine.ts';
-import { planLaunch, proveIsolation, Refusal, runClient } from './lib/local-launch.ts';
+import { planLaunch, proveIsolation, Refusal, runClient, scrub } from './lib/local-launch.ts';
 import { gitIn, listProcesses, systemProcesses } from './lib/local-run.ts';
 import type { Proc, ProcessApi } from './lib/local-run.ts';
 import { run } from './lib/process.ts';
@@ -329,24 +329,86 @@ test('S61.8 a first attempt that cannot be launched is refused by code with no p
   } finally { await r.Done(); }
 });
 
-test('S61.9 an unproven version is proved once, refused with what got through when it fails, and recorded only when it passes', needsClaude, async () => {
+/** A client in Node's clothes: it answers --version, then changes one file or dies, as state.json beside it says. */
+function fixtureClient(r: Rig) {
+  const script = join(r.Home, 'fixture-claude.cjs'), state = join(r.Home, 'fixture-state.json');
+  writeFileSync(script, [
+    "const { readFileSync, writeFileSync } = require('node:fs');",
+    "const { join } = require('node:path');",
+    "const state = JSON.parse(readFileSync(join(__dirname, 'fixture-state.json'), 'utf8'));",
+    "if (process.argv.includes('--version')) console.log(state.Version + ' (fixture)');",
+    "else process.stdin.resume().on('end', () => {",
+    "  if (state.Error) { process.stderr.write(state.Error); process.exitCode = 3; return; }",
+    "  writeFileSync(state.File, 'changed by the fixture client\\n');",
+    "  console.log(JSON.stringify({ type: 'result' }));",
+    "});",
+  ].join('\n'));
+  const set = (next: { Version: string; File?: string; Error?: string }) => writeFileSync(state, JSON.stringify(next));
+  return { Path: script, Set: set };
+}
+
+/** A proof that records which version it was asked about. */
+function proofs(passed: boolean, asked: string[]) {
+  return async (_home: string, c: { Version: string }) => {
+    asked.push(c.Version);
+    return { Version: c.Version, Passed: passed, Failed: passed ? [] : ['the second server received a request'] };
+  };
+}
+
+const ended = (number: number, result: unknown) => `attempt ${number}: ${scrub(JSON.stringify(result), KEY)}`;
+const provenAt = (r: Rig): string[] => {
+  const file = join(runsOf(r), 'proven.json');
+  return existsSync(file) ? Object.keys(JSON.parse(readFileSync(file, 'utf8'))) : [];
+};
+
+test('S61.9 a failed proof names what got through, consumes no attempt and is not recorded; a passing one is recorded and reused', async () => {
   const r = await rig();
   try {
-    const p = prepare(r.Deps, r.Repo, 'local1', r.Request, false);
+    const client = fixtureClient(r);
+    const deps = { ...r.Deps, ClaudePath: client.Path };
+    const p = prepare(deps, r.Repo, 'local1', r.Request, false);
     removeTree(join(runsOf(r), 'proven.json'));
-    const failing = { ...r.Deps, Prove: async () => ({ Version: claude!.Version, Passed: false, Failed: ['the second server received a request'] }) };
-    const e = await refused(() => attempt(failing, p.Run), 'IsolationUnproven');
-    assert.match(e.message, /second server received a request/);
-    assert.equal(r.Engine.Requests.length, 0); assert.equal(recordOf(r, p.Run).Attempts.length, 0);
-    assert.ok(!existsSync(join(runsOf(r), 'proven.json')));
-    let proofs = 0;
-    const passing = { ...r.Deps, Prove: async () => { proofs++; return { Version: claude!.Version, Passed: true, Failed: [] }; } };
-    r.Engine.Add(write(p, 'b.txt'), { Text: 'Done.' });
-    assert.equal((await attempt(passing, p.Run)).State, 'Finished');
-    assert.ok(JSON.parse(readFileSync(join(runsOf(r), 'proven.json'), 'utf8'))[claude!.Version]);
-    r.Engine.Add(write(p, 'c.txt'), { Text: 'Done.' });
-    assert.equal((await attempt(passing, p.Run)).State, 'Finished');
-    assert.equal(proofs, 1, 'a version that is recorded is not proved again');
+    const asked: string[] = [];
+    client.Set({ Version: '1.0.0', File: join(p.Worktree, 'b.txt') });
+    const e = await refused(() => attempt({ ...deps, Prove: proofs(false, asked) }, p.Run), 'IsolationUnproven');
+    assert.match(e.message, /1\.0\.0 .*second server received a request/);
+    assert.equal(recordOf(r, p.Run).Attempts.length, 0);
+    assert.deepEqual(provenAt(r), []);
+
+    const first = await attempt({ ...deps, Prove: proofs(true, asked) }, p.Run);
+    assert.equal(first.State, 'Finished', ended(1, first));
+    assert.deepEqual(provenAt(r), ['1.0.0']);
+    client.Set({ Version: '1.0.0', File: join(p.Worktree, 'c.txt') });
+    const second = await attempt({ ...deps, Prove: proofs(true, asked) }, p.Run);
+    assert.equal(second.State, 'Finished', ended(2, second));
+    assert.deepEqual(asked, ['1.0.0', '1.0.0'], 'the refused proof and the passing one; the recorded version is not proved again');
+  } finally { await r.Done(); }
+});
+
+test('S61.9 another version is proved again, and an attempt that fails afterwards keeps the proof and says why, without the key', async () => {
+  const r = await rig();
+  try {
+    const client = fixtureClient(r);
+    const deps = { ...r.Deps, ClaudePath: client.Path };
+    const p = prepare(deps, r.Repo, 'local1', r.Request, false);
+    removeTree(join(runsOf(r), 'proven.json'));
+    const asked: string[] = [];
+    client.Set({ Version: '1.0.0', File: join(p.Worktree, 'b.txt') });
+    const first = await attempt({ ...deps, Prove: proofs(true, asked) }, p.Run);
+    assert.equal(first.State, 'Finished', ended(1, first));
+
+    client.Set({ Version: '2.0.0', Error: `the client broke while holding ${KEY}` });
+    await refused(() => attempt({ ...deps, Prove: proofs(false, asked) }, p.Run), 'IsolationUnproven');
+    assert.equal(recordOf(r, p.Run).Attempts.length, 1);
+    assert.deepEqual(provenAt(r), ['1.0.0']);
+
+    const second = await attempt({ ...deps, Prove: proofs(true, asked) }, p.Run);
+    assert.equal(second.State, 'Failed', ended(2, second));
+    assert.equal(second.Outcome, 'EngineError', ended(2, second));
+    assert.match(second.Detail, /without a result \(exit 3\)\. the client broke while holding \[key\]/);
+    for (const form of formsOf(KEY)) assert.ok(!JSON.stringify(second).includes(form), 'the diagnostics carry no form of the key');
+    assert.deepEqual(provenAt(r), ['1.0.0', '2.0.0']);
+    assert.deepEqual(asked, ['1.0.0', '2.0.0', '2.0.0']);
   } finally { await r.Done(); }
 });
 
