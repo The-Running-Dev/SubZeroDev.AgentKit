@@ -709,15 +709,27 @@ export function sessionMayRun(home: string, record: RunRecord): boolean {
   return latest.Outcome !== 'Running' && latest.EndSnapshot !== null && record.ReviewedSnapshot === latest.EndSnapshot;
 }
 
-/** What the branch and the repository's pull requests already hold for an accepted run. */
+/** What the branch and the repository's pull requests already hold for an accepted run. A git call
+ *  that fails is refused, since "nothing delivered" would have the session commit again; exit 1 is
+ *  git answering no. */
 export function deliveredSoFar(record: RunRecord, runner: Runner = run): { Commit: string | null; PullRequest: string | null } {
   const latest = latestAttempt(record);
+  // A git that never started also exits 1, with the reason on stderr.
+  const ask = (args: string[], saysNo = (r: { code: number; stderr: string }) => r.code === 1 && !r.stderr.trim()) => {
+    const r = gitIn(record.Repository, args, runner);
+    if (r.code !== 0 && !saysNo(r)) throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${r.code}): ${r.stderr.trim()}`);
+    return r;
+  };
   let commit = record.Commit;
   if (!commit && latest?.EndTree) {
-    const list = gitIn(record.Repository, ['rev-list', '--reverse', `refs/heads/${record.Branch}`, `^${latest.StartHead}`], runner);
-    for (const id of list.code === 0 ? list.stdout.split('\n').map(l => l.trim()).filter(Boolean) : []) {
-      const tree = gitIn(record.Repository, ['rev-parse', `${id}^{tree}`], runner);
-      if (tree.code === 0 && tree.stdout.trim() === latest.EndTree) { commit = id; break; }
+    const branch = `refs/heads/${record.Branch}`;
+    // A branch deleted after delivery holds nothing, and rev-list would fail on it. Not rev-parse,
+    // which answers a locked or unreadable ref as it answers a missing one; show-ref exits 2 only
+    // for a missing one.
+    if (ask(['show-ref', '--exists', branch], r => r.code === 2).code === 0) {
+      for (const id of ask(['rev-list', '--reverse', branch, `^${latest.StartHead}`]).stdout.split('\n').map(l => l.trim()).filter(Boolean)) {
+        if (ask(['rev-parse', `${id}^{tree}`]).stdout.trim() === latest.EndTree) { commit = id; break; }
+      }
     }
   }
   let pullRequest = record.PullRequest;
@@ -725,7 +737,10 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run): { Commi
     const listed = createGh(runner).json<{ number: number; headRefOid: string }[]>(['pr', 'list', '--head', record.Branch, '--state', 'all', '--json', 'number,headRefOid', '--limit', '100'], { Cwd: record.Repository });
     const prs = listed.Ok && Array.isArray(listed.Data) ? listed.Data : [];
     for (const pr of prs.sort((a, b) => a.number - b.number)) {
-      const ok = pr.headRefOid === commit || gitIn(record.Repository, ['merge-base', '--is-ancestor', commit, pr.headRefOid], runner).code === 0;
+      // A head this repository has not fetched cannot be shown to descend from the commit.
+      const ok = pr.headRefOid === commit
+        || (ask(['rev-parse', '--verify', '--quiet', `${pr.headRefOid}^{commit}`]).code === 0
+          && ask(['merge-base', '--is-ancestor', commit, pr.headRefOid]).code === 0);
       if (ok) { pullRequest = String(pr.number); break; }
     }
   }
