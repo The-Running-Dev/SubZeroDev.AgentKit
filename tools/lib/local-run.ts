@@ -709,6 +709,9 @@ export function sessionMayRun(home: string, record: RunRecord): boolean {
   return latest.Outcome !== 'Running' && latest.EndSnapshot !== null && record.ReviewedSnapshot === latest.EndSnapshot;
 }
 
+// Git quotes a remote's URL in its errors, and a token can be the URL's user name.
+const noUserinfo = (text: string) => text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s]*@/gi, '$1');
+
 /** What the branch and the repository's pull requests already hold for an accepted run. A git call
  *  that fails is refused, since "nothing delivered" would have the session commit again; exit 1 is
  *  git answering no. */
@@ -717,17 +720,22 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run): { Commi
   // A git that never started also exits 1, with the reason on stderr.
   const ask = (args: string[], saysNo = (r: { code: number; stderr: string }) => r.code === 1 && !r.stderr.trim()) => {
     const r = gitIn(record.Repository, args, runner);
-    if (r.code !== 0 && !saysNo(r)) throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${r.code}): ${r.stderr.trim()}`);
+    if (r.code !== 0 && !saysNo(r)) throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${r.code}): ${noUserinfo(r.stderr.trim())}`);
     return r;
   };
   let commit = record.Commit;
-  if (!commit && latest?.EndTree) {
+  if (!commit && latest) {
     const branch = `refs/heads/${record.Branch}`;
     // A branch deleted after delivery holds nothing, and rev-list would fail on it. Not rev-parse,
     // which answers a locked or unreadable ref as it answers a missing one; show-ref exits 2 only
     // for a missing one.
     if (ask(['show-ref', '--exists', branch], r => r.code === 2).code === 0) {
-      for (const id of ask(['rev-list', '--reverse', branch, `^${latest.StartHead}`]).stdout.split('\n').map(l => l.trim()).filter(Boolean)) {
+      const ids = ask(['rev-list', '--reverse', branch, `^${latest.StartHead}`]).stdout.split('\n').map(l => l.trim()).filter(Boolean);
+      // With no tree to compare, a commit on the branch cannot be told apart from the delivery.
+      if (ids.length && !latest.EndTree) {
+        throw new Refusal('GitFailed', `Attempt ${latest.Number} of run ${record.Run} recorded no tree, since git failed when it ended, so none of the ${ids.length} commit(s) on ${record.Branch} since it started can be told apart as its delivery; find the commit and record it with --delivered ${record.Run} --commit <sha>; if none of them is the delivery, commit the reviewed edits and record that commit.`);
+      }
+      for (const id of ids) {
         if (ask(['rev-parse', `${id}^{tree}`]).stdout.trim() === latest.EndTree) { commit = id; break; }
       }
     }
@@ -737,11 +745,14 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run): { Commi
     const listed = createGh(runner).json<{ number: number; headRefOid: string }[]>(['pr', 'list', '--head', record.Branch, '--state', 'all', '--json', 'number,headRefOid', '--limit', '100'], { Cwd: record.Repository });
     const prs = listed.Ok && Array.isArray(listed.Data) ? listed.Data : [];
     for (const pr of prs.sort((a, b) => a.number - b.number)) {
-      // A head this repository has not fetched cannot be shown to descend from the commit.
-      const ok = pr.headRefOid === commit
-        || (ask(['rev-parse', '--verify', '--quiet', `${pr.headRefOid}^{commit}`]).code === 0
-          && ask(['merge-base', '--is-ancestor', commit, pr.headRefOid]).code === 0);
-      if (ok) { pullRequest = String(pr.number); break; }
+      if (pr.headRefOid !== commit && ask(['rev-parse', '--verify', '--quiet', `${pr.headRefOid}^{commit}`]).code !== 0) {
+        // Pushed to from elsewhere, so not held here: fetch the objects only, since only they can
+        // answer. No branch, tracking ref, tag or FETCH_HEAD is written.
+        const args = ['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', 'origin', pr.headRefOid];
+        const fetched = runner('git', ['-C', record.Repository, ...args], { timeout: 120_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+        if (fetched.code !== 0) throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${fetched.code}), so pull request ${pr.number} cannot be compared with ${commit}: ${noUserinfo(fetched.stderr.trim())}. If that pull request is this delivery's, record it with --delivered ${record.Run} --pull-request ${pr.number}; if not, make git ${args.join(' ')} work and run --show again.`);
+      }
+      if (pr.headRefOid === commit || ask(['merge-base', '--is-ancestor', commit, pr.headRefOid]).code === 0) { pullRequest = String(pr.number); break; }
     }
   }
   return { Commit: commit, PullRequest: pullRequest };
