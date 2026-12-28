@@ -1028,6 +1028,21 @@ test('--show refuses GitFailed for commits on the branch of a run that recorded 
   } finally { await r.Done(); }
 });
 
+test('--show keeps a token in the remote URL out of its GitFailed refusals', async () => {
+  const r = await rig();
+  try {
+    const { p } = pushed(r);
+    const stderr = "fatal: could not read Password for 'http://FAKETOKEN123@127.0.0.1:1': terminal prompts disabled";
+    for (const fails of ['fetch', 'show-ref']) {
+      const gh = ghRunner([{ number: 6, headRefOid: '1'.repeat(40) }]);
+      const runner: Runner = (command, args, options) => args.includes(fails) ? { code: 128, found: true, stdout: '', stderr } : gh(command, args, options);
+      const { message } = await refused(() => show({ ...r.Deps, Runner: runner }, p.Run), 'GitFailed');
+      assert.doesNotMatch(message, /FAKETOKEN123/);
+      assert.match(message, /'http:\/\/127\.0\.0\.1:1'/);
+    }
+  } finally { await r.Done(); }
+});
+
 // ---- S62.7 --remove ------------------------------------------------------------------------------------------------
 test('S62.7 --remove on a worktree with uncommitted changes is WorktreeDirty and removes nothing; --discard removes it and the record and logs stay', async () => {
   const r = await rig();

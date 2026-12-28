@@ -709,6 +709,9 @@ export function sessionMayRun(home: string, record: RunRecord): boolean {
   return latest.Outcome !== 'Running' && latest.EndSnapshot !== null && record.ReviewedSnapshot === latest.EndSnapshot;
 }
 
+// Git quotes a remote's URL in its errors, and a token can be the URL's user name.
+const noUserinfo = (text: string) => text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s]*@/gi, '$1');
+
 /** What the branch and the repository's pull requests already hold for an accepted run. A git call
  *  that fails is refused, since "nothing delivered" would have the session commit again; exit 1 is
  *  git answering no. */
@@ -717,7 +720,7 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run): { Commi
   // A git that never started also exits 1, with the reason on stderr.
   const ask = (args: string[], saysNo = (r: { code: number; stderr: string }) => r.code === 1 && !r.stderr.trim()) => {
     const r = gitIn(record.Repository, args, runner);
-    if (r.code !== 0 && !saysNo(r)) throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${r.code}): ${r.stderr.trim()}`);
+    if (r.code !== 0 && !saysNo(r)) throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${r.code}): ${noUserinfo(r.stderr.trim())}`);
     return r;
   };
   let commit = record.Commit;
@@ -747,7 +750,7 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run): { Commi
         // answer. No branch, tracking ref, tag or FETCH_HEAD is written.
         const args = ['fetch', '--no-tags', '--no-write-fetch-head', 'origin', pr.headRefOid];
         const fetched = runner('git', ['-C', record.Repository, ...args], { timeout: 120_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
-        if (fetched.code !== 0) throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${fetched.code}), so pull request ${pr.number} cannot be compared with ${commit}: ${fetched.stderr.trim()}`);
+        if (fetched.code !== 0) throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${fetched.code}), so pull request ${pr.number} cannot be compared with ${commit}: ${noUserinfo(fetched.stderr.trim())}`);
       }
       if (pr.headRefOid === commit || ask(['merge-base', '--is-ancestor', commit, pr.headRefOid]).code === 0) { pullRequest = String(pr.number); break; }
     }
