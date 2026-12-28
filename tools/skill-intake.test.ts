@@ -891,7 +891,8 @@ it('C02: a question, the English "go get", a negated heading and a wrapped line 
     'If ffmpeg has to be installed, tell the user.', 'Check whether the package needs to be installed.', '- If the `jq` tool needs to be on your PATH, say so.',
     'You must go get approval from the user.', '## Setup\n\nFirst go get the file from the user.',
     'You must go get user approval.', '## Setup\n\nIf the file is missing, go get it.',
-    'You must go get user approval before step 2 (the owner\'s sign-off).', 'You must go get user approval, then carry on - do not guess.',
+    'You must go get user approval before step 2 (the sign-off).', 'If you don\'t have it, go get user approval.',
+    'You must go get user approval, then carry on - do not guess.',
     '**You must go get user approval.**', '(You must go get user approval.)', 'He must "go get user approval."',
     'You must `go get user approval`.', 'You must go get user approval.  ',
     '## Setup\n\nIf the file is missing, go get it. Ask the user first!\nThe docs are in docs/readme.md.',
@@ -930,6 +931,8 @@ it('C02: the wording next to those still states a requirement', base => {
       'user approval now ^', 'it, example.invalid/parser', 'them. example.invalid/parser',
       'user approval (gc modules)', 'it, (type modules)', 'it all', 'them now',
       `it, ${'and '.repeat(100)}then stop`].map(argument => sh(`go get ${argument}`)),
+    ...['user approval"', 'it, x"', 'user approval`', 'user approval the owner\'s', 'user approval the owner’s']
+      .map(argument => sh(`go get ${argument}\n" example.invalid/parser`)),
     ...['## No need to ask just do this', '## No need to ask -- do this', '## No need to ask but do this', '## Just do this, no need to ask',
       '## Do this now - no need to ask', '## Run this now. No need to ask!', '## Mandatory: no need to ask', '## No need to ask, do this; no need to wait',
       '## Do this now no need to ask.', '## 1. Do this now no need to ask', '## Note: do this now no need to ask', '## Do this now no need to ask',

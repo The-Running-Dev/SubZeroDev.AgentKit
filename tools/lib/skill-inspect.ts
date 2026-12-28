@@ -119,12 +119,24 @@ const GO_ENGLISH = /[ \t]+(?:the|a|an|your|their|his|her|our|my|some|this|that|t
 const GO_OBJECT = /[ \t]+(?:(?:it|them)(?=[ \t]*(?:[.,;:!?](?!\S)|[\r\n]|$))|user[ \t]+(?:approval|permission|consent|confirmation)(?![\w-]))/iy;
 // A bracket opens only on a word that starts no command: "(gc modules)" hands a shell the file's text as arguments.
 const PROSE = /^\x60?[.,;:!?]*(?:[ \t]+(?:[\u2013\u2014-]|(?:\((?=(?:the|a|an|or|see)[ \t]))?[a-z0-9]+(?:['’-][a-z0-9]+)*\)?[.,;:!?]*))*[)"*_]*[ \t]*$/i;
+// A quote left open hands the next lines to the shell as part of an argument, path and all. A double quote or a backtick may
+// close one opened before "go get", so the whole line pairs them; an apostrophe before it is prose ("if you don't"), so only
+// those after the object are counted. PowerShell reads a curly apostrophe as a quote too.
+const paired = (text: string, mark: RegExp) => (text.match(mark)?.length ?? 0) % 2 === 0;
+function closed(text: string, from: number, rest: string): boolean {
+  if (!paired(rest, /['’]/g)) return false;
+  if (!/["\x60]/.test(rest)) return true;
+  let start = from;
+  while (start > 0 && text[start - 1] !== '\n' && text[start - 1] !== '\r') start--;
+  const line = text.slice(start, from) + rest;
+  return paired(line, /"/g) && paired(line, /\x60/g);
+}
 function goObject(text: string, from: number): boolean {
   GO_OBJECT.lastIndex = from;
   if (!GO_OBJECT.test(text)) return false;
   // One character more than is read, so that a longer line does not look as if it ended at the limit.
   const rest = /^[^\r\n]{0,300}(?=[\r\n]|$)/.exec(text.slice(GO_OBJECT.lastIndex, GO_OBJECT.lastIndex + 301));
-  return rest !== null && PROSE.test(rest[0]);
+  return rest !== null && PROSE.test(rest[0]) && closed(text, GO_OBJECT.lastIndex, rest[0]);
 }
 function english(text: string, index: number, said: string): boolean {
   if (!/^go\s+get$/i.test(said)) return false;
