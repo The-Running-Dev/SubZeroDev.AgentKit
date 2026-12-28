@@ -714,17 +714,19 @@ export function sessionMayRun(home: string, record: RunRecord): boolean {
  *  git answering no. */
 export function deliveredSoFar(record: RunRecord, runner: Runner = run): { Commit: string | null; PullRequest: string | null } {
   const latest = latestAttempt(record);
-  const ask = (args: string[]) => {
+  // A git that never started also exits 1, with the reason on stderr.
+  const ask = (args: string[], saysNo = (r: { code: number; stderr: string }) => r.code === 1 && !r.stderr.trim()) => {
     const r = gitIn(record.Repository, args, runner);
-    // A git that never started also exits 1, with the reason on stderr.
-    if (r.code !== 0 && !(r.code === 1 && !r.stderr.trim())) throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${r.code}): ${r.stderr.trim()}`);
+    if (r.code !== 0 && !saysNo(r)) throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${r.code}): ${r.stderr.trim()}`);
     return r;
   };
   let commit = record.Commit;
   if (!commit && latest?.EndTree) {
     const branch = `refs/heads/${record.Branch}`;
-    // A branch deleted after delivery holds nothing, and rev-list would fail on it.
-    if (ask(['rev-parse', '--verify', '--quiet', branch]).code === 0) {
+    // A branch deleted after delivery holds nothing, and rev-list would fail on it. Not rev-parse,
+    // which answers a locked or unreadable ref as it answers a missing one; show-ref exits 2 only
+    // for a missing one.
+    if (ask(['show-ref', '--exists', branch], r => r.code === 2).code === 0) {
       for (const id of ask(['rev-list', '--reverse', branch, `^${latest.StartHead}`]).stdout.split('\n').map(l => l.trim()).filter(Boolean)) {
         if (ask(['rev-parse', `${id}^{tree}`]).stdout.trim() === latest.EndTree) { commit = id; break; }
       }

@@ -262,6 +262,8 @@ Context: `--show` on an accepted run read a failed git call as "nothing delivere
 Chosen: A new refusal, `GitFailed`, carrying the git command and its error; no attempt is used, and the
 caller reports it and stops. A missing branch, a pull request head the repository does not hold, and a
 commit that is not an ancestor still answer no. A failed `gh pr list` still gives no pull request.
+The branch is looked up with `git show-ref --exists` (git 2.43 or later; an older git is refused),
+because `rev-parse --verify --quiet` answers a locked or unreadable ref as it answers a missing one.
 Rejected: A field beside the null values, which a caller can ignore; retrying the git call, which hides
 what failed.
 

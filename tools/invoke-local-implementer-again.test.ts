@@ -907,19 +907,41 @@ test('--show refuses GitFailed when a git call it needs fails, rather than repor
     const failing = (match: (args: string[]) => boolean, code = 128, stderr = 'fatal: Permission denied'): Runner => (command, args, options) =>
       command === 'git' && match(args.slice(2)) ? { code, found: true, stdout: '', stderr } : gh(command, args, options);
     const cases: [string, Runner][] = [
-      ['the branch lookup', failing(g => g[0] === 'rev-parse' && g.includes(`refs/heads/work/w1`))],
+      ['the branch lookup', failing(g => g[0] === 'show-ref')],
       ['the commit list', failing(g => g[0] === 'rev-list')],
       ['a commit tree', failing(g => g[0] === 'rev-parse' && g[1] === `${c}^{tree}`)],
       ['the pull request head lookup', failing(g => g[0] === 'rev-parse' && g.includes(`${d}^{commit}`))],
       ['the ancestry check', failing(g => g[0] === 'merge-base')],
       // A process that never starts exits 1 as a missing ref does, but says why.
-      ['a git that does not start', failing(g => g[0] === 'rev-parse', 1, 'spawnSync git EACCES')],
+      ['a git that does not start', failing(g => g[0] === 'rev-list', 1, 'spawnSync git EACCES')],
     ];
     for (const [name, runner] of cases) {
       const error = await refused(() => show({ ...r.Deps, Runner: runner }, p.Run), 'GitFailed');
       assert.match(error.message, /Permission denied|EACCES/, name);
     }
     assert.deepEqual([show({ ...r.Deps, Runner: gh }, p.Run).Commit, show({ ...r.Deps, Runner: gh }, p.Run).PullRequest], [c, '5']);
+  } finally { await r.Done(); }
+});
+
+test('--show refuses GitFailed for a branch ref it cannot read, rather than taking the branch for gone', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    makeFile(p.Worktree, 'b.txt');
+    const a = fake(r, p.Run);
+    reviewRun(r.Home, p.Run, 'm', a.EndSnapshot as string);
+    closeRun(r.Home, p.Run, 'accepted', 'm', '');
+    const c = commitIn(p.Worktree, 'b.txt', 'edit\n', 'delivery');
+    const ref = join(r.Repo, '.git', 'refs', 'heads', 'work', 'w1');
+    const windows = process.platform === 'win32';
+    const access = (denied: boolean) => windows
+      ? run('icacls', [ref, denied ? '/deny' : '/remove:d', denied ? `${process.env.USERNAME}:(R)` : String(process.env.USERNAME)])
+      : run('chmod', [denied ? '000' : '644', ref]);
+    assert.equal(access(true).code, 0);
+    try {
+      await refused(() => show({ ...r.Deps, Runner: ghRunner([]) }, p.Run), 'GitFailed');
+    } finally { access(false); }
+    assert.equal(show({ ...r.Deps, Runner: ghRunner([]) }, p.Run).Commit, c);
   } finally { await r.Done(); }
 });
 
