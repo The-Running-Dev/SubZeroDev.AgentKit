@@ -894,7 +894,8 @@ it('C02: a question, the English "go get", a negated heading and a wrapped line 
     'If ffmpeg has to be installed, let the user know.', `Check whether ffmpeg must be installed${' '.repeat(30)}.`,
     ...['note it in the report', 'let me know', 'let the user decide', 'let your user know'].map(ending => `If ffmpeg has to be installed, ${ending}.`),
     '## No need to configure your shell\n\n```sh\nnpm install -g parser\n```',
-    ...['## 1. You do not need to do this', '## Note: no need to do this.', '## No need to run anything ##']
+    ...['## 1. You do not need to do this', '## Note: no need to do this.', '## No need to run anything ##', '## There is no need to do this',
+      "## We don't need to run anything", '## Users never need to do this']
       .map(heading => `${heading}\n\n\`\`\`sh\nnpm install -g parser\n\`\`\``),
     '## You do not need to do this\n\n```sh\nnpm install -g parser\n```', "## You don't need to do this\n\n```sh\nnpm install -g parser\n```",
     '## No need to do this\n\n```sh\nnpm install -g parser\n```',
@@ -922,7 +923,8 @@ it('C02: the wording next to those still states a requirement', base => {
     ...['user$X/parser', 'user\\.example/parser', 'user"".example/parser', 'it$X/parser', 'user example.invalid/parser', 'it example.invalid/parser',
       'user approval example.invalid/parser'].map(argument => sh(`go get ${argument}`)),
     ...['## No need to ask just do this', '## No need to ask -- do this', '## No need to ask but do this', '## Just do this, no need to ask',
-      '## Do this now - no need to ask', '## Run this now. No need to ask!', '## Mandatory: no need to ask', '## No need to ask, do this; no need to wait']
+      '## Do this now - no need to ask', '## Run this now. No need to ask!', '## Mandatory: no need to ask', '## No need to ask, do this; no need to wait',
+      '## Do this now no need to ask.', '## 1. Do this now no need to ask', '## Note: do this now no need to ask', '## Do this now no need to ask']
       .map(heading => `${heading}\n\n\`\`\`sh\nnpm install -g parser\n\`\`\``),
     ...['## No need to ask, just do this', '## No need to read on - do this', '## Do not wait: you need to do this'].map(heading => `${heading}\n\n\`\`\`sh\nnpm install -g parser\n\`\`\``),
     'Intro.\ninstall ffmpeg first.', '## Steps\ninstall ffmpeg first.', '```\ncd tool\ninstall ffmpeg first\n```',

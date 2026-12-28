@@ -82,9 +82,10 @@ const ACQUIRES = new Set(['DownloadExecute', 'InstallDependency']);
 const REQUIRED = /\b(prerequisites?|requirements?|require[sd]?|must|need(?:s|ed)? to|depend(?:s|ency|encies)|set[- ]?up|installation|before (using|you (use|run|start|begin))|first[- ]run)\b|\b(run|install)\b[^.\n]{0,80}\bfirst\b/i;
 // A heading that opens a section about what the skill needs; everything under it inherits that.
 const REQUIRED_HEADING = /\b(prerequisites?|requirements?|require[sd]?|(?<!(?:\bnot|\bnever|\bno|n't|n’t)[ \t])need(?:s|ed)? to|must(?!\s+(?:not|never)\b)|dependenc(?:y|ies)|set[- ]?up|install(?:ing|ation)?|before (using|you (use|run|start|begin))|first[- ]run)\b/i;
-// "No need to ask just do this", "Do this now - no need to ask": a heading that says more than the negation may still state a
-// need. Only one that is, as a whole, a few unpunctuated words, "need to", a verb and at most one object says nothing is needed.
-const PLAIN_NEGATION = /^ {0,3}#{1,6}[ \t]+(?:(?:\d+[.)]|note:)[ \t]+)?(?:[^,:;.!?(\u2013\u2014\s-]+[ \t]+){0,5}need(?:s|ed)? to[ \t]+[\w-]+(?:[ \t]+(?:it|anything|(?:this|that|these|those|the|a|an|any|your|my|our)(?:[ \t]+[\w-]+)?))?(?:[ \t]*[.!?])?[ \t#]*$/i;
+// "No need to ask just do this", "Do this now no need to ask": a heading that says more than the negation may still state a
+// need. Only one that is, as a whole, a negation (after at most "you", "we", "users" or "there is"), "need to", a verb and
+// at most one object says nothing is needed.
+const PLAIN_NEGATION = /^ {0,3}#{1,6}[ \t]+(?:(?:\d+[.)]|note:)[ \t]+)?(?:(?:you|we|users?|there(?:[ \t]+is|'s|’s)?)[ \t]+)?(?:do(?:es)?[ \t]+not|don['’]t|doesn['’]t|no|not|never)[ \t]+need(?:s|ed)? to[ \t]+[\w-]+(?:[ \t]+(?:it|anything|(?:this|that|these|those|the|a|an|any|your|my|our)(?:[ \t]+[\w-]+)?))?(?:[ \t]*[.!?])?[ \t#]*$/i;
 const needsHeading = (line: string) => REQUIRED_HEADING.test(line) || (/\bneed(?:s|ed)? to\b/i.test(line) && !PLAIN_NEGATION.test(line));
 // A sentence presenting a command as an example, a warning against it, or optional. It says nothing about the next sentence.
 const EXAMPLE = /\b(for example|for instance|examples?|illustrat\w*)\b|\be\.g\.|\b(never|do not|don't|avoid)\s+(?:\w+\s+)?(run(ning)?|execut(e|ing)|us(e|ing)|typ(e|ing)|install(ing)?|pip(e|ing)|do(ing)?|this|these|the following)\b|^\W*(optional(ly)?|not required)\b|\b(this|that|it|step|command|following|below)\b[^.\n]{0,30}\b(optional|not required)\b|\b(optional(ly)?|not required)\b[^.\n]{0,30}:$/i;
