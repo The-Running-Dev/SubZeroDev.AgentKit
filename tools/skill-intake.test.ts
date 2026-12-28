@@ -891,6 +891,8 @@ it('C02: a question, the English "go get", a negated heading and a wrapped line 
     'If ffmpeg has to be installed, tell the user.', 'Check whether the package needs to be installed.', '- If the `jq` tool needs to be on your PATH, say so.',
     'You must go get approval from the user.', '## Setup\n\nFirst go get the file from the user.',
     'You must go get user approval.', '## Setup\n\nIf the file is missing, go get it.',
+    'You must go get user approval before step 2 (the owner\'s sign-off).', 'You must go get user approval, then carry on - do not guess.',
+    '## Setup\n\nIf the file is missing, go get it. Ask the user first!\nThe docs are in docs/readme.md.',
     'If ffmpeg has to be installed, let the user know.', `Check whether ffmpeg must be installed${' '.repeat(30)}.`,
     ...['note it in the report', 'let me know', 'let the user decide', 'let your user know'].map(ending => `If ffmpeg has to be installed, ${ending}.`),
     '## No need to configure your shell\n\n```sh\nnpm install -g parser\n```',
@@ -921,7 +923,10 @@ it('C02: the wording next to those still states a requirement', base => {
     'If something must be installed, note that it is ffmpeg.', 'If something must be installed, let it be ffmpeg.',
     `Verify whether ffmpeg must be installed${' '.repeat(24)}because it must.`,
     ...['user$X/parser', 'user\\.example/parser', 'user"".example/parser', 'it$X/parser', 'user example.invalid/parser', 'it example.invalid/parser',
-      'user approval example.invalid/parser'].map(argument => sh(`go get ${argument}`)),
+      'user approval example.invalid/parser', 'user approval now example.invalid/parser', 'user approval, then example.invalid/parser',
+      'user approval now $MODULE', 'user approval now %MODULE%', 'user approval now `cat modules`', 'user approval now \\',
+      'user approval now ^', 'it, example.invalid/parser', 'them. example.invalid/parser',
+      `it, ${'and '.repeat(100)}then stop`].map(argument => sh(`go get ${argument}`)),
     ...['## No need to ask just do this', '## No need to ask -- do this', '## No need to ask but do this', '## Just do this, no need to ask',
       '## Do this now - no need to ask', '## Run this now. No need to ask!', '## Mandatory: no need to ask', '## No need to ask, do this; no need to wait',
       '## Do this now no need to ask.', '## 1. Do this now no need to ask', '## Note: do this now no need to ask', '## Do this now no need to ask',
@@ -959,7 +964,7 @@ it('C05: a required command block no pattern names leaves the closure incomplete
 });
 
 it('C02: many commands in one long paragraph or line are inspected in linear time', base => {
-  const files = needs(`# no need to x${' '.repeat(200000)}z\n\nYou must do this:\n${'npx a\n'.repeat(60000)}\n${'iex '.repeat(20000)}`);
+  const files = needs(`# no need to x${' '.repeat(200000)}z\n\nYou must do this:\n${'npx a\n'.repeat(60000)}\n${'iex '.repeat(20000)}\n${'go get it, '.repeat(20000)}`);
   const from = performance.now();
   report(base, files);
   assert.ok(performance.now() - from < 10_000); // clock-ok: quadratic work here took over half a minute, linear work well under a second
