@@ -721,13 +721,18 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run): { Commi
     return r;
   };
   let commit = record.Commit;
-  if (!commit && latest?.EndTree) {
+  if (!commit && latest) {
     const branch = `refs/heads/${record.Branch}`;
     // A branch deleted after delivery holds nothing, and rev-list would fail on it. Not rev-parse,
     // which answers a locked or unreadable ref as it answers a missing one; show-ref exits 2 only
     // for a missing one.
     if (ask(['show-ref', '--exists', branch], r => r.code === 2).code === 0) {
-      for (const id of ask(['rev-list', '--reverse', branch, `^${latest.StartHead}`]).stdout.split('\n').map(l => l.trim()).filter(Boolean)) {
+      const ids = ask(['rev-list', '--reverse', branch, `^${latest.StartHead}`]).stdout.split('\n').map(l => l.trim()).filter(Boolean);
+      // With no tree to compare, a commit on the branch cannot be told apart from the delivery.
+      if (ids.length && !latest.EndTree) {
+        throw new Refusal('GitFailed', `Attempt ${latest.Number} of run ${record.Run} recorded no tree, since git failed when it ended, so none of the ${ids.length} commit(s) on ${record.Branch} since it started can be told apart as its delivery; find the commit and record it with --delivered ${record.Run} --commit <sha>.`);
+      }
+      for (const id of ids) {
         if (ask(['rev-parse', `${id}^{tree}`]).stdout.trim() === latest.EndTree) { commit = id; break; }
       }
     }
@@ -737,11 +742,14 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run): { Commi
     const listed = createGh(runner).json<{ number: number; headRefOid: string }[]>(['pr', 'list', '--head', record.Branch, '--state', 'all', '--json', 'number,headRefOid', '--limit', '100'], { Cwd: record.Repository });
     const prs = listed.Ok && Array.isArray(listed.Data) ? listed.Data : [];
     for (const pr of prs.sort((a, b) => a.number - b.number)) {
-      // A head this repository has not fetched cannot be shown to descend from the commit.
-      const ok = pr.headRefOid === commit
-        || (ask(['rev-parse', '--verify', '--quiet', `${pr.headRefOid}^{commit}`]).code === 0
-          && ask(['merge-base', '--is-ancestor', commit, pr.headRefOid]).code === 0);
-      if (ok) { pullRequest = String(pr.number); break; }
+      if (pr.headRefOid !== commit && ask(['rev-parse', '--verify', '--quiet', `${pr.headRefOid}^{commit}`]).code !== 0) {
+        // Pushed to from elsewhere, so not held here: fetch the objects only, since only they can
+        // answer. No branch, tracking ref, tag or FETCH_HEAD is written.
+        const args = ['fetch', '--no-tags', '--no-write-fetch-head', 'origin', pr.headRefOid];
+        const fetched = runner('git', ['-C', record.Repository, ...args], { timeout: 120_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+        if (fetched.code !== 0) throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${fetched.code}), so pull request ${pr.number} cannot be compared with ${commit}: ${fetched.stderr.trim()}`);
+      }
+      if (pr.headRefOid === commit || ask(['merge-base', '--is-ancestor', commit, pr.headRefOid]).code === 0) { pullRequest = String(pr.number); break; }
     }
   }
   return { Commit: commit, PullRequest: pullRequest };

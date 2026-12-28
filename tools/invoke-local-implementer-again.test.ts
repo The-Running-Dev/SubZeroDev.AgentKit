@@ -945,7 +945,7 @@ test('--show refuses GitFailed for a branch ref it cannot read, rather than taki
   } finally { await r.Done(); }
 });
 
-test('--show still reports nothing, without a refusal, for a branch that is gone and a pull request head this repository does not hold', async () => {
+test('--show still reports nothing, without a refusal, for a branch that is gone', async () => {
   const r = await rig();
   try {
     const p = first(r);
@@ -953,13 +953,78 @@ test('--show still reports nothing, without a refusal, for a branch that is gone
     const a = fake(r, p.Run);
     reviewRun(r.Home, p.Run, 'm', a.EndSnapshot as string);
     closeRun(r.Home, p.Run, 'accepted', 'm', '');
-    const c = commitIn(p.Worktree, 'b.txt', 'edit\n', 'delivery');
-    const unfetched = show({ ...r.Deps, Runner: ghRunner([{ number: 6, headRefOid: '1'.repeat(40) }]) }, p.Run);
-    assert.deepEqual([unfetched.Commit, unfetched.PullRequest], [c, null]);
+    commitIn(p.Worktree, 'b.txt', 'edit\n', 'delivery');
     remove(r.Deps, p.Run, true);
     git(r.Repo, 'branch', '-D', 'work/w1');
     const gone = show({ ...r.Deps, Runner: ghRunner([]) }, p.Run);
     assert.deepEqual([gone.Commit, gone.PullRequest], [null, null]);
+  } finally { await r.Done(); }
+});
+
+/** An accepted run whose delivery commit is made and pushed to a bare origin, with a second clone of it. */
+function pushed(r: Rig) {
+  const p = first(r);
+  makeFile(p.Worktree, 'b.txt');
+  const a = fake(r, p.Run);
+  reviewRun(r.Home, p.Run, 'm', a.EndSnapshot as string);
+  closeRun(r.Home, p.Run, 'accepted', 'm', '');
+  const commit = commitIn(p.Worktree, 'b.txt', 'edit\n', 'delivery');
+  const origin = join(r.Home, 'origin.git'), other = join(r.Home, 'other');
+  git(r.Home, 'clone', '-q', '--bare', r.Repo, origin);
+  git(r.Repo, 'remote', 'add', 'origin', origin);
+  git(r.Home, 'clone', '-q', origin, other);
+  git(other, 'config', 'user.name', 't'); git(other, 'config', 'user.email', 't@example.invalid');
+  /** A commit on top of `from` that only origin holds, under the ref GitHub keeps for a pull request head. */
+  const elsewhere = (from: string, n: number) => {
+    git(other, 'checkout', '-q', '--detach', from);
+    const head = commitIn(other, `e${n}.txt`, 'x\n', `pushed from elsewhere ${n}`);
+    git(other, 'push', '-q', 'origin', `HEAD:refs/pull/${n}/head`);
+    return head;
+  };
+  return { p, commit, elsewhere };
+}
+
+test('--show fetches a pull request head it does not hold and reports the pull request only when that head descends from the delivery', async () => {
+  const r = await rig();
+  try {
+    const { p, commit, elsewhere } = pushed(r);
+    const apart = elsewhere(git(r.Repo, 'rev-parse', 'main'), 5), beyond = elsewhere(commit, 6);
+    for (const head of [apart, beyond]) assert.notEqual(run('git', ['-C', r.Repo, 'cat-file', '-e', head]).code, 0);
+    const refs = () => git(r.Repo, 'for-each-ref');
+    const before = refs();
+    const shown = show({ ...r.Deps, Runner: ghRunner([{ number: 5, headRefOid: apart }, { number: 6, headRefOid: beyond }]) }, p.Run);
+    assert.deepEqual([shown.Commit, shown.PullRequest], [commit, '6']);
+    assert.equal(refs(), before);
+    assert.equal(existsSync(join(r.Repo, '.git', 'FETCH_HEAD')), false);
+  } finally { await r.Done(); }
+});
+
+test('--show refuses GitFailed for a pull request head it can neither find nor fetch', async () => {
+  const r = await rig();
+  try {
+    const { p } = pushed(r);
+    const gh = ghRunner([{ number: 6, headRefOid: '1'.repeat(40) }]);
+    await refused(() => show({ ...r.Deps, Runner: gh }, p.Run), 'GitFailed');
+    git(r.Repo, 'remote', 'remove', 'origin');
+    await refused(() => show({ ...r.Deps, Runner: gh }, p.Run), 'GitFailed');
+  } finally { await r.Done(); }
+});
+
+test('--show refuses GitFailed for commits on the branch of a run that recorded no tree, rather than reporting nothing delivered', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    makeFile(p.Worktree, 'b.txt');
+    const a = fake(r, p.Run, { EndTree: null });
+    reviewRun(r.Home, p.Run, 'm', a.EndSnapshot as string);
+    closeRun(r.Home, p.Run, 'accepted', 'm', '');
+    const deps = { ...r.Deps, Runner: ghRunner([]) };
+    const none = show(deps, p.Run);
+    assert.deepEqual([none.Commit, none.PullRequest], [null, null]);
+    const c = commitIn(p.Worktree, 'b.txt', 'edit\n', 'delivery');
+    assert.match((await refused(() => show(deps, p.Run), 'GitFailed')).message, /recorded no tree/);
+    recordDelivery(r.Home, p.Run, c, null, r.Deps.Api);
+    assert.equal(show(deps, p.Run).Commit, c);
   } finally { await r.Done(); }
 });
 
