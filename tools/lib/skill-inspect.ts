@@ -117,7 +117,8 @@ function asks(text: string, index: number, said: string): boolean {
 const GO_ENGLISH = /[ \t]+(?:the|a|an|your|their|his|her|our|my|some|this|that|these|those|approval|permission|consent|confirmation|help)(?![\w/@=-]|\.\w)/iy;
 // "it" and "them" must also end their clause.
 const GO_OBJECT = /[ \t]+(?:(?:it|them)(?=[ \t]*(?:[.,;:!?](?!\S)|[\r\n]|$))|user[ \t]+(?:approval|permission|consent|confirmation)(?![\w-]))/iy;
-const PROSE = /^\x60?[.,;:!?]*(?:[ \t]+(?:[\u2013\u2014-]|\(?[a-z0-9]+(?:['’-][a-z0-9]+)*\)?[.,;:!?]*))*[ \t]*$/i;
+// A bracket opens only on a word that starts no command: "(gc modules)" hands a shell the file's text as arguments.
+const PROSE = /^\x60?[.,;:!?]*(?:[ \t]+(?:[\u2013\u2014-]|(?:\((?=(?:the|a|an|or|see)[ \t]))?[a-z0-9]+(?:['’-][a-z0-9]+)*\)?[.,;:!?]*))*[)"*_]*[ \t]*$/i;
 function goObject(text: string, from: number): boolean {
   GO_OBJECT.lastIndex = from;
   if (!GO_OBJECT.test(text)) return false;
