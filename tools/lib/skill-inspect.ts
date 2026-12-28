@@ -119,29 +119,22 @@ const GO_ENGLISH = /[ \t]+(?:the|a|an|your|their|his|her|our|my|some|this|that|t
 const GO_OBJECT = /[ \t]+(?:(?:it|them)(?=[ \t]*(?:[.,;:!?](?!\S)|[\r\n]|$))|user[ \t]+(?:approval|permission|consent|confirmation)(?![\w-]))/iy;
 // A bracket opens only on a word that starts no command: "(gc modules)" hands a shell the file's text as arguments.
 const PROSE = /^\x60?[.,;:!?]*(?:[ \t]+(?:[\u2013\u2014-]|(?:\((?=(?:the|a|an|or|see)[ \t]))?[a-z0-9]+(?:['’-][a-z0-9]+)*\)?[.,;:!?]*))*[)"*_]*[ \t]*$/i;
-// A quote left open hands the next lines to the shell as part of an argument, path and all. A double quote or a backtick may
-// close one opened before "go get", so the whole line pairs them; an apostrophe before it is prose ("if you don't"), so only
-// those after the object are counted. PowerShell reads a curly apostrophe as a quote too.
-const paired = (text: string, mark: RegExp) => (text.match(mark)?.length ?? 0) % 2 === 0;
-function closed(text: string, from: number, rest: string): boolean {
-  if (!paired(rest, /['’]/g)) return false;
-  if (!/["\x60]/.test(rest)) return true;
-  let start = from;
-  while (start > 0 && text[start - 1] !== '\n' && text[start - 1] !== '\r') start--;
-  const line = text.slice(start, from) + rest;
-  return paired(line, /"/g) && paired(line, /\x60/g);
-}
-function goObject(text: string, from: number): boolean {
+// In a code block a shell reads the line, so a quote mark may leave an argument open and a trailing comma continues a
+// PowerShell list, either way onto a module path on the next line. Prose has contractions and wrapped sentences, and is not
+// read so. A quoted line is read as code: a fence inside a quote is not seen as one.
+const RUNS_ON = /["'’\x60]|,[ \t]*$/;
+const CODE_LINE = /^(?:[ \t]*>| {4}|\t)/;
+function goObject(text: string, from: number, code: boolean): boolean {
   GO_OBJECT.lastIndex = from;
   if (!GO_OBJECT.test(text)) return false;
   // One character more than is read, so that a longer line does not look as if it ended at the limit.
   const rest = /^[^\r\n]{0,300}(?=[\r\n]|$)/.exec(text.slice(GO_OBJECT.lastIndex, GO_OBJECT.lastIndex + 301));
-  return rest !== null && PROSE.test(rest[0]) && closed(text, GO_OBJECT.lastIndex, rest[0]);
+  return rest !== null && PROSE.test(rest[0]) && !(code && RUNS_ON.test(rest[0]));
 }
-function english(text: string, index: number, said: string): boolean {
+function english(text: string, index: number, said: string, code: boolean): boolean {
   if (!/^go\s+get$/i.test(said)) return false;
   GO_ENGLISH.lastIndex = index + said.length;
-  if (!GO_ENGLISH.test(text) && !goObject(text, index + said.length)) return false;
+  if (!GO_ENGLISH.test(text) && !goObject(text, index + said.length, code)) return false;
   let i = text[index - 1] === '`' ? index - 1 : index;
   while (text[i - 1] === ' ' || text[i - 1] === '\t') i--;
   return !/\b(?:run|execute)$/i.test(text.slice(Math.max(0, i - 8), i));
@@ -340,8 +333,8 @@ export function inspectSnapshot(input: InspectionInput): Report {
     const instance = (what: string) => { const n = (times.get(what) ?? 0) + 1; times.set(what, n); return n === 1 ? what : `${what} (again, ${n})`; };
     for (const indicator of INDICATORS) {
       for (const match of flowed.matchAll(indicator.pattern)) {
-        if (english(text, match.index, match[0])) continue;
         const line = lineOf(starts, match.index);
+        if (english(text, match.index, match[0], fenced(match.index) || CODE_LINE.test(text.slice(starts[line - 1], starts[line - 1] + 4)))) continue;
         if (indicator.capability) infer(indicator.capability, path, line);
         if (!ACQUIRES.has(indicator.code)) add(indicator.code, indicator.severity, 'inferred', path, line, indicator.message, match[0]);
         else if (acquired.add(line), needed(match.index)) require(path, line, match[0], instance(command(text, match.index)));

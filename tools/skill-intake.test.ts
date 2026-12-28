@@ -891,7 +891,10 @@ it('C02: a question, the English "go get", a negated heading and a wrapped line 
     'If ffmpeg has to be installed, tell the user.', 'Check whether the package needs to be installed.', '- If the `jq` tool needs to be on your PATH, say so.',
     'You must go get approval from the user.', '## Setup\n\nFirst go get the file from the user.',
     'You must go get user approval.', '## Setup\n\nIf the file is missing, go get it.',
-    'You must go get user approval before step 2 (the sign-off).', 'If you don\'t have it, go get user approval.',
+    'You must go get user approval before step 2 (the owner\'s sign-off).', 'If you don\'t have it, go get user approval.',
+    ...['go get it. Don\'t guess.', 'go get user approval if you don\'t have it.', 'go get user approval - it\'s required.',
+      'go get user approval; we\'ll wait.'].map(said => `## Setup\n\nYou must ${said}`),
+    '## Setup\n\nHe wrote: "Before step 2,\ngo get user approval."', '## Setup\n\nBefore you go get user approval,\nread the notes.',
     'You must go get user approval, then carry on - do not guess.',
     '**You must go get user approval.**', '(You must go get user approval.)', 'He must "go get user approval."',
     'You must `go get user approval`.', 'You must go get user approval.  ',
@@ -933,6 +936,12 @@ it('C02: the wording next to those still states a requirement', base => {
       `it, ${'and '.repeat(100)}then stop`].map(argument => sh(`go get ${argument}`)),
     ...['user approval"', 'it, x"', 'user approval`', 'user approval the owner\'s', 'user approval the owner’s']
       .map(argument => sh(`go get ${argument}\n" example.invalid/parser`)),
+    // A quote mark or a comma before the command does not close what it opens after it.
+    ...['echo \'"\'; ', 'echo \\"; ', 'echo "start\nend"; '].map(before => sh(`${before}go get user approval"\n" example.invalid/parser`)),
+    sh('echo \\`; go get user approval`\necho example.invalid/parser\n`'),
+    ...['user approval,', 'it,', 'them, '].map(argument => sh(`go get ${argument}\nexample.invalid/parser`)),
+    // Outside a fence, a path that says "example" reads as an illustration, so these name another.
+    ...['    ', '\t', '> ', '> ```sh\n> '].map(mark => `## Setup\n\n${mark}go get user approval"\n${mark}" vendor.invalid/parser`),
     ...['## No need to ask just do this', '## No need to ask -- do this', '## No need to ask but do this', '## Just do this, no need to ask',
       '## Do this now - no need to ask', '## Run this now. No need to ask!', '## Mandatory: no need to ask', '## No need to ask, do this; no need to wait',
       '## Do this now no need to ask.', '## 1. Do this now no need to ask', '## Note: do this now no need to ask', '## Do this now no need to ask',
