@@ -7,11 +7,13 @@ import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { caseIds, prepare, sha256 } from './evaluate-workflow.ts';
 import { reportSuite, suiteMarkdown } from './report-workflow-suite.ts';
-import { put, temp } from './lib/fixtures.ts';
+import { git, put, temp } from './lib/fixtures.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const entry = join(root, 'tools/report-workflow-suite.ts');
-const seeds = (['next', 'fix'] as const).flatMap(command => caseIds.map(caseId => prepare({ repo: root, out: join(temp(), 'seed'), command, caseId })));
+// Read once: each prepare reads HEAD for itself, and a commit made between two of them would split the seeds' revisions.
+const revision = git(root, 'rev-parse', 'HEAD');
+const seeds = (['next', 'fix'] as const).flatMap(command => caseIds.map(caseId => prepare({ repo: root, out: join(temp(), 'seed'), command, caseId, revision })));
 const host = { name: 'codex', version: '0.0.0-fixture', model: 'gpt-fixture', settings: 'PRIVATE_SETTINGS_<script> /private/host' };
 
 function fixture() {

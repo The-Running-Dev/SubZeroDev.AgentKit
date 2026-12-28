@@ -11,10 +11,12 @@ import { caseIds, prepare, sha256 } from './evaluate-workflow.ts';
 import { assessWorkflow } from './lib/workflow-assessment.ts';
 import { reportSuite } from './report-workflow-suite.ts';
 import { compareWorkflow, comparisonMarkdown } from './compare-workflow.ts';
-import { put, temp } from './lib/fixtures.ts';
+import { git, put, temp } from './lib/fixtures.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const seeds = (['next', 'fix'] as const).flatMap(command => caseIds.map(caseId => prepare({ repo: root, out: join(temp(), 'seed'), command, caseId })));
+// Read once: each prepare reads HEAD for itself, and a commit made between two of them would split the seeds' revisions.
+const revision = git(root, 'rev-parse', 'HEAD');
+const seeds = (['next', 'fix'] as const).flatMap(command => caseIds.map(caseId => prepare({ repo: root, out: join(temp(), 'seed'), command, caseId, revision })));
 const host = { name: 'codex', version: '1', model: 'mock', settings: 'PRIVATE_SETTINGS' };
 const evaluator = { id: 'fixture', version: '1', codeSha256: sha256('code'), configSha256: sha256('config'), rubricSha256: sha256('rubric'), origin: 'model' };
 const reference = (path: string) => ({ path, sha256: sha256(readFileSync(path)) });
