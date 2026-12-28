@@ -733,7 +733,7 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run): { Commi
       const ids = ask(['rev-list', '--reverse', branch, `^${latest.StartHead}`]).stdout.split('\n').map(l => l.trim()).filter(Boolean);
       // With no tree to compare, a commit on the branch cannot be told apart from the delivery.
       if (ids.length && !latest.EndTree) {
-        throw new Refusal('GitFailed', `Attempt ${latest.Number} of run ${record.Run} recorded no tree, since git failed when it ended, so none of the ${ids.length} commit(s) on ${record.Branch} since it started can be told apart as its delivery; find the commit and record it with --delivered ${record.Run} --commit <sha>.`);
+        throw new Refusal('GitFailed', `Attempt ${latest.Number} of run ${record.Run} recorded no tree, since git failed when it ended, so none of the ${ids.length} commit(s) on ${record.Branch} since it started can be told apart as its delivery; find the commit and record it with --delivered ${record.Run} --commit <sha>; if none of them is the delivery, commit the reviewed edits and record that commit.`);
       }
       for (const id of ids) {
         if (ask(['rev-parse', `${id}^{tree}`]).stdout.trim() === latest.EndTree) { commit = id; break; }
@@ -748,9 +748,9 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run): { Commi
       if (pr.headRefOid !== commit && ask(['rev-parse', '--verify', '--quiet', `${pr.headRefOid}^{commit}`]).code !== 0) {
         // Pushed to from elsewhere, so not held here: fetch the objects only, since only they can
         // answer. No branch, tracking ref, tag or FETCH_HEAD is written.
-        const args = ['fetch', '--no-tags', '--no-write-fetch-head', 'origin', pr.headRefOid];
+        const args = ['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', 'origin', pr.headRefOid];
         const fetched = runner('git', ['-C', record.Repository, ...args], { timeout: 120_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
-        if (fetched.code !== 0) throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${fetched.code}), so pull request ${pr.number} cannot be compared with ${commit}: ${noUserinfo(fetched.stderr.trim())}`);
+        if (fetched.code !== 0) throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${fetched.code}), so pull request ${pr.number} cannot be compared with ${commit}: ${noUserinfo(fetched.stderr.trim())}. If that pull request is this delivery's, record it with --delivered ${record.Run} --pull-request ${pr.number}; if not, make git ${args.join(' ')} work and run --show again.`);
       }
       if (pr.headRefOid === commit || ask(['merge-base', '--is-ancestor', commit, pr.headRefOid]).code === 0) { pullRequest = String(pr.number); break; }
     }

@@ -1004,7 +1004,9 @@ test('--show refuses GitFailed for a pull request head it can neither find nor f
   try {
     const { p } = pushed(r);
     const gh = ghRunner([{ number: 6, headRefOid: '1'.repeat(40) }]);
-    await refused(() => show({ ...r.Deps, Runner: gh }, p.Run), 'GitFailed');
+    const { message } = await refused(() => show({ ...r.Deps, Runner: gh }, p.Run), 'GitFailed');
+    assert.match(message, /git fetch .*--no-recurse-submodules/);
+    assert.ok(message.includes(`--delivered ${p.Run} --pull-request 6`), message);
     git(r.Repo, 'remote', 'remove', 'origin');
     await refused(() => show({ ...r.Deps, Runner: gh }, p.Run), 'GitFailed');
   } finally { await r.Done(); }
@@ -1022,7 +1024,7 @@ test('--show refuses GitFailed for commits on the branch of a run that recorded 
     const none = show(deps, p.Run);
     assert.deepEqual([none.Commit, none.PullRequest], [null, null]);
     const c = commitIn(p.Worktree, 'b.txt', 'edit\n', 'delivery');
-    assert.match((await refused(() => show(deps, p.Run), 'GitFailed')).message, /recorded no tree/);
+    assert.match((await refused(() => show(deps, p.Run), 'GitFailed')).message, /recorded no tree.*commit the reviewed edits/);
     recordDelivery(r.Home, p.Run, c, null, r.Deps.Api);
     assert.equal(show(deps, p.Run).Commit, c);
   } finally { await r.Done(); }
