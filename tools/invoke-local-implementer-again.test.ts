@@ -893,6 +893,54 @@ test('S62.6b an interruption after the commit, and after the pull request, befor
   } finally { await r.Done(); }
 });
 
+test('--show refuses GitFailed when a git call it needs fails, rather than reporting nothing delivered', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    makeFile(p.Worktree, 'b.txt');
+    const a = fake(r, p.Run);
+    reviewRun(r.Home, p.Run, 'm', a.EndSnapshot as string);
+    closeRun(r.Home, p.Run, 'accepted', 'm', '');
+    const c = commitIn(p.Worktree, 'b.txt', 'edit\n', 'delivery');
+    const d = commitIn(p.Worktree, 'd.txt', 'user\n', 'user commit');
+    const gh = ghRunner([{ number: 5, headRefOid: d }]);
+    const failing = (match: (args: string[]) => boolean, code = 128, stderr = 'fatal: Permission denied'): Runner => (command, args, options) =>
+      command === 'git' && match(args.slice(2)) ? { code, found: true, stdout: '', stderr } : gh(command, args, options);
+    const cases: [string, Runner][] = [
+      ['the branch lookup', failing(g => g[0] === 'rev-parse' && g.includes(`refs/heads/work/w1`))],
+      ['the commit list', failing(g => g[0] === 'rev-list')],
+      ['a commit tree', failing(g => g[0] === 'rev-parse' && g[1] === `${c}^{tree}`)],
+      ['the pull request head lookup', failing(g => g[0] === 'rev-parse' && g.includes(`${d}^{commit}`))],
+      ['the ancestry check', failing(g => g[0] === 'merge-base')],
+      // A process that never starts exits 1 as a missing ref does, but says why.
+      ['a git that does not start', failing(g => g[0] === 'rev-parse', 1, 'spawnSync git EACCES')],
+    ];
+    for (const [name, runner] of cases) {
+      const error = await refused(() => show({ ...r.Deps, Runner: runner }, p.Run), 'GitFailed');
+      assert.match(error.message, /Permission denied|EACCES/, name);
+    }
+    assert.deepEqual([show({ ...r.Deps, Runner: gh }, p.Run).Commit, show({ ...r.Deps, Runner: gh }, p.Run).PullRequest], [c, '5']);
+  } finally { await r.Done(); }
+});
+
+test('--show still reports nothing, without a refusal, for a branch that is gone and a pull request head this repository does not hold', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    makeFile(p.Worktree, 'b.txt');
+    const a = fake(r, p.Run);
+    reviewRun(r.Home, p.Run, 'm', a.EndSnapshot as string);
+    closeRun(r.Home, p.Run, 'accepted', 'm', '');
+    const c = commitIn(p.Worktree, 'b.txt', 'edit\n', 'delivery');
+    const unfetched = show({ ...r.Deps, Runner: ghRunner([{ number: 6, headRefOid: '1'.repeat(40) }]) }, p.Run);
+    assert.deepEqual([unfetched.Commit, unfetched.PullRequest], [c, null]);
+    remove(r.Deps, p.Run, true);
+    git(r.Repo, 'branch', '-D', 'work/w1');
+    const gone = show({ ...r.Deps, Runner: ghRunner([]) }, p.Run);
+    assert.deepEqual([gone.Commit, gone.PullRequest], [null, null]);
+  } finally { await r.Done(); }
+});
+
 // ---- S62.7 --remove ------------------------------------------------------------------------------------------------
 test('S62.7 --remove on a worktree with uncommitted changes is WorktreeDirty and removes nothing; --discard removes it and the record and logs stay', async () => {
   const r = await rig();
