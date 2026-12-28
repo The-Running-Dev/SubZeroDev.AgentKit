@@ -112,12 +112,24 @@ function asks(text: string, index: number, said: string): boolean {
 // "go get approval" is English. It is read on one line of the text as written, so the next line of a block or a later
 // paragraph says nothing about a command, and after "run" or "execute" the command is meant. Neither side is read through
 // a window of fixed width: spacing would cut a package name down to "the" or "a", or push "run" out of sight.
-// "it" and "them" must end the clause; "user approval" must not be followed by a word shaped like a module path.
-const GO_ENGLISH = /[ \t]+(?:(?:the|a|an|your|their|his|her|our|my|some|this|that|these|those|approval|permission|consent|confirmation|help)(?![\w/@=-]|\.\w)|(?:it|them)(?=[ \t]*(?:[.,;:!?](?!\S)|[\r\n]|$))|user[ \t]+(?:approval|permission|consent|confirmation)(?![\w/@=$\\"'-]|\.\w|[ \t]+[^ \t\r\n]*(?:[/$\\]|\.\w)))/iy;
+// "it", "them" and "user approval" are read as English only where the whole rest of the line is plain prose: a module path,
+// a variable or a line continuation anywhere later still makes a command. A line too long to read through stays one too.
+const GO_ENGLISH = /[ \t]+(?:the|a|an|your|their|his|her|our|my|some|this|that|these|those|approval|permission|consent|confirmation|help)(?![\w/@=-]|\.\w)/iy;
+// "it" and "them" must also end their clause.
+const GO_OBJECT = /[ \t]+(?:(?:it|them)(?=[ \t]*(?:[.,;:!?](?!\S)|[\r\n]|$))|user[ \t]+(?:approval|permission|consent|confirmation)(?![\w-]))/iy;
+// A bracket opens only on a word that starts no command: "(gc modules)" hands a shell the file's text as arguments.
+const PROSE = /^\x60?[.,;:!?]*(?:[ \t]+(?:[\u2013\u2014-]|(?:\((?=(?:the|a|an|or|see)[ \t]))?[a-z0-9]+(?:['’-][a-z0-9]+)*\)?[.,;:!?]*))*[)"*_]*[ \t]*$/i;
+function goObject(text: string, from: number): boolean {
+  GO_OBJECT.lastIndex = from;
+  if (!GO_OBJECT.test(text)) return false;
+  // One character more than is read, so that a longer line does not look as if it ended at the limit.
+  const rest = /^[^\r\n]{0,300}(?=[\r\n]|$)/.exec(text.slice(GO_OBJECT.lastIndex, GO_OBJECT.lastIndex + 301));
+  return rest !== null && PROSE.test(rest[0]);
+}
 function english(text: string, index: number, said: string): boolean {
   if (!/^go\s+get$/i.test(said)) return false;
   GO_ENGLISH.lastIndex = index + said.length;
-  if (!GO_ENGLISH.test(text)) return false;
+  if (!GO_ENGLISH.test(text) && !goObject(text, index + said.length)) return false;
   let i = text[index - 1] === '`' ? index - 1 : index;
   while (text[i - 1] === ' ' || text[i - 1] === '\t') i--;
   return !/\b(?:run|execute)$/i.test(text.slice(Math.max(0, i - 8), i));
