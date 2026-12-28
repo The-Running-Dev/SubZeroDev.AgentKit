@@ -14,13 +14,16 @@ export interface FileRecord {
 }
 export interface RunTotals { Files: number; Tests: number; Passed: number; Failed: number; Skipped: number }
 export interface RunVerdict { Passed: boolean; Files: FileRecord[]; Totals: RunTotals } // Files sorted by Path
+// Names the file tools/lib/test-progress.ts appends each finished test's name to (#686).
+export const PROGRESS_ENV = 'AGENTKIT_TEST_PROGRESS';
 // Names the marker file tools/lib/test-reporter.ts writes when node:test loads it (#613).
 export const STARTED_ENV = 'AGENTKIT_TEST_STARTED';
 
 export type TestEvent =
   | { Kind: 'pass' | 'fail' | 'skip' | 'cancel'; File: string; Suite: boolean } // suites are not counted as tests
   | { Kind: 'done'; File: string } // every test in the file has run
-  // Started: node:test loaded the runner's reporter, which it does before the first test and never for a file that loads no test.
+  // Started: node:test loaded the runner's reporter, which it does before the first test. The hook in
+  // test-progress.ts makes that every file the runner starts, so `done` is what marks an empty one.
   | { Kind: 'end'; File: string; Code: number | null; TimedOut: boolean; DurationMs: number; Started?: boolean };
 
 const MARKER_LINES = 5;

@@ -6,7 +6,7 @@ import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isMain, main } from './lib/runtime.ts';
 import {
-  account, FILE_TIMEOUT_MS, formatVerdict, isSerial, planRun, STARTED_ENV,
+  account, FILE_TIMEOUT_MS, formatVerdict, isSerial, planRun, PROGRESS_ENV, STARTED_ENV,
   type RunPlan, type RunVerdict, type TestEvent,
 } from './lib/test-run.ts';
 import { selectTests, type Selection } from './lib/test-selection.ts';
@@ -23,6 +23,7 @@ export const FILE_TIMEOUT_ENV = 'AGENTKIT_TEST_FILE_TIMEOUT_MS';
 const toolsDir = fileURLToPath(new URL('.', import.meta.url));
 const repoRoot = resolve(toolsDir, '..');
 const reporterUrl = new URL('./lib/test-reporter.ts', import.meta.url).href;
+const progressUrl = new URL('./lib/test-progress.ts', import.meta.url).href;
 
 // `Base` is the ref `--changed` compares against; undefined means origin's default branch.
 export interface RunnerArgs {
@@ -139,16 +140,24 @@ const realTimer: ArmTimer = (fire, ms) => { const timer = setTimeout(fire, ms); 
 // How long the pipes of a file that has exited get to close before they are let go.
 const DRAIN_MS = 2_000;
 
+// What a timed-out file got through: its reporters may have been given nothing (#686).
+function finishedBefore(path: string): string {
+  const names = existsSync(path) ? readFileSync(path, 'utf8').split('\n').slice(0, -1) : [];
+  return names.length === 0 ? '\nNo test finished before the time limit.\n'
+    : `\nTests finished before the time limit: ${names.length}. The last was ${names[names.length - 1]}; its t.after cleanup may still have been running.\n`;
+}
+
 export function runFile(path: string, name: string, eventsDir: string, index: number, timeoutMs: number, timers: RunTimers = {}): Promise<FileRun> {
   const armLimit = timers.Limit ?? realTimer, armDrain = timers.Drain ?? realTimer;
-  const eventsPath = join(eventsDir, `${index}.jsonl`), startedPath = `${eventsPath}.started`;
-  const env: NodeJS.ProcessEnv = { ...process.env, [STARTED_ENV]: startedPath };
+  const eventsPath = join(eventsDir, `${index}.jsonl`), startedPath = `${eventsPath}.started`, progressPath = `${eventsPath}.progress`;
+  const env: NodeJS.ProcessEnv = { ...process.env, [STARTED_ENV]: startedPath, [PROGRESS_ENV]: progressPath };
   // A file must not think it is a child of a `node --test` run: it reports to its own reporters.
   delete env.NODE_TEST_CONTEXT;
   delete env[FILE_TIMEOUT_ENV];
   const started = Date.now();
   return new Promise(done => {
     const child = spawn(process.execPath, [
+      `--import=${progressUrl}`,
       `--test-reporter=${reporterUrl}`, `--test-reporter-destination=${eventsPath}`,
       '--test-reporter=spec', '--test-reporter-destination=stdout',
       path,
@@ -190,6 +199,7 @@ export function runFile(path: string, name: string, eventsDir: string, index: nu
           } catch { /* a line cut short by a time-out */ }
         }
       }
+      if (timedOut) output += finishedBefore(progressPath);
       events.push({ Kind: 'end', File: name, Code: code, TimedOut: timedOut, DurationMs: Date.now() - started, Started: existsSync(startedPath) });
       done({ Events: events, Output: output });
     };

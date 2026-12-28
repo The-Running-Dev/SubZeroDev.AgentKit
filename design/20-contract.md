@@ -422,6 +422,7 @@ the file's whole process tree (`90-decisions.md`, 2026-12-09 — S42).
 ```ts
 export const SELECT_ALL_PATHS: readonly string[]; // package.json, package-lock.json, tsconfig.json, tools/package.json,
                                                    // tools/test-runner.ts, tools/lib/test-run.ts, tools/lib/test-reporter.ts,
+                                                   // tools/lib/test-progress.ts,
                                                    // tools/lib/test-selection.ts
 export interface SelectionInput {
   TestFiles: string[];                  // repo-relative, forward slashes
@@ -1309,7 +1310,7 @@ Refusals. None uses an attempt.
 | `UncleanEnvironment` | The plan has a variable outside the list above | A defect; stop |
 | `CredentialsPresent` | The run's `config/` holds sign-in data, settings, plugins, hooks or MCP servers | Report; stop |
 | `LaneBusy` | Another attempt is running | Wait for it, then retry |
-| `PrepareBusy` | The run is being prepared by a launcher that is alive | Wait for it, then retry |
+| `PrepareBusy` | A prepare, a removal or a run record write by a live process holds `prepare.lock`, which every repository shares, or a handover cannot finish yet | Wait for it, then retry |
 | `NotOwner` | `--remove` on a `Superseded` run, or on a run whose worktree another run owns | Remove through the owning run |
 | `ReviewStale` | `--reviewed` names a snapshot that is not the latest attempt's `EndSnapshot` | Read the diff of the latest attempt |
 | `StopUnconfirmed` | A process of a recorded attempt that the launcher found could not be ended (names the process), or no process was found and the worktree's files were still changing after the five-second observation (says none was found and names the path that changed) | Report; stop. The attempt stays `Running`, the lane stays closed and no attempt is used; the next call settles it again |

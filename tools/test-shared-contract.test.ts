@@ -83,6 +83,7 @@ test('S63.5a implement installs dependencies only while --show gives SessionMayR
   assert.match(implement, /When it is `false`[^\n]*install nothing and go straight to step 4\./);
   assert.ok(implement.indexOf('**Install only when allowed.**') < implement.indexOf('**Attempt.**') && implement.indexOf('**Attempt.**') < implement.indexOf('**Review before running.**'));
 });
+test('S63.5d implement waits out PrepareBusy and runs the same call again', () => assert.match(implement, /except `PrepareBusy`, which is waited out[^\n]*Wait and run the same call again/));
 test('S63.6 the engine line is the one exception to the attribution rule, in pull request text only, and the commit check still rejects attribution', () => {
   assert.match(shared, /\*\*The one exception:\*\* when a local engine wrote a change, the last line of \*What\* in its pull request is the engine line, `Engine: <name>, model <model>, <n> local attempt\(s\)\.`\. Commits, code and documents carry nothing/);
   assert.match(implement, /with the `EngineLine` as the last line of \*What\*, and nothing about the engine in the commit message, the code or any document/);
