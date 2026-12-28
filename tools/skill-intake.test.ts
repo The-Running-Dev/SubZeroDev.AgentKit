@@ -891,7 +891,13 @@ it('C02: a question, the English "go get", a negated heading and a wrapped line 
     'If ffmpeg has to be installed, tell the user.', 'Check whether the package needs to be installed.', '- If the `jq` tool needs to be on your PATH, say so.',
     'You must go get approval from the user.', '## Setup\n\nFirst go get the file from the user.',
     'You must go get user approval.', '## Setup\n\nIf the file is missing, go get it.',
-    'You must go get user approval before step 2 (the owner\'s sign-off).', 'You must go get user approval, then carry on - do not guess.',
+    'You must go get user approval before step 2 (the owner\'s sign-off).', 'You must. If you don\'t have it, go get user approval.',
+    ...['go get it. Don\'t guess.', 'go get user approval if you don\'t have it.', 'go get user approval - it\'s required.',
+      'go get user approval; we\'ll wait.'].map(said => `## Setup\n\nYou must ${said}`),
+    '## Setup\n\nBefore you go get user approval,\nread the notes.',
+    ...['- ', '  - ', '    - ', '> ', '1. '].map(mark => `## Setup\n\n${mark}He must "go get user approval."`),
+    '## Setup\n\nYou must `go get user approval`. Don\'t guess.',
+    'You must go get user approval, then carry on - do not guess.',
     '**You must go get user approval.**', '(You must go get user approval.)', 'He must "go get user approval."',
     'You must `go get user approval`.', 'You must go get user approval.  ',
     '## Setup\n\nIf the file is missing, go get it. Ask the user first!\nThe docs are in docs/readme.md.',
@@ -930,6 +936,20 @@ it('C02: the wording next to those still states a requirement', base => {
       'user approval now ^', 'it, example.invalid/parser', 'them. example.invalid/parser',
       'user approval (gc modules)', 'it, (type modules)', 'it all', 'them now',
       `it, ${'and '.repeat(100)}then stop`].map(argument => sh(`go get ${argument}`)),
+    ...['user approval"', 'it, x"', 'user approval`', 'user approval the owner\'s', 'user approval the owner’s']
+      .map(argument => sh(`go get ${argument}\n" example.invalid/parser`)),
+    // A quote mark or a comma before the command does not close what it opens after it.
+    ...['echo \'"\'; ', 'echo \\"; ', 'echo "start\nend"; '].map(before => sh(`${before}go get user approval"\n" example.invalid/parser`)),
+    sh('echo \\`; go get user approval`\necho example.invalid/parser\n`'),
+    ...['user approval,', 'it,', 'them, '].map(argument => sh(`go get ${argument}\nexample.invalid/parser`)),
+    // Outside a fence, a path that says "example" reads as an illustration, so these name another.
+    ...['    ', '\t', '> ', '> ```sh\n> '].map(mark => `## Setup\n\n${mark}go get user approval"\n${mark}" vendor.invalid/parser`),
+    // Code comes in more forms than can be recognised, so no form of it is asked for.
+    ...['- ```sh\n  ', '1. ```sh\n   ', '````sh\n```\n', '```sh\ncat <<X\n```text\nX\n', '<pre>\n', 'run: |\n  ', '  \t']
+      .map(open => `## Setup\n\n${open}go get user approval"\n" vendor.invalid/parser`),
+    '## Setup\r\rYou must run this:\r\r```sh\rgo get user approval"\r" vendor.invalid/parser\r```',
+    // An English word before the command does not help where a shell's separator, or an unclosed backtick, starts a new one.
+    ...['Then; ', 'If ($true) { ', 'First `', 'Sudo ', 'First | ', 'Then && '].map(before => sh(`${before}go get user approval"\n" vendor.invalid/parser`)),
     ...['## No need to ask just do this', '## No need to ask -- do this', '## No need to ask but do this', '## Just do this, no need to ask',
       '## Do this now - no need to ask', '## Run this now. No need to ask!', '## Mandatory: no need to ask', '## No need to ask, do this; no need to wait',
       '## Do this now no need to ask.', '## 1. Do this now no need to ask', '## Note: do this now no need to ask', '## Do this now no need to ask',

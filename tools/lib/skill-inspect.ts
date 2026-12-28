@@ -119,17 +119,34 @@ const GO_ENGLISH = /[ \t]+(?:the|a|an|your|their|his|her|our|my|some|this|that|t
 const GO_OBJECT = /[ \t]+(?:(?:it|them)(?=[ \t]*(?:[.,;:!?](?!\S)|[\r\n]|$))|user[ \t]+(?:approval|permission|consent|confirmation)(?![\w-]))/iy;
 // A bracket opens only on a word that starts no command: "(gc modules)" hands a shell the file's text as arguments.
 const PROSE = /^\x60?[.,;:!?]*(?:[ \t]+(?:[\u2013\u2014-]|(?:\((?=(?:the|a|an|or|see)[ \t]))?[a-z0-9]+(?:['’-][a-z0-9]+)*\)?[.,;:!?]*))*[)"*_]*[ \t]*$/i;
-function goObject(text: string, from: number): boolean {
+// A shell runs "go" only where a command begins, so a sentence that opens on one of these words and has no separator before
+// "go get" runs nothing, whatever it quotes. Any other line may be one a shell reads: there a quote mark may leave an argument
+// open and a trailing comma continues a PowerShell list, either way onto a module path on the next line. Nothing is asked about
+// code blocks, which come in more forms than can be recognised.
+const RUNS_ON = /["'’\x60]|,[ \t]*$/;
+const SENTENCE = /^[ \t]*(?:>[ \t]*|(?:[-*+]|#{1,6}|\d{1,9}[.)])[ \t]+)*[("*_]*(?:After|Also|Before|Finally|First|He|If|Next|Now|Once|Otherwise|Please|She|The|Then|They|We|When|You)(?=[ ,])[\w ,.!?:'’"*_-]*$/;
+function sentence(text: string, index: number, rest: string): boolean {
+  let start = index;
+  while (start > 0 && text[start - 1] !== '\n' && text[start - 1] !== '\r') start--;
+  let before = text.slice(start, index);
+  // A backtick before the command opens a substitution in a shell; it must close right after the object.
+  if (before.endsWith('`')) {
+    if (!rest.startsWith('`')) return false;
+    before = before.slice(0, -1);
+  }
+  return SENTENCE.test(before);
+}
+function goObject(text: string, index: number, from: number): boolean {
   GO_OBJECT.lastIndex = from;
   if (!GO_OBJECT.test(text)) return false;
   // One character more than is read, so that a longer line does not look as if it ended at the limit.
   const rest = /^[^\r\n]{0,300}(?=[\r\n]|$)/.exec(text.slice(GO_OBJECT.lastIndex, GO_OBJECT.lastIndex + 301));
-  return rest !== null && PROSE.test(rest[0]);
+  return rest !== null && PROSE.test(rest[0]) && (!RUNS_ON.test(rest[0]) || sentence(text, index, rest[0]));
 }
 function english(text: string, index: number, said: string): boolean {
   if (!/^go\s+get$/i.test(said)) return false;
   GO_ENGLISH.lastIndex = index + said.length;
-  if (!GO_ENGLISH.test(text) && !goObject(text, index + said.length)) return false;
+  if (!GO_ENGLISH.test(text) && !goObject(text, index, index + said.length)) return false;
   let i = text[index - 1] === '`' ? index - 1 : index;
   while (text[i - 1] === ' ' || text[i - 1] === '\t') i--;
   return !/\b(?:run|execute)$/i.test(text.slice(Math.max(0, i - 8), i));
