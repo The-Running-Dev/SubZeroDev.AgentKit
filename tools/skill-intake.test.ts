@@ -891,7 +891,7 @@ it('C02: a question, the English "go get", a negated heading and a wrapped line 
     'If ffmpeg has to be installed, tell the user.', 'Check whether the package needs to be installed.', '- If the `jq` tool needs to be on your PATH, say so.',
     'You must go get approval from the user.', '## Setup\n\nFirst go get the file from the user.',
     'You must go get user approval.', '## Setup\n\nIf the file is missing, go get it.',
-    'You must go get user approval before step 2 (the owner\'s sign-off).', 'If you don\'t have it, go get user approval.',
+    'You must go get user approval before step 2 (the owner\'s sign-off).', 'You must. If you don\'t have it, go get user approval.',
     ...['go get it. Don\'t guess.', 'go get user approval if you don\'t have it.', 'go get user approval - it\'s required.',
       'go get user approval; we\'ll wait.'].map(said => `## Setup\n\nYou must ${said}`),
     '## Setup\n\nHe wrote: "Before step 2,\ngo get user approval."', '## Setup\n\nBefore you go get user approval,\nread the notes.',
