@@ -193,7 +193,9 @@ export function releaseLane(home: string, holder: LaneHolder): void {
 
 // ---- Git helpers ------------------------------------------------------------------------------
 export function gitIn(root: string, args: string[], runner: Runner = run, env?: NodeJS.ProcessEnv) {
-  return runner('git', ['-C', root, ...args], env ? { env: { ...process.env, ...env } } : {});
+  const done = runner('git', ['-C', root, ...args], env ? { env: { ...process.env, ...env } } : {});
+  // A git that did not finish has said nothing: run() gives it 1, which several commands use for a plain no.
+  return done.noStatus ? { ...done, code: 128, stderr: done.stderr || 'git gave no exit status' } : done;
 }
 const gitOut = (root: string, args: string[], runner: Runner = run) => { const r = gitIn(root, args, runner); return r.code === 0 ? r.stdout.trim() : null; };
 export const headOf = (worktree: string, runner: Runner = run) => gitOut(worktree, ['rev-parse', 'HEAD'], runner) ?? '';
@@ -334,7 +336,9 @@ function symrefsOf(worktree: string, listed: string[], runner: Runner): Record<s
       const at = /^ref:\s*(\S+)\s*$/.exec(text)?.[1];
       if (!at) continue;
       const name = `refs/${kind}/${relative(folder, path).replaceAll('\\', '/')}`;
-      if (gitIn(worktree, ['check-ref-format', name], runner).code === 0) out[name] = `ref: ${at}`;
+      const checked = gitIn(worktree, ['check-ref-format', name], runner); // 1 is a name no ref can have
+      if (checked.code === 0) out[name] = `ref: ${at}`;
+      else if (checked.code !== 1) throw gitFailed(worktree, `git check-ref-format ${name} failed (${checked.code}): ${noUserinfo(checked.stderr.trim())},`);
     }
   }
   return out;
@@ -434,7 +438,7 @@ function restoreRefs(w: string, refsBefore: Record<string, string>, owned: Recor
     else if (write(name, value)) out.Made.push(name);
   }
   for (const name of stuck) {
-    if (!(name in refsBefore) && name in now && follow(now, now[name]) === undefined) out.Refused.push(`${name} was left leading nowhere under a checkout: there was no such branch at the start to put back`);
+    if (!(name in refsBefore) && name in now && pointsElsewhere(now[name])) out.Refused.push(`${name} was left pointing at ${noUserinfo(now[name].slice(5))} under a checkout: there was no such branch at the start to put back`);
   }
   return out;
 }

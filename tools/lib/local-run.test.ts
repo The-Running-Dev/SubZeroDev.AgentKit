@@ -193,3 +193,17 @@ test('a take of prepare.lock removes the day-old lock files a killed process lef
   underPrepareLock(home, 'run-1', { List: () => [], Kill: () => undefined }, () => undefined);
   assert.deepEqual(readdirSync(runsDir(home)).sort(), ['lock', live, 'lock.8.tmp', 'notes.tmp', 'run-1']);
 });
+
+test('a process that never gave an exit status says so', () => {
+  assert.equal(run(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { timeout: 200 }).noStatus, true);
+  assert.equal(run('agentkit-no-such-program', []).noStatus, true);
+  assert.equal(run(process.execPath, ['-e', 'process.exit(1)']).noStatus, undefined);
+});
+
+test('a git that was killed is refused, never read as a plain no', () => {
+  const { worktree, start } = repo();
+  const record = { Worktree: worktree, Branch: 'work/w1' } as RunRecord, attempt = { StartHead: start } as Attempt;
+  const killed = (cmd: string, args: string[], options?: object) =>
+    args.includes('symbolic-ref') ? { code: 1, stdout: '', stderr: '', found: true, noStatus: true } : run(cmd, args, options);
+  assert.throws(() => headMoved(record, attempt, killed), gitFailed('git gave no exit status'));
+});
