@@ -10,8 +10,8 @@ import type { Rig } from './lib/local-rig.ts';
 import { removePath } from './lib/held-files.ts';
 import { Refusal } from './lib/local-launch.ts';
 import {
-  closeRun, deliveredSoFar, listRuns, markSuperseded, openRun, openTaken, readLane, recordDelivery, reviewRun, saveRun, sessionMayRun, settleRun, sha256,
-  snapshotFiles, snapshotHash, systemProcesses, takeLane, treeOf, wt,
+  closeRun, deliveredSoFar, listRuns, markSuperseded, openRun, openTaken, readLane, recordDelivery, refsOf, reviewRun, saveRun, sessionMayRun, settleRun, sha256,
+  snapshotFiles, snapshotHash, systemProcesses, takeLane, treeOf, writeStartRefs, wt,
 } from './lib/local-run.ts';
 import type { Attempt, Proc, ProcessApi, RunRecord, TransferStep } from './lib/local-run.ts';
 import { run } from './lib/process.ts';
@@ -532,6 +532,20 @@ test('S62.4 a run left open by a killed launcher has its attempt recorded as Cra
     const record = recordOf(s, p.Run);
     assert.equal(record.Attempts[0].Outcome, 'Crashed');
   } finally { await s.Done(); }
+});
+
+test('a crashed attempt names the branches and tags added or moved since it started, and touches none', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    running(r, p.Run);
+    const record = recordOf(r, p.Run);
+    writeStartRefs(r.Home, record, 1, refsOf(wt(record)));
+    git(wt(record), 'tag', 'made-meanwhile');
+    await close(settle(r, procsOf([])), p.Run, 'rejected', 'm', null);
+    assert.match(recordOf(r, p.Run).Attempts[0].Detail, /none was touched: refs\/tags\/made-meanwhile\.$/);
+    assert.ok('refs/tags/made-meanwhile' in refsOf(r.Repo));
+  } finally { await r.Done(); }
 });
 
 test('S62.4a a killed launcher whose child and grandchild still run: both are ended, listed again, none found, then Crashed; one that cannot be ended is StopUnconfirmed; a reused pid is not taken for the attempt', async () => {

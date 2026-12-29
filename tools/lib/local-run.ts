@@ -346,6 +346,15 @@ export function readStartFiles(home: string, record: RunRecord, n: number): Reco
   try { return JSON.parse(readFileSync(startFile(home, record, n), 'utf8')) as Record<string, string>; } catch { return {}; }
 }
 
+const startRefsFile = (home: string, record: RunRecord, n: number) => join(runFolderOf(home, record.Run), `attempt-${n}.refs.json`);
+export function writeStartRefs(home: string, record: RunRecord, n: number, refs: Record<string, string>) { writeFileSync(startRefsFile(home, record, n), JSON.stringify(refs)); }
+/** The branches and tags, the run's own aside, that were added or moved since the attempt started. Nothing for an attempt that saved none. */
+function addedSinceStart(home: string, record: RunRecord, n: number): string[] {
+  let before: Record<string, string>;
+  try { before = JSON.parse(readFileSync(startRefsFile(home, record, n), 'utf8')) as Record<string, string>; } catch { return []; }
+  return Object.entries(ownedRefs(wt(record))).filter(([name, id]) => name !== `refs/heads/${record.Branch}` && before[name] !== id).map(([name]) => name);
+}
+
 /** Measures an attempt against what it found, undoes any move of the head, and records how it ended. */
 export function endAttempt(home: string, record: RunRecord, attempt: Attempt, outcome: Outcome, detail: string, refsBefore: Record<string, string>, startedMs: number, runner: Runner = run): void {
   let result = outcome;
@@ -407,7 +416,10 @@ export async function settleRun(home: string, record: RunRecord, deps: SettleDep
   underPrepareLock(home, record.Run, api, fresh => {
     const running = fresh.Attempts.find(a => a.Number === attempt.Number && a.Outcome === 'Running');
     if (running) {
+      // Named, never undone: the launcher may have died long ago, and these may be the user's own.
+      const added = addedSinceStart(home, fresh, running.Number);
       endAttempt(home, fresh, running, 'Crashed', 'The launcher ended before it recorded how the attempt finished.', refsOf(wt(fresh)), Date.parse(running.StartedAt));
+      if (added.length) running.Detail += ` Since it started these were added or moved, and none was touched: ${added.join(', ')}.`;
       dropLane(home, fresh.Run, running.Number, api);
       saveRun(home, fresh);
     }
