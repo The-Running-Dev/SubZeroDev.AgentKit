@@ -7,6 +7,8 @@ export interface ProcessResult {
   found: boolean;
   // Present, and true, only when the timeout option stopped the process.
   timedOut?: boolean;
+  // Present, and true, only when there is no exit status: a signal, a timeout, too much output or no such program.
+  noStatus?: boolean;
 }
 export interface ProcessOptions {
   cwd?: string;
@@ -31,6 +33,7 @@ export const run: Runner = (command, args, options = {}) => {
     stdout: result.stdout ?? '',
     stderr: result.stderr || result.error?.message || '',
     found: (result.error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT',
+    ...(result.status === null ? { noStatus: true } : {}),
     ...((result.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT' ? { timedOut: true } : {}),
   };
 };

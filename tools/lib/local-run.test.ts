@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Refusal } from './local-launch.ts';
 import { run } from './process.ts';
-import { changedBetween, fingerprint, headMoved, ignoredFiles, listProcesses, otherCheckouts, refsOf, removeRun, restoreHead, runsDir, saveRun, snapshotFiles, underPrepareLock, withDescendants } from './local-run.ts';
+import { changedBetween, fingerprint, headMoved, ignoredFiles, listProcesses, openRun, otherCheckouts, refsOf, removeRun, restoreHead, runFolderOf, runsDir, saveRun, snapshotFiles, underPrepareLock, withDescendants } from './local-run.ts';
 import type { Attempt, RunRecord } from './local-run.ts';
 
 const git = (cwd: string, ...args: string[]) =>
@@ -192,4 +192,51 @@ test('a take of prepare.lock removes the day-old lock files a killed process lef
   writeFileSync(join(runsDir(home), 'lock.8.tmp'), '{}');
   underPrepareLock(home, 'run-1', { List: () => [], Kill: () => undefined }, () => undefined);
   assert.deepEqual(readdirSync(runsDir(home)).sort(), ['lock', live, 'lock.8.tmp', 'notes.tmp', 'run-1']);
+});
+
+test('a process that never gave an exit status says so', () => {
+  assert.equal(run(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { timeout: 200 }).noStatus, true);
+  assert.equal(run('agentkit-no-such-program', []).noStatus, true);
+  assert.equal(run(process.execPath, ['-e', 'process.exit(1)']).noStatus, undefined);
+});
+
+test('a git that was killed is refused, never read as a plain no', () => {
+  const { worktree, start } = repo();
+  const record = { Worktree: worktree, Branch: 'work/w1' } as RunRecord, attempt = { StartHead: start } as Attempt;
+  const killed = (cmd: string, args: string[], options?: object) =>
+    args.includes('symbolic-ref') ? { code: 1, stdout: '', stderr: '', found: true, noStatus: true } : run(cmd, args, options);
+  assert.throws(() => headMoved(record, attempt, killed), gitFailed('git gave no exit status'));
+});
+
+const killing = (command: string) => (cmd: string, args: string[], options?: object) =>
+  args.includes(command) ? { code: 1, stdout: '', stderr: '', found: true, noStatus: true } : run(cmd, args, options);
+
+test('a killed git refuses a take-over and leaves a half-made worktree where it is', () => {
+  const { main, worktree } = repo();
+  const home = mkdtempSync(join(tmpdir(), 'agentkit-home-'));
+  const Api = { List: () => [{ Pid: process.pid, Ppid: 1, Started: '2026-01-01T00:00:00.000Z', Command: 'node' }], Kill: () => undefined };
+  const request = { Work: 'w1', Branch: 'work/w1', Base: 'main', Task: 't', Checks: [] };
+  const engine = { Name: 'e' } as Parameters<typeof openRun>[3];
+  const saved = { Run: 'run-1', Work: 'w1', State: 'Rejected', Trial: false, Engine: 'e', Repository: main, Worktree: worktree, Branch: 'work/w1', Takes: null, Previous: null, Attempts: [] };
+  saveRun(home, saved as unknown as RunRecord);
+  const open = (command: string) => () => openRun(home, main, request, engine, false, { Api, Again: true, Runner: killing(command) });
+  assert.throws(open('symbolic-ref'), gitFailed('symbolic-ref -q HEAD'));
+  assert.throws(open('list'), gitFailed('worktree list'));
+
+  // A prepare that stopped half way, its worktree populated and on another branch.
+  const half = join(runFolderOf(home, 'run-2'), 'worktree');
+  git(main, 'worktree', 'add', '-q', '-b', 'other', half);
+  writeFileSync(join(half, 'edit.txt'), 'kept\n');
+  saveRun(home, { ...saved, Run: 'run-2', Work: 'w2', State: 'Preparing', Worktree: half, PreparePid: null, PrepareStarted: null, PrepareToken: 'prep-x' } as unknown as RunRecord);
+  assert.throws(() => openRun(home, main, { ...request, Work: 'w2' }, engine, false, { Api, Runner: killing('status') }), gitFailed('git status'));
+  assert.throws(() => openRun(home, main, { ...request, Work: 'w2' }, engine, false, { Api, Runner: killing('--show-toplevel') }), gitFailed('git rev-parse --show-toplevel'));
+  assert.equal(readFileSync(join(half, 'edit.txt'), 'utf8'), 'kept\n');
+});
+
+test('a symref name git could not check is refused, never left out', () => {
+  const { main, worktree } = repo();
+  git(main, 'symbolic-ref', 'refs/heads/s', 'refs/heads/main');
+  const failing = (cmd: string, args: string[], options?: object) =>
+    args.includes('check-ref-format') ? { code: 128, stdout: '', stderr: 'fatal: unreadable', found: true } : run(cmd, args, options);
+  assert.throws(() => refsOf(worktree, failing), gitFailed('check-ref-format'));
 });

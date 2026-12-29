@@ -193,7 +193,9 @@ export function releaseLane(home: string, holder: LaneHolder): void {
 
 // ---- Git helpers ------------------------------------------------------------------------------
 export function gitIn(root: string, args: string[], runner: Runner = run, env?: NodeJS.ProcessEnv) {
-  return runner('git', ['-C', root, ...args], env ? { env: { ...process.env, ...env } } : {});
+  const done = runner('git', ['-C', root, ...args], env ? { env: { ...process.env, ...env } } : {});
+  // A git that did not finish has said nothing: run() gives it 1, which several commands use for a plain no.
+  return done.noStatus ? { ...done, code: 128, stderr: done.stderr || 'git gave no exit status' } : done;
 }
 const gitOut = (root: string, args: string[], runner: Runner = run) => { const r = gitIn(root, args, runner); return r.code === 0 ? r.stdout.trim() : null; };
 export const headOf = (worktree: string, runner: Runner = run) => gitOut(worktree, ['rev-parse', 'HEAD'], runner) ?? '';
@@ -201,15 +203,15 @@ export const headOf = (worktree: string, runner: Runner = run) => gitOut(worktre
 // Git names a path its own way (a short Windows name, /private/var for /var), so paths are compared through the file system.
 const realPath = (p: string) => { try { return realpathSync.native(p).toLowerCase(); } catch { return resolve(p).toLowerCase(); } };
 /** Why git would not be answering for this folder itself, or null. Git walks up, so a worktree without its .git answers for any repository around it. */
-function notItsOwn(worktree: string): string | null {
-  const r = gitIn(worktree, ['rev-parse', '--show-toplevel']);
+function notItsOwn(worktree: string, runner?: Runner): string | null {
+  const r = answered(worktree, ['rev-parse', '--show-toplevel'], runner);
   if (r.code !== 0) return noUserinfo(r.stderr.trim());
   return realPath(r.stdout.trim()) === realPath(worktree) ? null : `git answers there for the repository at ${r.stdout.trim()}`;
 }
 const gitFailed = (worktree: string, what: string) => new Refusal('GitFailed', `${what} in ${worktree}. Nothing was taken as empty or changed on it; make git work there and run again. If the worktree is beyond repair, deleting its folder, edits and all, lets its run be settled.`);
 /** `git status` of the worktree itself; a folder git cannot answer for reads as a failed call. */
 function statusOf(worktree: string, runner?: Runner) {
-  const stray = notItsOwn(worktree);
+  const stray = notItsOwn(worktree, runner);
   return stray ? { code: 128, stdout: '', stderr: stray } : gitIn(worktree, ['status', '--porcelain', '--untracked-files=all'], runner);
 }
 
@@ -334,7 +336,9 @@ function symrefsOf(worktree: string, listed: string[], runner: Runner): Record<s
       const at = /^ref:\s*(\S+)\s*$/.exec(text)?.[1];
       if (!at) continue;
       const name = `refs/${kind}/${relative(folder, path).replaceAll('\\', '/')}`;
-      if (gitIn(worktree, ['check-ref-format', name], runner).code === 0) out[name] = `ref: ${at}`;
+      const checked = gitIn(worktree, ['check-ref-format', name], runner); // 1 is a name no ref can have
+      if (checked.code === 0) out[name] = `ref: ${at}`;
+      else if (checked.code !== 1) throw gitFailed(worktree, `git check-ref-format ${name} failed (${checked.code}): ${noUserinfo(checked.stderr.trim())},`);
     }
   }
   return out;
@@ -434,7 +438,7 @@ function restoreRefs(w: string, refsBefore: Record<string, string>, owned: Recor
     else if (write(name, value)) out.Made.push(name);
   }
   for (const name of stuck) {
-    if (!(name in refsBefore) && name in now && follow(now, now[name]) === undefined) out.Refused.push(`${name} was left leading nowhere under a checkout: there was no such branch at the start to put back`);
+    if (!(name in refsBefore) && name in now && pointsElsewhere(now[name])) out.Refused.push(`${name} was left pointing at ${noUserinfo(now[name].slice(5))} under a checkout: there was no such branch at the start to put back`);
   }
   return out;
 }
@@ -627,7 +631,17 @@ function endPrepareProcesses(record: RunRecord, api: ProcessApi): void {
   if (left.length) throw new Refusal('StopUnconfirmed', `Could not end the unfinished prepare ${left.map(p => p.Pid).join(', ')} of run ${record.Run}; nothing was changed.`);
 }
 
-const worktreeMatches = (record: RunRecord) => record.Worktree !== null && existsSync(join(record.Worktree, '.git')) && gitOut(record.Worktree, ['symbolic-ref', '-q', 'HEAD']) === `refs/heads/${record.Branch}`;
+/** gitIn for a caller that takes a failure as a plain no, so a git that did not finish is refused. */
+function answered(root: string, args: string[], runner?: Runner) {
+  const r = gitIn(root, args, runner);
+  if (r.noStatus) throw gitFailed(root, `git ${args.join(' ')} failed (${r.code}): ${noUserinfo(r.stderr.trim())},`);
+  return r;
+}
+function worktreeMatches(record: RunRecord, runner?: Runner): boolean {
+  if (record.Worktree === null || !existsSync(join(record.Worktree, '.git'))) return false;
+  const on = answered(record.Worktree, ['symbolic-ref', '-q', 'HEAD'], runner);
+  return on.code === 0 && on.stdout.trim() === `refs/heads/${record.Branch}`;
+}
 // git reports real paths (macOS /var is /private/var), so a path is compared by where it really is, falling back to its spelling when it is not there.
 const realKey = (p: string) => { try { return realpathSync.native(p); } catch { return resolve(p); } };
 const pathKey = (p: string) => process.platform === 'win32' ? realKey(p).toLowerCase() : realKey(p);
@@ -635,7 +649,7 @@ export const sameRepository = (a: string, b: string) => pathKey(a) === pathKey(b
 
 /** The path of the checkout that has the branch checked out, if any. */
 function branchOwner(repository: string, branch: string, runner?: Runner): string | null {
-  const r = gitIn(repository, ['worktree', 'list', '--porcelain'], runner);
+  const r = answered(repository, ['worktree', 'list', '--porcelain'], runner);
   if (r.code !== 0) return null;
   for (const block of r.stdout.split(/\r?\n\r?\n/)) {
     const path = /^worktree (.+)$/m.exec(block)?.[1], ref = /^branch (.+)$/m.exec(block)?.[1];
@@ -646,12 +660,13 @@ function branchOwner(repository: string, branch: string, runner?: Runner): strin
 
 /** Makes the worktree for a run that has none or a half-made one. */
 function ensureWorktree(record: RunRecord, runner?: Runner): void {
-  if (worktreeMatches(record)) return;
+  if (worktreeMatches(record, runner)) return;
   const w = wt(record);
   if (existsSync(w)) {
     // Edits are never thrown away to make a worktree again: a populated one is refused, and so is one whose state cannot be read
     // when a transfer is carrying the earlier run's edits.
     const status = statusOf(w, runner);
+    if ('noStatus' in status) throw gitFailed(w, `git status failed (${status.code}): ${noUserinfo(status.stderr.trim())},`);
     if ((status.code === 0 && status.stdout.trim()) || (status.code !== 0 && record.Takes !== null)) {
       throw new Refusal('NotOwner', `The worktree ${w} is not on branch '${record.Branch}' and holds ${status.code === 0 ? 'uncommitted changes' : 'a state git cannot read'}; it was not replaced.`);
     }
@@ -773,7 +788,7 @@ export function openRun(home: string, repoRoot: string, request: Request, engine
     if (deps.Again && earlier && !stuck) {
       // Write 1: the new run, naming the path and holding Takes.
       const w = earlier.Worktree;
-      if (w !== null && existsSync(w) && !worktreeMatches(earlier)) {
+      if (w !== null && existsSync(w) && !worktreeMatches(earlier, deps.Runner)) {
         throw new Refusal('NotOwner', `The worktree ${w} is not on branch '${earlier.Branch}'; it was not taken over.`);
       }
       if (request.Branch !== earlier.Branch) {

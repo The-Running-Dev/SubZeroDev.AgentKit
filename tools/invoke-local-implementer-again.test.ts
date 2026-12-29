@@ -1421,13 +1421,17 @@ test('a crashed attempt settles with a checked-out branch looped, and names it',
 });
 
 test('a branch made since the start and looped under a checkout is named, and the attempt is not a clean one', () => cleaning(
-  () => {},
+  w => git(w, 'branch', 'other'),
   (r, record, w, before) => {
     git(r.Repo, 'checkout', '-q', '-b', 'late');
-    git(w, 'symbolic-ref', 'refs/heads/late', 'refs/heads/late');
-    const attempt = end(r, record, before);
-    assert.equal(attempt.Outcome, 'HeadMoved');
-    assert.match(attempt.Detail, /refs\/heads\/late was left leading nowhere/);
+    git(r.Repo, 'commit', '-q', '--allow-empty', '-m', 'mine');
+    for (const [at, back] of [['late', 'late'], ['other', 'other']]) {
+      git(w, 'symbolic-ref', 'refs/heads/late', `refs/heads/${at}`);
+      git(w, 'symbolic-ref', `refs/heads/${at}`, `refs/heads/${back}`); // the second shape mends itself when other is put back
+      const attempt = end(r, record, before);
+      assert.equal(attempt.Outcome, 'HeadMoved', at);
+      assert.match(attempt.Detail, new RegExp(`refs/heads/late was left pointing at refs/heads/${at} under a checkout`), at);
+    }
   }));
 
 test('a ref cleanup cannot put back ends the attempt as a moved head, though HEAD stayed', () => cleaning(
