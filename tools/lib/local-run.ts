@@ -315,11 +315,17 @@ export function restoreHead(run_: RunRecord, attempt: Attempt, refsBefore: Recor
   const owned = ownedRefs(w, runner); // listed before anything is changed, so a listing git cannot give changes nothing
   if (!existsSync(w)) return;
   gitIn(w, ['symbolic-ref', 'HEAD', `refs/heads/${run_.Branch}`], runner);
-  for (const [name, id] of Object.entries(owned)) {
-    if (!(name in refsBefore)) gitIn(w, ['update-ref', '-d', name], runner);
-    else if (refsBefore[name] !== id) gitIn(w, ['update-ref', name, refsBefore[name]], runner);
-  }
-  gitIn(w, ['update-ref', `refs/heads/${run_.Branch}`, attempt.StartHead], runner);
+  // Every write is --no-deref: a ref a check pointed at another must not have that other written over or deleted.
+  const restore = (refs: Record<string, string>, skip: (name: string) => boolean) => {
+    for (const [name, id] of Object.entries(refs)) {
+      if (name in refsBefore && refsBefore[name] !== id && !skip(name)) gitIn(w, ['update-ref', '--no-deref', name, refsBefore[name]], runner);
+    }
+  };
+  // Refs holding a commit first: one that points at another follows it back, and is written only if it still differs.
+  restore(owned, name => gitIn(w, ['symbolic-ref', '-q', name], runner).code === 0);
+  restore(ownedRefs(w, runner), () => false);
+  for (const name of Object.keys(owned)) if (!(name in refsBefore)) gitIn(w, ['update-ref', '--no-deref', '-d', name], runner);
+  gitIn(w, ['update-ref', '--no-deref', `refs/heads/${run_.Branch}`, attempt.StartHead], runner);
   gitIn(w, ['reset', '--mixed', '-q'], runner);
 }
 /** Whether the head left the run's branch or its start commit. A read git cannot give is refused: taken as a move, it would undo other work. */
@@ -366,7 +372,7 @@ export function endAttempt(home: string, record: RunRecord, attempt: Attempt, ou
     const after = ownedRefs(wt(record), runner);
     for (const [name, id] of Object.entries(after)) {
       if (!(name in refsBefore) && result === 'Finished') { result = 'HeadMoved'; detail = `A command made the ref ${name} (${id}); it was removed.`; }
-      if (!(name in refsBefore)) gitIn(wt(record), ['update-ref', '-d', name], runner);
+      if (!(name in refsBefore)) gitIn(wt(record), ['update-ref', '--no-deref', '-d', name], runner);
     }
   }
   const end = snapshotFiles(wt(record));

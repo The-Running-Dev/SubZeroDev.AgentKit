@@ -10,7 +10,7 @@ import type { Rig } from './lib/local-rig.ts';
 import { removePath } from './lib/held-files.ts';
 import { Refusal } from './lib/local-launch.ts';
 import {
-  closeRun, deliveredSoFar, listRuns, markSuperseded, openRun, openTaken, readLane, recordDelivery, refsOf, reviewRun, saveRun, sessionMayRun, settleRun, sha256,
+  closeRun, deliveredSoFar, listRuns, markSuperseded, openRun, openTaken, readLane, recordDelivery, refsOf, restoreHead, reviewRun, saveRun, sessionMayRun, settleRun, sha256,
   snapshotFiles, snapshotHash, systemProcesses, takeLane, treeOf, writeStartRefs, wt,
 } from './lib/local-run.ts';
 import type { Attempt, Proc, ProcessApi, RunRecord, TransferStep } from './lib/local-run.ts';
@@ -545,6 +545,27 @@ test('a crashed attempt names the branches and tags added or moved since it star
     await close(settle(r, procsOf([])), p.Run, 'rejected', 'm', null);
     assert.match(recordOf(r, p.Run).Attempts[0].Detail, /none was touched: refs\/tags\/made-meanwhile\.$/);
     assert.ok('refs/tags/made-meanwhile' in refsOf(r.Repo));
+  } finally { await r.Done(); }
+});
+
+test('cleanup removes or restores a ref pointed at another without touching the other', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    running(r, p.Run);
+    const record = recordOf(r, p.Run), w = wt(record), head = git(w, 'rev-parse', 'HEAD');
+    git(w, 'branch', 'keep'); git(w, 'branch', 'turned'); git(w, 'symbolic-ref', 'refs/heads/mine', 'refs/heads/keep');
+    const before = refsOf(w);
+    git(w, 'symbolic-ref', 'refs/heads/alias', 'refs/heads/keep');
+    git(w, 'commit', '-q', '--allow-empty', '-m', 'check');
+    git(w, 'branch', '-f', 'keep', 'HEAD');
+    git(w, 'branch', 'fresh', 'HEAD');
+    git(w, 'symbolic-ref', 'refs/heads/turned', 'refs/heads/fresh');
+    restoreHead(record, record.Attempts[0], before);
+    const after = refsOf(w);
+    assert.deepEqual(after, before);
+    assert.equal(after[`refs/heads/${record.Branch}`], head);
+    assert.equal(git(w, 'symbolic-ref', 'refs/heads/mine').trim(), 'refs/heads/keep', 'a pointer the user had stays one');
   } finally { await r.Done(); }
 });
 
