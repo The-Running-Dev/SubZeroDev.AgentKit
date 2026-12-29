@@ -119,7 +119,7 @@ function asks(text: string, index: number, said: string): boolean {
 const GO_OBJECT = /[ \t]+(?:(?:it|them)(?=[ \t]*(?:[.,;:!?](?!\S)|[\r\n]|$))|user[ \t]+(?:approval|permission|consent|confirmation)(?![\w-])|(?:the|a|an|your|their|his|her|our|my|some|this|that|these|those|approval|permission|consent|confirmation|help)(?![\w/@=-]|\.\w))/iy;
 // A bracket opens only on a word that starts no command: "(gc modules)" hands a shell the file's text as arguments.
 const PROSE = /^\x60?[.,;:!?]*(?:[ \t]+(?:[\u2013\u2014-]|(?:\((?=(?:the|a|an|or|see)[ \t]))?[a-z0-9]+(?:['’-][a-z0-9]+)*\)?[.,;:!?]*))*[)"*_]*[ \t]*$/i;
-// A shell runs "go" only where a command begins, so a sentence that opens on one of these words and has no separator before
+// A shell runs "go" only where a command begins, so a sentence, on a line no continuation leads into, that opens on one of these words and has no separator before
 // "go get" runs nothing, whatever it quotes. A quote mark before it may close one opened on an earlier line, so the only one
 // read is one right before "go", which a shell joins to it either way. After ">" the first word is where output goes, so
 // the word after it must be one no shell runs. Any other line may be one a shell reads: there a quote mark may leave an
@@ -131,6 +131,11 @@ const REDIRECTED = />[ \t]*[^ \t>]+[ \t]+(?:he|she|they|we|you|can|could|may|mig
 function sentence(text: string, index: number, rest: string): boolean {
   let start = index;
   while (start > 0 && text[start - 1] !== '\n' && text[start - 1] !== '\r') start--;
+  // A line that ends in a continuation hands this one to its command, so what this one opens on says nothing.
+  let end = start;
+  if (text[end - 1] === '\n') end--;
+  if (text[end - 1] === '\r') end--;
+  if (/[\\^\x60]/.test(text[end - 1] ?? '')) return false;
   let before = text.slice(start, index);
   // A backtick before the command opens a substitution in a shell; it must close right after the object.
   if (before.endsWith('`')) {

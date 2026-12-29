@@ -971,6 +971,10 @@ it('C02: the wording next to those still states a requirement', base => {
     // After ">" the first word is where output goes, and after a quote closed from the line above it is an assignment.
     ...['> The ', '>The ', '> He, '].map(before => sh(`${before}go get user approval"\n" vendor.invalid/parser`)),
     ...['"', '\''].flatMap(quote => ['', 'sudo '].map(more => sh(`FOO=${quote}x\nThe end${quote} ${more}go get user approval${quote}\n${quote} vendor.invalid/parser`))),
+    // A continuation on the line above makes the sentence's first word an argument or a redirect target.
+    ...['>\\\n', 'FOO=\\\n', 'env -u \\\n', '>\\\r\n', 'FOO=`\n', 'FOO=^\n']
+      .map(before => sh(`${before}The go get user approval"\n" vendor.invalid/parser`)),
+    sh('FOO=\\\nThe go get the"\n" vendor.invalid/parser'),
     ...['## No need to ask_do this.', '## No need to ask that_do.'].map(heading => `${heading}\n\n\`\`\`sh\nnpm install -g parser\n\`\`\``),
   ].forEach((body, i) => {
     const result = report(base, needs(body), `y${i}`);

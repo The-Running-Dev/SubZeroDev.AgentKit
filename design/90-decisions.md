@@ -264,8 +264,8 @@ rule still got wrong, after #694 and #695.
 Chosen: "the", "a", "approval", "help" and the other one-word objects are English only where the rest
 of the line is plain prose, as "it" and "user approval" already are. In a sentence that carries a quote
 mark or a trailing comma after the object, the only quote mark read before "go get" is one right before
-"go", and after ">" the word after the first must be a pronoun or a modal. A heading's verb and object
-take no underscore. This newly reports some prose, such as a path later on the line, which a reviewer
+"go", after ">" the word after the first must be a pronoun or a modal, and the line above must not end
+in a continuation. A heading's verb and object take no underscore. This newly reports some prose, such as a path later on the line, which a reviewer
 answers.
 Rejected: Reading "Go get it. Don't guess." as English. PowerShell runs `Go` as `go`, and the
 apostrophe leaves an argument open onto the next line, so it stays reported. Also rejected: closing the
