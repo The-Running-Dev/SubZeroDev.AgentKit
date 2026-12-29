@@ -548,7 +548,7 @@ test('a crashed attempt names the branches and tags added, moved or removed sinc
     git(wt(record), 'tag', 'made-meanwhile');
     git(wt(record), 'branch', '-D', 'gone');
     await close(settle(r, procsOf([])), p.Run, 'rejected', 'm', null);
-    assert.match(recordOf(r, p.Run).Attempts[0].Detail, /added, moved or removed, and none was touched: refs\/heads\/was, refs\/tags\/made-meanwhile, refs\/heads\/gone\.$/);
+    assert.match(recordOf(r, p.Run).Attempts[0].Detail, /added, moved or removed, and none was touched: refs\/heads\/was, refs\/tags\/made-meanwhile, refs\/heads\/gone \(it held [0-9a-f]{40}\)\.$/);
     assert.ok('refs/tags/made-meanwhile' in refsOf(r.Repo));
   } finally { await r.Done(); }
 });
@@ -1416,9 +1416,19 @@ test('a crashed attempt settles with a checked-out branch looped, and names it',
     writeStartRefs(r.Home, record, 1, refsOf(wt(record)));
     git(wt(record), 'symbolic-ref', 'refs/heads/main', 'refs/heads/main');
     await close(settle(r, procsOf([])), p.Run, 'rejected', 'm', null);
-    assert.match(recordOf(r, p.Run).Attempts[0].Detail, /none was touched: refs\/heads\/main\.$/);
+    assert.match(recordOf(r, p.Run).Attempts[0].Detail, /none was touched: refs\/heads\/main \(it held [0-9a-f]{40}\)\.$/);
   } finally { await r.Done(); }
 });
+
+test('a branch made since the start and looped under a checkout is named, and the attempt is not a clean one', () => cleaning(
+  () => {},
+  (r, record, w, before) => {
+    git(r.Repo, 'checkout', '-q', '-b', 'late');
+    git(w, 'symbolic-ref', 'refs/heads/late', 'refs/heads/late');
+    const attempt = end(r, record, before);
+    assert.equal(attempt.Outcome, 'HeadMoved');
+    assert.match(attempt.Detail, /refs\/heads\/late was left leading nowhere/);
+  }));
 
 test('a ref cleanup cannot put back ends the attempt as a moved head, though HEAD stayed', () => cleaning(
   () => {},
@@ -1475,6 +1485,8 @@ test('in a reftable repository cleanup finds dangling and looped symrefs, and pu
           assert.equal(end(r, record, before).Outcome, 'HeadMoved', `run branch looped: ${moveHead}`);
           assert.deepEqual(refsOf(w), before, `run branch looped: ${moveHead}`);
         }
+        writeFileSync(join(r.Repo, '.git', 'index'), 'junk');
+        assert.throws(() => refsOf(w), /reads every checkout's index/);
       });
   } finally {
     if (format === undefined) delete process.env.GIT_DEFAULT_REF_FORMAT; else process.env.GIT_DEFAULT_REF_FORMAT = format;

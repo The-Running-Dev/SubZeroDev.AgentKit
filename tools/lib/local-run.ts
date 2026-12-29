@@ -315,7 +315,7 @@ function symrefsOf(worktree: string, listed: string[], runner: Runner): Record<s
   if (inReftable(common)) {
     const checked = gitIn(worktree, ['fsck', '--connectivity-only', '--no-dangling', '--no-reflogs', '--no-progress'], runner, { LC_ALL: 'C' });
     // fsck exits nonzero for what it finds; 128 and up, it did not look.
-    if (checked.code < 0 || checked.code >= 128) throw gitFailed(worktree, `git fsck failed (${checked.code}): ${noUserinfo(checked.stderr.trim())},`);
+    if (checked.code < 0 || checked.code >= 128) throw gitFailed(worktree, `git fsck, which reads every checkout's index, failed (${checked.code}): ${noUserinfo(checked.stderr.trim())},`);
     const broken = [...checked.stderr.matchAll(/^error: (refs\/(?:heads|tags)\/\S+): invalid sha1 pointer 0+\r?$/gm)].map(found => found[1]);
     for (const name of new Set([...listed, ...broken])) {
       const at = oneStep(worktree, name, runner);
@@ -433,6 +433,9 @@ function restoreRefs(w: string, refsBefore: Record<string, string>, owned: Recor
     if (!remake && !left && !elsewhere.has(name)) out.Gone.push(`${name} (it held ${noUserinfo(value)})`);
     else if (write(name, value)) out.Made.push(name);
   }
+  for (const name of stuck) {
+    if (!(name in refsBefore) && name in now && follow(now, now[name]) === undefined) out.Refused.push(`${name} was left leading nowhere under a checkout: there was no such branch at the start to put back`);
+  }
   return out;
 }
 
@@ -485,8 +488,8 @@ function changedSinceStart(home: string, record: RunRecord, n: number): string[]
   if (!existsSync(wt(record))) return []; // no worktree to ask: every ref would read as removed
   const now = refsOf(wt(record)), own = `refs/heads/${record.Branch}`;
   const differing = Object.entries(ownedRefs(wt(record))).filter(([name, value]) => before[name] !== value).map(([name]) => name);
-  const gone = Object.keys(before).filter(name => /^refs\/(heads|tags)\//.test(name) && (!(name in now) || broken(before[name], now, name)));
-  return [...new Set([...differing, ...gone])].filter(name => name !== own);
+  const lost = Object.keys(before).filter(name => /^refs\/(heads|tags)\//.test(name) && (!(name in now) || broken(before[name], now, name)));
+  return [...new Set([...differing, ...lost])].filter(name => name !== own).map(name => (lost.includes(name) ? `${name} (it held ${noUserinfo(before[name])})` : name));
 }
 
 /** Measures an attempt against what it found, undoes any move of the head, and records how it ended. */
