@@ -229,6 +229,7 @@ test('a killed git refuses a take-over and leaves a half-made worktree where it 
   writeFileSync(join(half, 'edit.txt'), 'kept\n');
   saveRun(home, { ...saved, Run: 'run-2', Work: 'w2', State: 'Preparing', Worktree: half, PreparePid: null, PrepareStarted: null, PrepareToken: 'prep-x' } as unknown as RunRecord);
   assert.throws(() => openRun(home, main, { ...request, Work: 'w2' }, engine, false, { Api, Runner: killing('status') }), gitFailed('git status'));
+  assert.throws(() => openRun(home, main, { ...request, Work: 'w2' }, engine, false, { Api, Runner: killing('--show-toplevel') }), gitFailed('git rev-parse --show-toplevel'));
   assert.equal(readFileSync(join(half, 'edit.txt'), 'utf8'), 'kept\n');
 });
 

@@ -203,15 +203,15 @@ export const headOf = (worktree: string, runner: Runner = run) => gitOut(worktre
 // Git names a path its own way (a short Windows name, /private/var for /var), so paths are compared through the file system.
 const realPath = (p: string) => { try { return realpathSync.native(p).toLowerCase(); } catch { return resolve(p).toLowerCase(); } };
 /** Why git would not be answering for this folder itself, or null. Git walks up, so a worktree without its .git answers for any repository around it. */
-function notItsOwn(worktree: string): string | null {
-  const r = gitIn(worktree, ['rev-parse', '--show-toplevel']);
+function notItsOwn(worktree: string, runner?: Runner): string | null {
+  const r = answered(worktree, ['rev-parse', '--show-toplevel'], runner);
   if (r.code !== 0) return noUserinfo(r.stderr.trim());
   return realPath(r.stdout.trim()) === realPath(worktree) ? null : `git answers there for the repository at ${r.stdout.trim()}`;
 }
 const gitFailed = (worktree: string, what: string) => new Refusal('GitFailed', `${what} in ${worktree}. Nothing was taken as empty or changed on it; make git work there and run again. If the worktree is beyond repair, deleting its folder, edits and all, lets its run be settled.`);
 /** `git status` of the worktree itself; a folder git cannot answer for reads as a failed call. */
 function statusOf(worktree: string, runner?: Runner) {
-  const stray = notItsOwn(worktree);
+  const stray = notItsOwn(worktree, runner);
   return stray ? { code: 128, stdout: '', stderr: stray } : gitIn(worktree, ['status', '--porcelain', '--untracked-files=all'], runner);
 }
 
