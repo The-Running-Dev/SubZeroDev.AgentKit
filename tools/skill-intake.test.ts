@@ -964,6 +964,18 @@ it('C02: the wording next to those still states a requirement', base => {
     `Scan\n${' '.repeat(36)}install ffmpeg first.`, `Goodwill\n${' '.repeat(35)}install ffmpeg first.`, `You${' '.repeat(4)}will\ninstall ffmpeg first.`,
     ...['\n', '\r\n', '\r'].map(end => `## What this skill can${end}install ffmpeg first.`),
     'The script will\ufeffinstall ffmpeg first.', 'Scan can\ufeffinstall ffmpeg first.',
+    // A one-word object is read with the rest of its line, as "it" is.
+    ...['approval example.invalid/parser', 'the example.invalid/parser', 'help $MODULE', 'a \\', 'some, example.invalid/parser',
+      'approval"".example/parser', 'approval\\.example/parser'].map(argument => sh(`go get ${argument}`)),
+    sh('go get approval"\n" example.invalid/parser'), sh('go get approval,\nexample.invalid/parser'),
+    // After ">" the first word is where output goes, and after a quote closed from the line above it is an assignment.
+    ...['> The ', '>The ', '> He, '].map(before => sh(`${before}go get user approval"\n" vendor.invalid/parser`)),
+    ...['"', '\''].flatMap(quote => ['', 'sudo '].map(more => sh(`FOO=${quote}x\nThe end${quote} ${more}go get user approval"\n" vendor.invalid/parser`))),
+    // A continuation on the line above makes the sentence's first word an argument or a redirect target.
+    ...['>\\\n', 'FOO=\\\n', 'env -u \\\n', '>\\\r\n', 'FOO=`\n', 'FOO=^\n']
+      .map(before => sh(`${before}The go get user approval"\n" vendor.invalid/parser`)),
+    sh('FOO=\\\nThe go get the"\n" vendor.invalid/parser'),
+    ...['## No need to ask_do this.', '## No need to edit the my_file.'].map(heading => `${heading}\n\n\`\`\`sh\nnpm install -g parser\n\`\`\``),
   ].forEach((body, i) => {
     const result = report(base, needs(body), `y${i}`);
     assert.ok(codes(result, 'Blocking').includes('RequiredDependency'), JSON.stringify(body));
