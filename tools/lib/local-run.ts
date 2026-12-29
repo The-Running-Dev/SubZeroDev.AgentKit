@@ -341,47 +341,62 @@ const ownedRefs = (worktree: string, runner: Runner = run): Record<string, strin
 
 const pointsElsewhere = (value: string) => value.startsWith('ref: ');
 
+/** What a ref held at the start: a pointer is followed through the refs saved then. A missing target holds nothing. */
+function heldAtStart(refsBefore: Record<string, string>, value: string | undefined): string | undefined {
+  for (let hop = 0; hop < 5 && value !== undefined && pointsElsewhere(value); hop++) value = refsBefore[value.slice(5)];
+  return value;
+}
+
+/** What cleanup could not do, the branches and tags it made again, and those gone since the start that it left so. */
+export interface Cleanup { Refused: string[]; Made: string[]; Gone: string[] }
+
 /**
  * Puts back the refs a check changed: one it made is removed, and one it made point at another ref, pointed elsewhere
- * or, where the head `moved`, moved is written as it was. Where anything is removed or written, a branch or tag from
- * before that is then gone is made again, so renaming one loses nothing. Every ref is tried; what git refused is returned.
+ * or, where the head `moved`, moved is written as it was. Where anything is removed or written, or a checkout is left on
+ * it, a branch or tag from before that is then gone is made again. A pointer since made a ref with commits of its own is
+ * left. Every ref is tried.
  */
-function restoreRefs(w: string, refsBefore: Record<string, string>, owned: Record<string, string>, moved: boolean, runBranch: string, runner: Runner): string[] {
-  const refused: string[] = [];
+function restoreRefs(w: string, refsBefore: Record<string, string>, owned: Record<string, string>, moved: boolean, runBranch: string, runner: Runner): Cleanup {
+  const out: Cleanup = { Refused: [], Made: [], Gone: [] };
   let changed = false;
   const git = (what: string, args: string[]) => {
     changed = true;
     const done = gitIn(w, args, runner);
-    if (done.code !== 0) refused.push(`${what}: ${noUserinfo(done.stderr.trim())}`);
+    if (done.code !== 0) out.Refused.push(`${what}: ${noUserinfo(done.stderr.trim())}`);
+    return done.code === 0;
   };
   // --no-deref, and symbolic-ref for a pointer: a ref pointed at another must not have that other written over or deleted.
-  const write = (name: string, value: string) => git(`${name} was not put back`, pointsElsewhere(value) ? ['symbolic-ref', name, value.slice(5)] : ['update-ref', '--no-deref', name, value]);
+  const write = (name: string, value: string) => git(`${name} was not put back (it held ${noUserinfo(value)})`, pointsElsewhere(value) ? ['symbolic-ref', name, value.slice(5)] : ['update-ref', '--no-deref', name, value]);
   for (const name of Object.keys(owned)) if (!(name in refsBefore)) git(`${name} was not removed`, ['update-ref', '--no-deref', '-d', name]);
   for (const [name, value] of Object.entries(owned)) {
     const before = refsBefore[name];
     if (before === undefined || before === value || name === runBranch) continue;
-    if (moved || pointsElsewhere(before) || pointsElsewhere(value)) write(name, before);
+    if (pointsElsewhere(before) && !pointsElsewhere(value) && value !== heldAtStart(refsBefore, before)) {
+      out.Refused.push(`${name} was left holding ${value}: it was ${noUserinfo(before)} at the start, and putting that back could lose commits`);
+    } else if (moved || pointsElsewhere(before) || pointsElsewhere(value)) write(name, before);
   }
-  if (!changed) return refused;
-  const now = refsOf(w, runner), elsewhere = otherCheckouts(w, runner);
+  const remake = changed, now = refsOf(w, runner), elsewhere = otherCheckouts(w, runner);
   for (const [name, value] of Object.entries(refsBefore)) {
-    if (!(name in now) && name !== runBranch && !elsewhere.has(name) && /^refs\/(heads|tags)\//.test(name)) write(name, value);
+    if (name in now || name === runBranch || !/^refs\/(heads|tags)\//.test(name)) continue;
+    // git deletes no branch a checkout is on, so one gone from under a checkout was taken by a check.
+    if (!remake && !elsewhere.has(name)) out.Gone.push(`${name} (it held ${noUserinfo(value)})`);
+    else if (write(name, value)) out.Made.push(name);
   }
-  return refused;
+  return out;
 }
 
-/** Puts the run's branch back at the attempt's start head and undoes what a check did to the refs. The written files stay as changes. Returns what could not be undone. */
-export function restoreHead(run_: RunRecord, attempt: Attempt, refsBefore: Record<string, string>, runner: Runner = run): string[] {
+/** Puts the run's branch back at the attempt's start head and undoes what a check did to the refs. The written files stay as changes. */
+export function restoreHead(run_: RunRecord, attempt: Attempt, refsBefore: Record<string, string>, runner: Runner = run): Cleanup {
   const w = wt(run_), branch = `refs/heads/${run_.Branch}`;
   const owned = ownedRefs(w, runner); // listed before anything is changed, so a listing git cannot give changes nothing
-  if (!existsSync(w)) return [];
+  if (!existsSync(w)) return { Refused: [], Made: [], Gone: [] };
   gitIn(w, ['symbolic-ref', 'HEAD', branch], runner);
-  const refused = restoreRefs(w, refsBefore, owned, true, branch, runner);
+  const cleanup = restoreRefs(w, refsBefore, owned, true, branch, runner);
   const put = gitIn(w, ['update-ref', '--no-deref', branch, attempt.StartHead], runner);
   // The run's own branch is what the head was moved off: left elsewhere, the attempt has not been undone.
   if (put.code !== 0) throw gitFailed(w, `git update-ref ${branch} ${attempt.StartHead} failed (${put.code}): ${noUserinfo(put.stderr.trim())},`);
   gitIn(w, ['reset', '--mixed', '-q'], runner);
-  return refused;
+  return cleanup;
 }
 /** Whether the head left the run's branch or its start commit. A read git cannot give is refused: taken as a move, it would undo other work. */
 export function headMoved(run_: RunRecord, attempt: Attempt, runner: Runner = run): boolean {
@@ -423,22 +438,26 @@ function changedSinceStart(home: string, record: RunRecord, n: number): string[]
 
 /** Measures an attempt against what it found, undoes any move of the head, and records how it ended. */
 export function endAttempt(home: string, record: RunRecord, attempt: Attempt, outcome: Outcome, detail: string, refsBefore: Record<string, string>, startedMs: number, runner: Runner = run): void {
-  let result = outcome, refused: string[];
+  let result = outcome, cleanup: Cleanup;
   if (headMoved(record, attempt, runner)) {
-    refused = restoreHead(record, attempt, refsBefore, runner);
+    cleanup = restoreHead(record, attempt, refsBefore, runner);
     if (result === 'Finished' || result === 'NoChange') result = 'HeadMoved';
     if (result === 'HeadMoved') detail = detail || 'A command left the branch at another commit; the branch was put back and the written files kept as changes.';
   } else {
     const after = ownedRefs(wt(record), runner);
+    cleanup = restoreRefs(wt(record), refsBefore, after, false, `refs/heads/${record.Branch}`, runner);
     for (const [name, value] of Object.entries(after)) {
       if (result !== 'Finished') break;
       const before = refsBefore[name];
-      if (before === undefined) { result = 'HeadMoved'; detail = `A command made the ref ${name} (${value}); it was removed.`; }
-      else if (before !== value && (pointsElsewhere(before) || pointsElsewhere(value))) { result = 'HeadMoved'; detail = `A command changed what the ref ${name} points at; it was put back.`; }
+      // Said as undone only where cleanup did not report the ref.
+      const undone = (how: string) => cleanup.Refused.some(line => line.startsWith(`${name} `)) ? '.' : how;
+      if (before === undefined) { result = 'HeadMoved'; detail = `A command made the ref ${name} (${noUserinfo(value)})${undone('; it was removed.')}`; }
+      else if (before !== value && (pointsElsewhere(before) || pointsElsewhere(value))) { result = 'HeadMoved'; detail = `A command changed what the ref ${name} points at${undone('; it was put back.')}`; }
     }
-    refused = restoreRefs(wt(record), refsBefore, after, false, `refs/heads/${record.Branch}`, runner);
   }
-  if (refused.length) detail = `${detail} Cleanup did not finish: ${refused.join('; ')}.`.trim();
+  if (cleanup.Made.length) detail = `${detail} Made again: ${cleanup.Made.join(', ')}.`.trim();
+  if (cleanup.Gone.length) detail = `${detail} Gone since the attempt started and left so: ${cleanup.Gone.join(', ')}.`.trim();
+  if (cleanup.Refused.length) detail = `${detail} Cleanup did not finish: ${cleanup.Refused.join('; ')}.`.trim();
   const end = snapshotFiles(wt(record));
   attempt.ChangedFiles = changedBetween(readStartFiles(home, record, attempt.Number), { ...end, ...ignoredFiles(wt(record)) });
   attempt.EndSnapshot = snapshotHash(attempt.Number, attempt.StartHead, end);

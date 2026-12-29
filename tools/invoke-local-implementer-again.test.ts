@@ -686,9 +686,40 @@ test('cleanup remakes every branch it can and says which it could not', () => cl
     git(r.Repo, 'worktree', 'add', '-q', elsewhere, 'keep/sub');
     git(w, 'branch', '-m', 'zzz', 'renamed');
     const attempt = end(r, record, before);
-    assert.match(attempt.Detail, /Cleanup did not finish: refs\/heads\/keep was not put back: /);
+    assert.match(attempt.Detail, new RegExp(`Cleanup did not finish: refs/heads/keep was not put back \\(it held ${before['refs/heads/keep']}\\): `));
+    assert.match(attempt.Detail, /Made again: refs\/heads\/aaa, /);
     const after = refsOf(w);
     for (const name of ['refs/heads/aaa', 'refs/heads/zzz']) assert.equal(after[name], before[name], name);
+  }));
+
+test('cleanup leaves a pointer since made a branch with commits, and says so', () => cleaning(
+  w => git(w, 'symbolic-ref', 'refs/heads/mine', 'refs/heads/main'),
+  (r, record, w, before) => {
+    for (const moveHead of [false, true]) {
+      git(w, 'symbolic-ref', 'refs/heads/mine', 'refs/heads/main');
+      const work = another(w);
+      git(w, 'symbolic-ref', '-d', 'refs/heads/mine');
+      git(w, 'update-ref', 'refs/heads/mine', work);
+      if (moveHead) git(w, 'commit', '-q', '--allow-empty', '-m', 'check');
+      const attempt = end(r, record, before);
+      assert.equal(refsOf(w)['refs/heads/mine'], work, `head moved: ${moveHead}`);
+      assert.match(attempt.Detail, new RegExp(`refs/heads/mine was left holding ${work}: it was ref: refs/heads/main`));
+      assert.doesNotMatch(attempt.Detail, /it was put back/);
+    }
+    git(w, 'update-ref', '--no-deref', 'refs/heads/mine', before['refs/heads/main']); // the same commits: a pointer again
+    end(r, record, before);
+    assert.equal(refsOf(w)['refs/heads/mine'], before['refs/heads/mine']);
+  }));
+
+test('cleanup makes a deleted branch again where a checkout is on it, and names one it leaves gone', () => cleaning(
+  w => git(w, 'branch', 'spare'),
+  (r, record, w, before) => {
+    git(w, 'update-ref', '-d', 'refs/heads/main');
+    git(w, 'branch', '-D', 'spare');
+    const attempt = end(r, record, before);
+    assert.equal(refsOf(w)['refs/heads/main'], before['refs/heads/main']);
+    assert.match(attempt.Detail, /Made again: refs\/heads\/main\./);
+    assert.match(attempt.Detail, new RegExp(`left so: refs/heads/spare \\(it held ${before['refs/heads/spare']}\\)\\.`));
   }));
 
 test('a lock left on a branch is named, and one on the run branch is refused', () => cleaning(
@@ -698,7 +729,7 @@ test('a lock left on a branch is named, and one on the run branch is refused', (
     git(w, 'branch', '-f', 'keep', another(w));
     writeFileSync(join(common, 'refs', 'heads', 'keep.lock'), '');
     git(w, 'commit', '-q', '--allow-empty', '-m', 'check');
-    assert.match(end(r, record, before).Detail, /refs\/heads\/keep was not put back: /);
+    assert.match(end(r, record, before).Detail, /refs\/heads\/keep was not put back \(it held [0-9a-f]+\): /);
     git(w, 'commit', '-q', '--allow-empty', '-m', 'check');
     mkdirSync(join(common, 'refs', 'heads', dirname(record.Branch)), { recursive: true });
     writeFileSync(join(common, 'refs', 'heads', `${record.Branch}.lock`), '');
