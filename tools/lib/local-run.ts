@@ -224,7 +224,9 @@ function listing(worktree: string, args: string[], runner: Runner, silent = fals
   if (stray) throw gitFailed(worktree, `git ${args.join(' ')} was not run, because ${stray},`);
   const r = gitIn(worktree, args, runner);
   // for-each-ref leaves out a ref it cannot read, warns, and exits 0, so for it a warning is a failure too.
-  if (r.code === 0 && !(silent && r.stderr.trim())) return r.stdout;
+  // All but one: a file whose name no ref can have (a sync tool's conflict copy) is never listed, before or after.
+  const warnings = r.stderr.split('\n').filter(line => line.trim() && !line.startsWith('warning: ignoring ref with broken name '));
+  if (r.code === 0 && !(silent && warnings.length)) return r.stdout;
   throw gitFailed(worktree, `git ${args.join(' ')} failed (${r.code}): ${noUserinfo(r.stderr.trim())},`);
 }
 const listedFiles = (worktree: string, ignored: boolean): string[] =>

@@ -72,6 +72,16 @@ test('a ref for-each-ref leaves out with a warning and exit 0 is refused, never 
   assert.throws(() => refsOf(worktree), gitFailed('for-each-ref'));
 });
 
+test('a file under refs whose name no ref can have is ignored, and a ref that cannot be read is still refused', () => {
+  const { main, worktree, start } = repo();
+  writeFileSync(join(main, '.git', 'refs', 'heads', "main (conflicted copy)"), start + '\n');
+  assert.deepEqual(Object.keys(refsOf(worktree)).sort(), ['refs/heads/main', 'refs/heads/work/w1']);
+  writeFileSync(join(main, '.git', 'refs', 'heads', 'unreadable'), '');
+  assert.throws(() => refsOf(worktree), gitFailed('for-each-ref'));
+  const failed = () => ({ code: 128, stdout: '', stderr: 'warning: ignoring ref with broken name refs/heads/x y\n', found: true });
+  assert.throws(() => refsOf(worktree, failed), gitFailed('for-each-ref'), 'a failed call is refused, whatever it warned');
+});
+
 test('a checkout git lists with no branch, detached or bare line is refused, never left out', () => {
   const { main, worktree } = repo();
   const partial = () => ({ code: 0, stdout: `worktree ${main}\nHEAD ${'0'.repeat(40)}\n\n`, stderr: '', found: true });
