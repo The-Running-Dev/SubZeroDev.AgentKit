@@ -153,14 +153,14 @@ function goObject(text: string, index: number, from: number): boolean {
 }
 // xargs and parallel hand the command more arguments from somewhere else, so what follows "go get" is not all it gets.
 // "in parallel" is how prose says it. The command is read back over the lines a continuation leads from, and one too long
-// to read back through counts as fed.
-const FEEDS = /\bg?xargs\b|(?<!\bin[ \t]+)\bparallel(?=[ \t])/i;
+// to read back through counts as fed. Only a LF ends a line here: Bash keeps a lone CR in the word before it.
+const FEEDS = /\bg?xargs\b|(?<!\bin[ \t]+)(?:\b|env_)parallel(?=[ \t"'\\^<>]|\x60[\r\n])/i;
 function fed(text: string, index: number): boolean {
   let start = index;
   for (; start > 0 && index - start <= 2000; start--) {
-    if (text[start - 1] !== '\n' && text[start - 1] !== '\r') continue;
+    if (text[start - 1] !== '\n') continue;
     let end = start - 1;
-    if (text[start - 1] === '\n' && text[end - 1] === '\r') end--;
+    if (text[end - 1] === '\r') end--;
     if (!/[\\^\x60]/.test(text[end - 1] ?? '')) break;
     start = end + 1;
   }

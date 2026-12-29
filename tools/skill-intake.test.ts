@@ -981,7 +981,11 @@ it('C02: the wording next to those still states a requirement', base => {
     ...['xargs -a modules.txt go get the', 'cat modules.txt | /usr/bin/xargs -n 1 sudo go get approval',
       'echo vendor.invalid/parser | gxargs go get approval', 'echo vendor.invalid/parser | parallel go get approval',
       'parallel -a modules.txt go get approval', 'echo vendor.invalid/parser | xargs \\\n  go get approval',
-      'echo vendor.invalid/parser | xargs \\\r\n  go get approval'].map(sh),
+      'echo vendor.invalid/parser | xargs \\\r\n  go get approval',
+      'echo vendor.invalid/parser | parallel\\\n  go get approval', 'echo vendor.invalid/parser | "parallel" go get approval',
+      'echo vendor.invalid/parser | parallel>&2 go get approval', 'echo vendor.invalid/parser | env_parallel go get approval',
+      // Bash keeps a CR with no LF after it in the word, so it ends no command line.
+      'echo vendor.invalid/parser | xargs -E\r go get approval'].map(sh),
     'You must run `echo vendor.invalid/parser | xargs go get approval`.',
     ...['## No need to ask_do this.', '## No need to edit the my_file.'].map(heading => `${heading}\n\n\`\`\`sh\nnpm install -g parser\n\`\`\``),
   ].forEach((body, i) => {
