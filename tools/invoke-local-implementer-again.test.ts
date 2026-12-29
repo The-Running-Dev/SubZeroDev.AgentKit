@@ -548,7 +548,7 @@ test('a crashed attempt names the branches and tags added, moved or removed sinc
     git(wt(record), 'tag', 'made-meanwhile');
     git(wt(record), 'branch', '-D', 'gone');
     await close(settle(r, procsOf([])), p.Run, 'rejected', 'm', null);
-    assert.match(recordOf(r, p.Run).Attempts[0].Detail, /added, moved or removed, and none was touched: refs\/heads\/was, refs\/tags\/made-meanwhile, refs\/heads\/gone\.$/);
+    assert.match(recordOf(r, p.Run).Attempts[0].Detail, /added, moved or removed, and none was touched: refs\/heads\/was, refs\/tags\/made-meanwhile, refs\/heads\/gone \(it held [0-9a-f]{40}\)\.$/);
     assert.ok('refs/tags/made-meanwhile' in refsOf(r.Repo));
   } finally { await r.Done(); }
 });
@@ -1390,4 +1390,105 @@ test('S62.2a a rejected run is not offered once a later run of the same work was
       assert.ok(!(error instanceof Refusal && error.Code === 'AttemptsSpent'), `the old rejected run was still offered: ${String(error)}`);
     }
   } finally { await r.Done(); }
+});
+
+test('a branch another checkout is on, led into a loop, is put back though mending another ref mends it', () => cleaning(
+  w => git(w, 'branch', 'other', another(w)),
+  (r, record, w, before) => {
+    for (const [at, back] of [['main'], ['other', 'other'], ['other', 'main']]) {
+      for (const moveHead of [false, true]) {
+        const shape = `main -> ${at}${back ? ` -> ${back}` : ''}, head moved: ${moveHead}`;
+        git(w, 'symbolic-ref', 'refs/heads/main', `refs/heads/${at}`);
+        if (back) git(w, 'symbolic-ref', `refs/heads/${at}`, `refs/heads/${back}`);
+        if (moveHead) git(w, 'commit', '-q', '--allow-empty', '-m', 'check');
+        assert.match(end(r, record, before).Detail, /Made again: refs\/heads\/main\./, shape);
+        assert.deepEqual(refsOf(w), before, shape);
+      }
+    }
+  }));
+
+test('a crashed attempt settles with a checked-out branch looped, and names it', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    running(r, p.Run);
+    const record = recordOf(r, p.Run);
+    writeStartRefs(r.Home, record, 1, refsOf(wt(record)));
+    git(wt(record), 'symbolic-ref', 'refs/heads/main', 'refs/heads/main');
+    await close(settle(r, procsOf([])), p.Run, 'rejected', 'm', null);
+    assert.match(recordOf(r, p.Run).Attempts[0].Detail, /none was touched: refs\/heads\/main \(it held [0-9a-f]{40}\)\.$/);
+  } finally { await r.Done(); }
+});
+
+test('a branch made since the start and looped under a checkout is named, and the attempt is not a clean one', () => cleaning(
+  () => {},
+  (r, record, w, before) => {
+    git(r.Repo, 'checkout', '-q', '-b', 'late');
+    git(w, 'symbolic-ref', 'refs/heads/late', 'refs/heads/late');
+    const attempt = end(r, record, before);
+    assert.equal(attempt.Outcome, 'HeadMoved');
+    assert.match(attempt.Detail, /refs\/heads\/late was left leading nowhere/);
+  }));
+
+test('a ref cleanup cannot put back ends the attempt as a moved head, though HEAD stayed', () => cleaning(
+  () => {},
+  (r, record, w, before) => {
+    git(w, 'update-ref', '-d', 'refs/heads/main');
+    writeFileSync(join(resolve(w, git(w, 'rev-parse', '--git-common-dir').trim()), 'refs', 'heads', 'main.lock'), '');
+    const attempt = end(r, record, before);
+    assert.equal(attempt.Outcome, 'HeadMoved');
+    assert.match(attempt.Detail, /^A command changed a ref, and cleanup could not put it back\. Cleanup did not finish: refs\/heads\/main was not put back/);
+  }));
+
+test('a lock left on HEAD is named', () => cleaning(
+  () => {},
+  (r, record, w, before) => {
+    git(w, 'checkout', '-q', '--detach');
+    writeFileSync(join(resolve(w, git(w, 'rev-parse', '--git-dir').trim()), 'HEAD.lock'), '');
+    assert.match(end(r, record, before).Detail, new RegExp(`HEAD was not put back on refs/heads/${record.Branch}: `));
+  }));
+
+test('the detail of a ref a check made carries no password a symref names', () => cleaning(
+  () => {},
+  (r, record, w, before) => {
+    writeFileSync(join(resolve(w, git(w, 'rev-parse', '--git-common-dir').trim()), 'refs', 'heads', 'url'), 'ref: https://user:secret@host/x\n');
+    const { Detail } = end(r, record, before);
+    assert.match(Detail, /A command made the ref refs\/heads\/url \(ref: https:\/\/host\/x\)/);
+    assert.doesNotMatch(Detail, /secret/);
+  }));
+
+test('a branch moved while the head stayed is left, and named with what it held', () => cleaning(
+  w => git(w, 'branch', 'other'),
+  (r, record, w, before) => {
+    const moved = another(w);
+    git(w, 'branch', '-f', 'other', moved);
+    const attempt = end(r, record, before);
+    assert.equal(attempt.Outcome, 'Finished');
+    assert.equal(attempt.Detail, `Moved since the attempt started and left so: refs/heads/other (it held ${before['refs/heads/other']}).`);
+    assert.equal(refsOf(w)['refs/heads/other'], moved);
+  }));
+
+test('in a reftable repository cleanup finds dangling and looped symrefs, and puts a chain back link by link', async t => {
+  const format = process.env.GIT_DEFAULT_REF_FORMAT;
+  process.env.GIT_DEFAULT_REF_FORMAT = 'reftable';
+  try {
+    await cleaning(
+      w => { git(w, 'symbolic-ref', 'refs/heads/mid', 'refs/heads/main'); git(w, 'symbolic-ref', 'refs/heads/chain', 'refs/heads/mid'); },
+      (r, record, w, before) => {
+        if (git(w, 'rev-parse', '--show-ref-format').trim() !== 'reftable') return t.skip('this git has no reftable');
+        assert.equal(before['refs/heads/chain'], 'ref: refs/heads/mid');
+        for (const moveHead of [false, true]) {
+          git(w, 'symbolic-ref', 'refs/heads/chain', 'refs/heads/main');
+          git(w, 'symbolic-ref', 'refs/heads/dangling', 'refs/heads/nothing');
+          git(w, 'symbolic-ref', 'refs/heads/main', 'refs/heads/main'); // the user's checked-out branch
+          if (moveHead) git(w, 'symbolic-ref', `refs/heads/${record.Branch}`, `refs/heads/${record.Branch}`);
+          assert.equal(end(r, record, before).Outcome, 'HeadMoved', `run branch looped: ${moveHead}`);
+          assert.deepEqual(refsOf(w), before, `run branch looped: ${moveHead}`);
+        }
+        writeFileSync(join(r.Repo, '.git', 'index'), 'junk');
+        assert.throws(() => refsOf(w), /reads every checkout's index/);
+      });
+  } finally {
+    if (format === undefined) delete process.env.GIT_DEFAULT_REF_FORMAT; else process.env.GIT_DEFAULT_REF_FORMAT = format;
+  }
 });
