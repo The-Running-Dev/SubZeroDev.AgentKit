@@ -534,20 +534,35 @@ test('S62.4 a run left open by a killed launcher has its attempt recorded as Cra
   } finally { await s.Done(); }
 });
 
-test('a crashed attempt names the branches and tags added or moved since it started, and touches none', async () => {
+test('a crashed attempt names the branches and tags added, moved or removed since it started, and touches none', async () => {
   const r = await rig();
   try {
     const p = first(r);
     running(r, p.Run);
     const record = recordOf(r, p.Run);
     git(wt(record), 'branch', 'was');
+    git(wt(record), 'branch', 'gone');
     writeStartRefs(r.Home, record, 1, refsOf(wt(record)));
     git(wt(record), 'commit', '-q', '--allow-empty', '-m', 'check');
     git(wt(record), 'branch', '-f', 'was', 'HEAD');
     git(wt(record), 'tag', 'made-meanwhile');
+    git(wt(record), 'branch', '-D', 'gone');
     await close(settle(r, procsOf([])), p.Run, 'rejected', 'm', null);
-    assert.match(recordOf(r, p.Run).Attempts[0].Detail, /none was touched: refs\/heads\/was, refs\/tags\/made-meanwhile\.$/);
+    assert.match(recordOf(r, p.Run).Attempts[0].Detail, /added, moved or removed, and none was touched: refs\/heads\/was, refs\/tags\/made-meanwhile, refs\/heads\/gone\.$/);
     assert.ok('refs/tags/made-meanwhile' in refsOf(r.Repo));
+  } finally { await r.Done(); }
+});
+
+test('a crashed attempt whose worktree folder is gone calls no ref removed', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    running(r, p.Run);
+    const record = recordOf(r, p.Run);
+    writeStartRefs(r.Home, record, 1, refsOf(wt(record)));
+    removePath(wt(record), { Recursive: true, Force: true });
+    await close(settle(r, procsOf([])), p.Run, 'rejected', 'm', null);
+    assert.doesNotMatch(recordOf(r, p.Run).Attempts[0].Detail, /removed/);
   } finally { await r.Done(); }
 });
 
@@ -608,6 +623,87 @@ test('cleanup leaves a pointer to a branch another checkout moved', async () => 
     assert.equal(git(w, 'symbolic-ref', 'refs/heads/mine').trim(), 'refs/heads/main');
   } finally { await r.Done(); }
 });
+
+/** A started run with its worktree, and the refs as the attempt found them after `setUp`. */
+async function cleaning(setUp: (w: string) => void, body: (r: Awaited<ReturnType<typeof rig>>, record: ReturnType<typeof recordOf>, w: string, before: Record<string, string>) => void) {
+  const r = await rig();
+  try {
+    const p = first(r);
+    running(r, p.Run);
+    const record = recordOf(r, p.Run), w = wt(record);
+    setUp(w);
+    body(r, record, w, refsOf(w));
+  } finally { await r.Done(); }
+}
+const end = (r: Awaited<ReturnType<typeof rig>>, record: ReturnType<typeof recordOf>, before: Record<string, string>) => {
+  const attempt = { ...record.Attempts[0] };
+  endAttempt(r.Home, record, attempt, 'Finished', '', before, Date.now());
+  return attempt;
+};
+const another = (w: string) => git(w, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'another').trim();
+
+test('cleanup puts back a symref a check repointed, and a branch it pointed or renamed onto another', () => cleaning(
+  w => {
+    git(w, 'branch', 'keep', another(w)); git(w, 'branch', 'other');
+    git(w, 'symbolic-ref', 'refs/heads/mine', 'refs/heads/keep');
+  },
+  (r, record, w, before) => {
+    for (const moveHead of [false, true]) {
+      git(w, 'symbolic-ref', 'refs/heads/mine', 'refs/heads/other'); // repointed
+      git(w, 'symbolic-ref', 'refs/heads/other', 'refs/heads/main'); // turned into a pointer
+      if (moveHead) git(w, 'commit', '-q', '--allow-empty', '-m', 'check');
+      assert.equal(end(r, record, before).Outcome, 'HeadMoved', `head moved: ${moveHead}`);
+      assert.deepEqual(refsOf(w), before, `head moved: ${moveHead}`);
+    }
+    git(w, 'branch', '-m', 'keep', 'moved'); // a rename under the user's own symref
+    end(r, record, before);
+    assert.deepEqual(refsOf(w), before);
+    git(w, 'branch', '-M', 'keep', 'other'); // a rename over an existing branch
+    git(w, 'commit', '-q', '--allow-empty', '-m', 'check');
+    end(r, record, before);
+    assert.deepEqual(refsOf(w), before);
+  }));
+
+test('cleanup removes dangling and looped symrefs, the run branch in one among them', () => cleaning(
+  () => {},
+  (r, record, w, before) => {
+    for (const runToo of [false, true]) {
+      git(w, 'symbolic-ref', 'refs/heads/dangling', 'refs/heads/nothing');
+      git(w, 'symbolic-ref', 'refs/heads/round', 'refs/heads/about');
+      git(w, 'symbolic-ref', 'refs/heads/about', 'refs/heads/round');
+      if (runToo) git(w, 'symbolic-ref', `refs/heads/${record.Branch}`, `refs/heads/${record.Branch}`);
+      assert.equal(end(r, record, before).Outcome, 'HeadMoved', `run branch looped: ${runToo}`);
+      assert.deepEqual(refsOf(w), before, `run branch looped: ${runToo}`);
+    }
+  }));
+
+test('cleanup remakes every branch it can and says which it could not', () => cleaning(
+  w => { git(w, 'branch', 'aaa'); git(w, 'branch', 'keep'); git(w, 'branch', 'zzz', another(w)); },
+  (r, record, w, before) => {
+    git(w, 'branch', '-D', 'aaa', 'keep');
+    git(w, 'branch', 'keep/sub');
+    const elsewhere = join(r.Home, 'sub');
+    git(r.Repo, 'worktree', 'add', '-q', elsewhere, 'keep/sub');
+    git(w, 'branch', '-m', 'zzz', 'renamed');
+    const attempt = end(r, record, before);
+    assert.match(attempt.Detail, /Cleanup did not finish: refs\/heads\/keep was not put back: /);
+    const after = refsOf(w);
+    for (const name of ['refs/heads/aaa', 'refs/heads/zzz']) assert.equal(after[name], before[name], name);
+  }));
+
+test('a lock left on a branch is named, and one on the run branch is refused', () => cleaning(
+  w => git(w, 'branch', 'keep'),
+  (r, record, w, before) => {
+    const common = resolve(w, git(w, 'rev-parse', '--git-common-dir').trim());
+    git(w, 'branch', '-f', 'keep', another(w));
+    writeFileSync(join(common, 'refs', 'heads', 'keep.lock'), '');
+    git(w, 'commit', '-q', '--allow-empty', '-m', 'check');
+    assert.match(end(r, record, before).Detail, /refs\/heads\/keep was not put back: /);
+    git(w, 'commit', '-q', '--allow-empty', '-m', 'check');
+    mkdirSync(join(common, 'refs', 'heads', dirname(record.Branch)), { recursive: true });
+    writeFileSync(join(common, 'refs', 'heads', `${record.Branch}.lock`), '');
+    assert.throws(() => end(r, record, before), /update-ref refs\/heads\//);
+  }));
 
 test('S62.4a a killed launcher whose child and grandchild still run: both are ended, listed again, none found, then Crashed; one that cannot be ended is StopUnconfirmed; a reused pid is not taken for the attempt', async () => {
   const r = await rig();
