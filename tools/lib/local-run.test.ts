@@ -78,6 +78,8 @@ test('a file under refs whose name no ref can have is ignored, and a ref that ca
   assert.deepEqual(Object.keys(refsOf(worktree)).sort(), ['refs/heads/main', 'refs/heads/work/w1']);
   writeFileSync(join(main, '.git', 'refs', 'heads', 'unreadable'), '');
   assert.throws(() => refsOf(worktree), gitFailed('for-each-ref'));
+  const failed = () => ({ code: 128, stdout: '', stderr: 'warning: ignoring ref with broken name refs/heads/x y\n', found: true });
+  assert.throws(() => refsOf(worktree, failed), gitFailed('for-each-ref'), 'a failed call is refused, whatever it warned');
 });
 
 test('a checkout git lists with no branch, detached or bare line is refused, never left out', () => {
