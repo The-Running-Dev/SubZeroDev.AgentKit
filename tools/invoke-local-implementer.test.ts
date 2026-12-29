@@ -239,6 +239,7 @@ test('S61.4b a key holding a quote, a backslash and a non-ASCII character reache
     assert.equal(out.State, 'Finished', JSON.stringify(out));
     const log = readFileSync(join(runsOf(r), p.Run, 'attempt-1.jsonl'), 'utf8');
     assert.match(log, /\[key\]/);
+    assert.ok('refs/heads/main' in JSON.parse(readFileSync(join(runsOf(r), p.Run, 'attempt-1.refs.json'), 'utf8')), 'the refs the attempt started with are saved');
     for (const form of formsOf(KEY)) assert.ok(!log.includes(form), `the log holds ${form}`);
     assert.deepEqual(holding(runsOf(r), KEY), []);
   } finally { await r.Done(); }

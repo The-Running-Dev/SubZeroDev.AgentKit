@@ -309,17 +309,42 @@ const ownedRefs = (worktree: string, runner: Runner = run): Record<string, strin
   return out;
 };
 
+/** The refs that point at another ref, each with the ref it points at. */
+const symrefsOf = (worktree: string, runner: Runner): Record<string, string> => Object.fromEntries(
+  listing(worktree, ['for-each-ref', '--format=%(refname) %(symref)'], runner, true).split('\n').map(line => line.trim().split(' ')).filter(pair => pair[1]));
+
+/**
+ * Removes the refs a check made. Where it removes any, a branch or tag from before that is then gone is made again:
+ * removing the new name of a renamed branch, or the new ref one was pointed at, would otherwise lose its commits.
+ */
+function removeNewRefs(w: string, refsBefore: Record<string, string>, owned: Record<string, string>, runner: Runner): void {
+  const added = Object.keys(owned).filter(name => !(name in refsBefore));
+  if (!added.length) return;
+  for (const name of added) gitIn(w, ['update-ref', '--no-deref', '-d', name], runner);
+  const now = refsOf(w, runner), elsewhere = otherCheckouts(w, runner);
+  for (const [name, id] of Object.entries(refsBefore)) {
+    if (name in now || elsewhere.has(name) || !/^refs\/(heads|tags)\//.test(name)) continue;
+    const made = gitIn(w, ['update-ref', '--no-deref', name, id], runner);
+    if (made.code !== 0) throw gitFailed(w, `git update-ref ${name} ${id} failed (${made.code}): ${noUserinfo(made.stderr.trim())},`);
+  }
+}
+
 /** Puts the run's branch back at the attempt's start head and removes any ref a check made. The written files stay as changes. */
 export function restoreHead(run_: RunRecord, attempt: Attempt, refsBefore: Record<string, string>, runner: Runner = run): void {
   const w = wt(run_);
   const owned = ownedRefs(w, runner); // listed before anything is changed, so a listing git cannot give changes nothing
   if (!existsSync(w)) return;
   gitIn(w, ['symbolic-ref', 'HEAD', `refs/heads/${run_.Branch}`], runner);
+  // Every write is --no-deref: a ref a check pointed at another must not have that other written over or deleted.
+  const pointers = symrefsOf(w, runner);
   for (const [name, id] of Object.entries(owned)) {
-    if (!(name in refsBefore)) gitIn(w, ['update-ref', '-d', name], runner);
-    else if (refsBefore[name] !== id) gitIn(w, ['update-ref', name, refsBefore[name]], runner);
+    if (!(name in refsBefore)) continue;
+    // A pointer that had its target's value before is taken as one it always was, and follows that target.
+    const at = pointers[name];
+    if (at ? refsBefore[at] !== refsBefore[name] : refsBefore[name] !== id) gitIn(w, ['update-ref', '--no-deref', name, refsBefore[name]], runner);
   }
-  gitIn(w, ['update-ref', `refs/heads/${run_.Branch}`, attempt.StartHead], runner);
+  removeNewRefs(w, refsBefore, owned, runner);
+  gitIn(w, ['update-ref', '--no-deref', `refs/heads/${run_.Branch}`, attempt.StartHead], runner);
   gitIn(w, ['reset', '--mixed', '-q'], runner);
 }
 /** Whether the head left the run's branch or its start commit. A read git cannot give is refused: taken as a move, it would undo other work. */
@@ -346,6 +371,15 @@ export function readStartFiles(home: string, record: RunRecord, n: number): Reco
   try { return JSON.parse(readFileSync(startFile(home, record, n), 'utf8')) as Record<string, string>; } catch { return {}; }
 }
 
+const startRefsFile = (home: string, record: RunRecord, n: number) => join(runFolderOf(home, record.Run), `attempt-${n}.refs.json`);
+export function writeStartRefs(home: string, record: RunRecord, n: number, refs: Record<string, string>) { writeFileSync(startRefsFile(home, record, n), JSON.stringify(refs)); }
+/** The branches and tags, the run's own aside, that were added or moved since the attempt started. Nothing for an attempt that saved none. */
+function addedSinceStart(home: string, record: RunRecord, n: number): string[] {
+  let before: Record<string, string>;
+  try { before = JSON.parse(readFileSync(startRefsFile(home, record, n), 'utf8')) as Record<string, string>; } catch { return []; }
+  return Object.entries(ownedRefs(wt(record))).filter(([name, id]) => name !== `refs/heads/${record.Branch}` && before[name] !== id).map(([name]) => name);
+}
+
 /** Measures an attempt against what it found, undoes any move of the head, and records how it ended. */
 export function endAttempt(home: string, record: RunRecord, attempt: Attempt, outcome: Outcome, detail: string, refsBefore: Record<string, string>, startedMs: number, runner: Runner = run): void {
   let result = outcome;
@@ -357,8 +391,8 @@ export function endAttempt(home: string, record: RunRecord, attempt: Attempt, ou
     const after = ownedRefs(wt(record), runner);
     for (const [name, id] of Object.entries(after)) {
       if (!(name in refsBefore) && result === 'Finished') { result = 'HeadMoved'; detail = `A command made the ref ${name} (${id}); it was removed.`; }
-      if (!(name in refsBefore)) gitIn(wt(record), ['update-ref', '-d', name], runner);
     }
+    removeNewRefs(wt(record), refsBefore, after, runner);
   }
   const end = snapshotFiles(wt(record));
   attempt.ChangedFiles = changedBetween(readStartFiles(home, record, attempt.Number), { ...end, ...ignoredFiles(wt(record)) });
@@ -407,7 +441,10 @@ export async function settleRun(home: string, record: RunRecord, deps: SettleDep
   underPrepareLock(home, record.Run, api, fresh => {
     const running = fresh.Attempts.find(a => a.Number === attempt.Number && a.Outcome === 'Running');
     if (running) {
+      // Named, never undone: the launcher may have died long ago, and these may be the user's own.
+      const added = addedSinceStart(home, fresh, running.Number);
       endAttempt(home, fresh, running, 'Crashed', 'The launcher ended before it recorded how the attempt finished.', refsOf(wt(fresh)), Date.parse(running.StartedAt));
+      if (added.length) running.Detail += ` Since it started these were added or moved, and none was touched: ${added.join(', ')}.`;
       dropLane(home, fresh.Run, running.Number, api);
       saveRun(home, fresh);
     }
