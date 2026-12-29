@@ -356,7 +356,7 @@ function headOnSymref(checkout: string, runner: Runner): string | undefined {
 }
 
 /** Branches that belong to a checkout other than this worktree: another run's work, or the user's own. A check's cleanup never touches them. */
-export function otherCheckouts(worktree: string, runner: Runner = run): Set<string> {
+export function otherCheckouts(worktree: string, runner: Runner = run, stuck?: Set<string>): Set<string> {
   const out = new Set<string>();
   const listed = listing(worktree, ['worktree', 'list', '--porcelain'], runner);
   const here = realPath(worktree);
@@ -369,6 +369,7 @@ export function otherCheckouts(worktree: string, runner: Runner = run): Set<stri
       const looped = headOnSymref(path.trim(), runner); // or one on a branch that leads round to itself
       if (!looped) throw gitFailed(worktree, `git worktree list gave no branch for ${path.trim()},`);
       out.add(looped);
+      stuck?.add(looped);
     }
   }
   return out;
@@ -404,6 +405,9 @@ export interface Cleanup { Refused: string[]; Made: string[]; Gone: string[]; Mo
 function restoreRefs(w: string, refsBefore: Record<string, string>, owned: Record<string, string>, moved: boolean, runBranch: string, runner: Runner): Cleanup {
   const out: Cleanup = { Refused: [], Made: [], Gone: [], Moved: [] };
   let changed = false;
+  // Seen before the writes below can mend one through another ref: git then lists that checkout on the other.
+  const stuck = new Set<string>();
+  otherCheckouts(w, runner, stuck);
   const git = (what: string, args: string[]) => {
     changed = true;
     const done = gitIn(w, args, runner);
@@ -423,9 +427,10 @@ function restoreRefs(w: string, refsBefore: Record<string, string>, owned: Recor
   }
   const remake = changed, now = refsOf(w, runner), elsewhere = otherCheckouts(w, runner);
   for (const [name, value] of Object.entries(refsBefore)) {
-    if (name === runBranch || !/^refs\/(heads|tags)\//.test(name) || (name in now && !(elsewhere.has(name) && broken(value, now, name)))) continue;
+    const left = stuck.has(name) && now[name] !== value; // a checked-out branch left a pointer: the loop above does not own it
+    if (name === runBranch || !/^refs\/(heads|tags)\//.test(name) || (name in now && !left)) continue;
     // git deletes no branch a checkout is on, so one gone from under a checkout was taken by a check.
-    if (!remake && !elsewhere.has(name)) out.Gone.push(`${name} (it held ${noUserinfo(value)})`);
+    if (!remake && !left && !elsewhere.has(name)) out.Gone.push(`${name} (it held ${noUserinfo(value)})`);
     else if (write(name, value)) out.Made.push(name);
   }
   return out;

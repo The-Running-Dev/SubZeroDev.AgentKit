@@ -1392,14 +1392,18 @@ test('S62.2a a rejected run is not offered once a later run of the same work was
   } finally { await r.Done(); }
 });
 
-test('a branch another checkout is on, looped onto itself, is put back, or named where nothing may be changed', () => cleaning(
-  () => {},
+test('a branch another checkout is on, led into a loop, is put back though mending another ref mends it', () => cleaning(
+  w => git(w, 'branch', 'other', another(w)),
   (r, record, w, before) => {
-    for (const moveHead of [false, true]) {
-      git(w, 'symbolic-ref', 'refs/heads/main', 'refs/heads/main');
-      if (moveHead) git(w, 'commit', '-q', '--allow-empty', '-m', 'check');
-      assert.match(end(r, record, before).Detail, /Made again: refs\/heads\/main\./, `head moved: ${moveHead}`);
-      assert.deepEqual(refsOf(w), before, `head moved: ${moveHead}`);
+    for (const [at, back] of [['main'], ['other', 'other'], ['other', 'main']]) {
+      for (const moveHead of [false, true]) {
+        const shape = `main -> ${at}${back ? ` -> ${back}` : ''}, head moved: ${moveHead}`;
+        git(w, 'symbolic-ref', 'refs/heads/main', `refs/heads/${at}`);
+        if (back) git(w, 'symbolic-ref', `refs/heads/${at}`, `refs/heads/${back}`);
+        if (moveHead) git(w, 'commit', '-q', '--allow-empty', '-m', 'check');
+        assert.match(end(r, record, before).Detail, /Made again: refs\/heads\/main\./, shape);
+        assert.deepEqual(refsOf(w), before, shape);
+      }
     }
   }));
 
