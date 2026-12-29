@@ -10,7 +10,7 @@ import type { Rig } from './lib/local-rig.ts';
 import { removePath } from './lib/held-files.ts';
 import { Refusal } from './lib/local-launch.ts';
 import {
-  closeRun, deliveredSoFar, listRuns, markSuperseded, openRun, openTaken, readLane, recordDelivery, refsOf, restoreHead, reviewRun, saveRun, sessionMayRun, settleRun, sha256,
+  closeRun, deliveredSoFar, endAttempt, listRuns, markSuperseded, openRun, openTaken, readLane, recordDelivery, refsOf, restoreHead, reviewRun, saveRun, sessionMayRun, settleRun, sha256,
   snapshotFiles, snapshotHash, systemProcesses, takeLane, treeOf, writeStartRefs, wt,
 } from './lib/local-run.ts';
 import type { Attempt, Proc, ProcessApi, RunRecord, TransferStep } from './lib/local-run.ts';
@@ -540,10 +540,13 @@ test('a crashed attempt names the branches and tags added or moved since it star
     const p = first(r);
     running(r, p.Run);
     const record = recordOf(r, p.Run);
+    git(wt(record), 'branch', 'was');
     writeStartRefs(r.Home, record, 1, refsOf(wt(record)));
+    git(wt(record), 'commit', '-q', '--allow-empty', '-m', 'check');
+    git(wt(record), 'branch', '-f', 'was', 'HEAD');
     git(wt(record), 'tag', 'made-meanwhile');
     await close(settle(r, procsOf([])), p.Run, 'rejected', 'm', null);
-    assert.match(recordOf(r, p.Run).Attempts[0].Detail, /none was touched: refs\/tags\/made-meanwhile\.$/);
+    assert.match(recordOf(r, p.Run).Attempts[0].Detail, /none was touched: refs\/heads\/was, refs\/tags\/made-meanwhile\.$/);
     assert.ok('refs/tags/made-meanwhile' in refsOf(r.Repo));
   } finally { await r.Done(); }
 });
@@ -566,6 +569,43 @@ test('cleanup removes or restores a ref pointed at another without touching the 
     assert.deepEqual(after, before);
     assert.equal(after[`refs/heads/${record.Branch}`], head);
     assert.equal(git(w, 'symbolic-ref', 'refs/heads/mine').trim(), 'refs/heads/keep', 'a pointer the user had stays one');
+  } finally { await r.Done(); }
+});
+
+test('cleanup loses no branch a check renamed or pointed at a new one, whether or not the head moved', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    running(r, p.Run);
+    const record = recordOf(r, p.Run), w = wt(record);
+    git(w, 'branch', 'keep'); git(w, 'branch', 'turned');
+    git(w, 'branch', 'other', git(w, 'commit-tree', 'HEAD^{tree}', '-m', 'other').trim());
+    const before = refsOf(w);
+    for (const moveHead of [false, true]) {
+      git(w, 'branch', '-m', 'keep', 'moved');
+      git(w, 'branch', 'fresh', 'turned');
+      git(w, 'symbolic-ref', 'refs/heads/turned', 'refs/heads/fresh');
+      git(w, 'symbolic-ref', 'refs/heads/alias', 'refs/heads/main');
+      if (moveHead) git(w, 'symbolic-ref', `refs/heads/${record.Branch}`, 'refs/heads/other');
+      endAttempt(r.Home, record, record.Attempts[0], 'Finished', '', before, Date.now());
+      assert.deepEqual(refsOf(w), before, `head moved: ${moveHead}`);
+      for (const name of ['refs/heads/turned', `refs/heads/${record.Branch}`]) assert.throws(() => git(w, 'symbolic-ref', '-q', name), name);
+    }
+  } finally { await r.Done(); }
+});
+
+test('cleanup leaves a pointer to a branch another checkout moved', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    running(r, p.Run);
+    const record = recordOf(r, p.Run), w = wt(record);
+    git(w, 'symbolic-ref', 'refs/heads/mine', 'refs/heads/main');
+    const before = refsOf(w);
+    git(r.Repo, 'commit', '-q', '--allow-empty', '-m', 'the user');
+    git(w, 'commit', '-q', '--allow-empty', '-m', 'check');
+    restoreHead(record, record.Attempts[0], before);
+    assert.equal(git(w, 'symbolic-ref', 'refs/heads/mine').trim(), 'refs/heads/main');
   } finally { await r.Done(); }
 });
 

@@ -309,6 +309,26 @@ const ownedRefs = (worktree: string, runner: Runner = run): Record<string, strin
   return out;
 };
 
+/** The refs that point at another ref, each with the ref it points at. */
+const symrefsOf = (worktree: string, runner: Runner): Record<string, string> => Object.fromEntries(
+  listing(worktree, ['for-each-ref', '--format=%(refname) %(symref)'], runner, true).split('\n').map(line => line.trim().split(' ')).filter(pair => pair[1]));
+
+/**
+ * Removes the refs a check made. Where it removes any, a branch or tag from before that is then gone is made again:
+ * removing the new name of a renamed branch, or the new ref one was pointed at, would otherwise lose its commits.
+ */
+function removeNewRefs(w: string, refsBefore: Record<string, string>, owned: Record<string, string>, runner: Runner): void {
+  const added = Object.keys(owned).filter(name => !(name in refsBefore));
+  if (!added.length) return;
+  for (const name of added) gitIn(w, ['update-ref', '--no-deref', '-d', name], runner);
+  const now = refsOf(w, runner), elsewhere = otherCheckouts(w, runner);
+  for (const [name, id] of Object.entries(refsBefore)) {
+    if (name in now || elsewhere.has(name) || !/^refs\/(heads|tags)\//.test(name)) continue;
+    const made = gitIn(w, ['update-ref', '--no-deref', name, id], runner);
+    if (made.code !== 0) throw gitFailed(w, `git update-ref ${name} ${id} failed (${made.code}): ${noUserinfo(made.stderr.trim())},`);
+  }
+}
+
 /** Puts the run's branch back at the attempt's start head and removes any ref a check made. The written files stay as changes. */
 export function restoreHead(run_: RunRecord, attempt: Attempt, refsBefore: Record<string, string>, runner: Runner = run): void {
   const w = wt(run_);
@@ -316,15 +336,14 @@ export function restoreHead(run_: RunRecord, attempt: Attempt, refsBefore: Recor
   if (!existsSync(w)) return;
   gitIn(w, ['symbolic-ref', 'HEAD', `refs/heads/${run_.Branch}`], runner);
   // Every write is --no-deref: a ref a check pointed at another must not have that other written over or deleted.
-  const restore = (refs: Record<string, string>, skip: (name: string) => boolean) => {
-    for (const [name, id] of Object.entries(refs)) {
-      if (name in refsBefore && refsBefore[name] !== id && !skip(name)) gitIn(w, ['update-ref', '--no-deref', name, refsBefore[name]], runner);
-    }
-  };
-  // Refs holding a commit first: one that points at another follows it back, and is written only if it still differs.
-  restore(owned, name => gitIn(w, ['symbolic-ref', '-q', name], runner).code === 0);
-  restore(ownedRefs(w, runner), () => false);
-  for (const name of Object.keys(owned)) if (!(name in refsBefore)) gitIn(w, ['update-ref', '--no-deref', '-d', name], runner);
+  const pointers = symrefsOf(w, runner);
+  for (const [name, id] of Object.entries(owned)) {
+    if (!(name in refsBefore)) continue;
+    // A pointer that had its target's value before is taken as one it always was, and follows that target.
+    const at = pointers[name];
+    if (at ? refsBefore[at] !== refsBefore[name] : refsBefore[name] !== id) gitIn(w, ['update-ref', '--no-deref', name, refsBefore[name]], runner);
+  }
+  removeNewRefs(w, refsBefore, owned, runner);
   gitIn(w, ['update-ref', '--no-deref', `refs/heads/${run_.Branch}`, attempt.StartHead], runner);
   gitIn(w, ['reset', '--mixed', '-q'], runner);
 }
@@ -372,8 +391,8 @@ export function endAttempt(home: string, record: RunRecord, attempt: Attempt, ou
     const after = ownedRefs(wt(record), runner);
     for (const [name, id] of Object.entries(after)) {
       if (!(name in refsBefore) && result === 'Finished') { result = 'HeadMoved'; detail = `A command made the ref ${name} (${id}); it was removed.`; }
-      if (!(name in refsBefore)) gitIn(wt(record), ['update-ref', '--no-deref', '-d', name], runner);
     }
+    removeNewRefs(wt(record), refsBefore, after, runner);
   }
   const end = snapshotFiles(wt(record));
   attempt.ChangedFiles = changedBetween(readStartFiles(home, record, attempt.Number), { ...end, ...ignoredFiles(wt(record)) });
