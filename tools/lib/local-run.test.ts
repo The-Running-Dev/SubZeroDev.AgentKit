@@ -2,10 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { changedBetween, ignoredFiles, listProcesses, otherCheckouts, refsOf, restoreHead, runsDir, saveRun, snapshotFiles, underPrepareLock, withDescendants } from './local-run.ts';
+import { Refusal } from './local-launch.ts';
+import { run } from './process.ts';
+import { changedBetween, fingerprint, headMoved, ignoredFiles, listProcesses, otherCheckouts, refsOf, removeRun, restoreHead, runsDir, saveRun, snapshotFiles, underPrepareLock, withDescendants } from './local-run.ts';
 import type { Attempt, RunRecord } from './local-run.ts';
 
 const git = (cwd: string, ...args: string[]) =>
@@ -50,6 +52,78 @@ test('S61.11a undoing a moved head leaves another checkout\'s branch, the user\'
   assert.ok(after['refs/remotes/origin/main'], 'a remote ref stays');
   assert.equal(after['refs/tags/made-by-check'], undefined, 'a tag a check made is removed');
   assert.deepEqual([...otherCheckouts(worktree)].sort(), ['refs/heads/main', 'refs/heads/work/w2']);
+});
+
+test('a git listing that fails is refused, never read as empty', () => {
+  const { worktree } = repo();
+  const fails = () => ({ code: 128, stdout: '', stderr: 'fatal: https://user:secret@example.com unreadable', found: true });
+  const refusedAs = (listing: string) => (e: unknown) => e instanceof Refusal && e.Code === 'GitFailed' && e.message.includes(listing) && !e.message.includes('secret');
+  assert.throws(() => refsOf(worktree, fails), refusedAs('for-each-ref'));
+  assert.throws(() => otherCheckouts(worktree, fails), refusedAs('worktree list'));
+  writeFileSync(join(git(worktree, 'rev-parse', '--absolute-git-dir'), 'index'), 'not an index');
+  for (const read of [snapshotFiles, ignoredFiles, fingerprint]) assert.throws(() => read(worktree), (e: unknown) => e instanceof Refusal && e.Code === 'GitFailed' && e.message.includes('ls-files'));
+});
+
+const gitFailed = (names: string) => (e: unknown) => e instanceof Refusal && e.Code === 'GitFailed' && e.message.includes(names);
+
+test('a ref for-each-ref leaves out with a warning and exit 0 is refused, never read as absent', () => {
+  const { main, worktree } = repo();
+  writeFileSync(join(main, '.git', 'refs', 'heads', 'unreadable'), '');
+  assert.throws(() => refsOf(worktree), gitFailed('for-each-ref'));
+});
+
+test('a checkout git lists with no branch, detached or bare line is refused, never left out', () => {
+  const { main, worktree } = repo();
+  const partial = () => ({ code: 0, stdout: `worktree ${main}\nHEAD ${'0'.repeat(40)}\n\n`, stderr: '', found: true });
+  assert.throws(() => otherCheckouts(worktree, partial), gitFailed('gave no branch'));
+  git(main, 'checkout', '-q', '--detach');
+  assert.deepEqual([...otherCheckouts(worktree)], []);
+});
+
+test('a head git cannot read is refused, never taken as moved; a detached head or a deleted run branch is a move', () => {
+  const { main, worktree, start } = repo();
+  const record = { Worktree: worktree, Branch: 'work/w1' } as RunRecord, attempt = { StartHead: start } as Attempt;
+  assert.equal(headMoved(record, attempt), false);
+  const ref = join(main, '.git', 'refs', 'heads', 'work', 'w1');
+  writeFileSync(ref, '');
+  assert.throws(() => headMoved(record, attempt), gitFailed('symbolic-ref -q HEAD'), 'an empty ref file for the run branch');
+  const failing = (command: string) => (cmd: string, args: string[], options?: object) =>
+    args.includes(command) ? { code: 128, stdout: '', stderr: 'fatal: unreadable', found: true } : run(cmd, args, options);
+  writeFileSync(ref, `${start}\n`);
+  assert.throws(() => headMoved(record, attempt, failing('symbolic-ref')), gitFailed('symbolic-ref'));
+  assert.throws(() => headMoved(record, attempt, failing('rev-parse')), gitFailed('rev-parse HEAD'));
+  git(worktree, 'checkout', '-q', '--detach');
+  assert.equal(headMoved(record, attempt), true, 'detached');
+  git(worktree, 'checkout', '-q', 'work/w1');
+  git(worktree, 'update-ref', '-d', 'refs/heads/work/w1');
+  assert.equal(headMoved(record, attempt), true, 'the run\'s branch is gone');
+});
+
+test('a worktree that lost its .git is refused, never answered for by the repository around it', () => {
+  const { main, start } = repo();
+  const inside = join(main, 'state', 'run');
+  mkdirSync(inside, { recursive: true });
+  writeFileSync(join(inside, 'edit.txt'), 'kept\n');
+  const record = { Worktree: inside, Branch: 'work/w1' } as RunRecord;
+  for (const read of [snapshotFiles, ignoredFiles, fingerprint, refsOf, otherCheckouts]) assert.throws(() => read(inside), gitFailed('git answers there for the repository'));
+  assert.throws(() => headMoved(record, { StartHead: start } as Attempt), gitFailed('git answers there for the repository'));
+  assert.throws(() => restoreHead(record, { StartHead: start } as Attempt, {}), gitFailed('git answers there for the repository'));
+  assert.equal(git(main, 'symbolic-ref', 'HEAD'), 'refs/heads/main');
+
+  const home = mkdtempSync(join(tmpdir(), 'agentkit-home-'));
+  saveRun(home, { Run: 'run-1', Work: 'w1', State: 'Open', Trial: false, Repository: main, Worktree: inside, Branch: 'work/w1', Takes: null, Previous: null, Attempts: [] } as unknown as RunRecord);
+  const deps = { Api: { List: () => [{ Pid: process.pid, Ppid: 1, Started: '2026-01-01T00:00:00.000Z', Command: 'node' }], Kill: () => undefined } };
+  assert.throws(() => removeRun(home, 'run-1', false, deps), (e: unknown) => e instanceof Refusal && e.Code === 'WorktreeDirty');
+  assert.equal(readFileSync(join(inside, 'edit.txt'), 'utf8'), 'kept\n');
+  removeRun(home, 'run-1', true, deps);
+  assert.equal(existsSync(inside), false);
+});
+
+test('a worktree folder that is gone lists as empty, so its run can still be settled', () => {
+  const { base } = repo();
+  const gone = join(base, 'gone');
+  for (const read of [snapshotFiles, ignoredFiles, fingerprint, refsOf]) assert.deepEqual(read(gone), {});
+  assert.deepEqual([...otherCheckouts(gone)], []);
 });
 
 test('S61.1 the process list on Linux and macOS reads pid, parent, start and command, and leaves out a process that has ended and only waits to be collected', () => {
