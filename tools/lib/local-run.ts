@@ -308,7 +308,7 @@ function symrefFiles(worktree: string, runner: Runner): Record<string, string> {
       const path = join(entry.parentPath, entry.name);
       let text: string;
       try { text = readFileSync(path, 'utf8'); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; } // packed or deleted meanwhile
-      const at = /^ref: (\S+)\s*$/.exec(text)?.[1];
+      const at = /^ref:\s*(\S+)\s*$/.exec(text)?.[1];
       if (!at) continue;
       const name = `refs/${kind}/${relative(folder, path).replaceAll('\\', '/')}`;
       if (gitIn(worktree, ['check-ref-format', name], runner).code === 0) out[name] = `ref: ${at}`;
@@ -390,13 +390,24 @@ export function restoreHead(run_: RunRecord, attempt: Attempt, refsBefore: Recor
   const w = wt(run_), branch = `refs/heads/${run_.Branch}`;
   const owned = ownedRefs(w, runner); // listed before anything is changed, so a listing git cannot give changes nothing
   if (!existsSync(w)) return { Refused: [], Made: [], Gone: [] };
-  gitIn(w, ['symbolic-ref', 'HEAD', branch], runner);
+  const attached = gitIn(w, ['symbolic-ref', 'HEAD', branch], runner);
   const cleanup = restoreRefs(w, refsBefore, owned, true, branch, runner);
   const put = gitIn(w, ['update-ref', '--no-deref', branch, attempt.StartHead], runner);
   // The run's own branch is what the head was moved off: left elsewhere, the attempt has not been undone.
   if (put.code !== 0) throw gitFailed(w, `git update-ref ${branch} ${attempt.StartHead} failed (${put.code}): ${noUserinfo(put.stderr.trim())},`);
-  gitIn(w, ['reset', '--mixed', '-q'], runner);
+  const reset = gitIn(w, ['reset', '--mixed', '-q'], runner);
+  if (attached.code !== 0) cleanup.Refused.push(`HEAD was not put back on ${branch}: ${noUserinfo(attached.stderr.trim())}`);
+  if (reset.code !== 0) cleanup.Refused.push(`the index was not reset: ${noUserinfo(reset.stderr.trim())}`);
   return cleanup;
+}
+/** Whether HEAD is on a branch that itself points at another ref. */
+function headOnSymref(w: string, runner: Runner): boolean {
+  const asked = gitIn(w, ['rev-parse', '--git-dir'], runner);
+  if (asked.code !== 0) return false;
+  let head: string;
+  try { head = readFileSync(join(resolve(w, asked.stdout.trim()), 'HEAD'), 'utf8'); } catch { return false; }
+  const at = /^ref:\s*(\S+)/.exec(head)?.[1];
+  return at !== undefined && at in symrefFiles(w, runner);
 }
 /** Whether the head left the run's branch or its start commit. A read git cannot give is refused: taken as a move, it would undo other work. */
 export function headMoved(run_: RunRecord, attempt: Attempt, runner: Runner = run): boolean {
@@ -406,7 +417,7 @@ export function headMoved(run_: RunRecord, attempt: Attempt, runner: Runner = ru
   if (stray) throw gitFailed(w, `The head was not read, because ${stray},`);
   const on = gitIn(w, ['symbolic-ref', '-q', 'HEAD'], runner);
   if (on.code === 1 && !on.stderr.trim()) return true; // detached
-  if (on.code !== 0 && branch in symrefFiles(w, runner)) return true; // the run's branch points round in a loop
+  if (on.code !== 0 && headOnSymref(w, runner)) return true; // HEAD leads round in a loop, which git cannot follow
   if (on.code !== 0) throw gitFailed(w, `git symbolic-ref -q HEAD failed (${on.code}): ${noUserinfo(on.stderr.trim())},`);
   if (on.stdout.trim() !== branch) return true;
   const head = gitIn(w, ['rev-parse', 'HEAD'], runner);

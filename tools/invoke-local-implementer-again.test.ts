@@ -722,6 +722,32 @@ test('cleanup makes a deleted branch again where a checkout is on it, and names 
     assert.match(attempt.Detail, new RegExp(`left so: refs/heads/spare \\(it held ${before['refs/heads/spare']}\\)\\.`));
   }));
 
+test('cleanup reads a pointer however git would, a tag among them, and passes over a file no ref can be named for', () => cleaning(
+  () => {},
+  (r, record, w, before) => {
+    const heads = join(resolve(w, git(w, 'rev-parse', '--git-common-dir').trim()), 'refs', 'heads');
+    git(w, 'symbolic-ref', 'refs/tags/dangling', 'refs/heads/nothing');
+    writeFileSync(join(heads, 'tight'), 'ref:refs/heads/nothing\n');
+    writeFileSync(join(heads, 'a conflicted copy'), 'ref: refs/heads/nothing\n');
+    assert.deepEqual(Object.keys(refsOf(w)).filter(name => !(name in before)).sort(), ['refs/heads/tight', 'refs/tags/dangling']);
+    assert.equal(end(r, record, before).Outcome, 'HeadMoved');
+    assert.deepEqual(refsOf(w), before);
+  }));
+
+test('a head left on a looped branch is moved back, and a lock on the index is named', () => cleaning(
+  () => {},
+  (r, record, w, before) => {
+    git(w, 'symbolic-ref', 'refs/heads/round', 'refs/heads/about');
+    git(w, 'symbolic-ref', 'refs/heads/about', 'refs/heads/round');
+    git(w, 'symbolic-ref', 'HEAD', 'refs/heads/round');
+    assert.equal(end(r, record, before).Outcome, 'HeadMoved');
+    assert.deepEqual(refsOf(w), before);
+    assert.equal(git(w, 'symbolic-ref', 'HEAD').trim(), `refs/heads/${record.Branch}`);
+    git(w, 'commit', '-q', '--allow-empty', '-m', 'check');
+    writeFileSync(join(resolve(w, git(w, 'rev-parse', '--git-dir').trim()), 'index.lock'), '');
+    assert.match(end(r, record, before).Detail, /Cleanup did not finish: the index was not reset: /);
+  }));
+
 test('a lock left on a branch is named, and one on the run branch is refused', () => cleaning(
   w => git(w, 'branch', 'keep'),
   (r, record, w, before) => {
