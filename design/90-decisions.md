@@ -263,7 +263,7 @@ request", on which the session opens one ([#701](../../issues/701)).
 Chosen: A new refusal, `GhFailed`, when the call fails or returns something other than a list. This
 replaces "A failed `gh pr list` still gives no pull request" in the earlier `GitFailed` entry. The
 message carries the delivery commit and how to record a pull request already known. A repository
-with no remote has no pull request, so it still answers none.
+with no remote, and no `GH_REPO`, has no pull request, so it still answers none.
 Rejected: Keeping the null answer and adding a warning field, which a caller can ignore.
 Reversibility: easy. One check.
 

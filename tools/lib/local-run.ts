@@ -743,10 +743,10 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run): { Commi
   let pullRequest = record.PullRequest;
   if (!pullRequest && commit) {
     const listed = createGh(runner).json<{ number: number; headRefOid: string }[]>(['pr', 'list', '--head', record.Branch, '--state', 'all', '--json', 'number,headRefOid', '--limit', '100'], { Cwd: record.Repository, TimeoutMs: 120_000 });
-    const prs = listed.Ok && Array.isArray(listed.Data) ? listed.Data : null;
-    // A repository with no remote has no pull request, whatever gh says about it.
-    if (!prs && ask(['remote']).stdout.trim()) {
-      throw new Refusal('GhFailed', 'gh pr list gave no list, so whether commit ' + commit + ' already has a pull request is not known: ' + (noUserinfo(listed.Detail) || 'its output is not a list.') + ' Run --show again once gh works; a pull request you know is this delivery\'s is recorded with --delivered ' + record.Run + ' --pull-request <n>, and where none can be opened the commit is recorded with --commit ' + commit + '.');
+    const prs = listed.Ok && Array.isArray(listed.Data) && listed.Data.every(pr => Number.isInteger(pr?.number) && typeof pr.headRefOid === 'string') ? listed.Data : null;
+    // With no remote, and no GH_REPO naming one for gh, there is no pull request to find.
+    if (!prs && (process.env.GH_REPO || ask(['remote']).stdout.trim())) {
+      throw new Refusal('GhFailed', 'gh pr list gave no list, so whether commit ' + commit + ' already has a pull request is not known: ' + (noUserinfo(listed.Detail) || 'its output is not a list of pull requests.') + ' Run --show again once gh works; a pull request you know is this delivery\'s is recorded with --delivered ' + record.Run + ' --pull-request <n>, and where none can be opened, record the commit with --commit ' + commit + ' and stop there: --show keeps refusing, and nothing more is needed.');
     }
     for (const pr of (prs ?? []).sort((a, b) => a.number - b.number)) {
       if (pr.headRefOid !== commit && ask(['rev-parse', '--verify', '--quiet', `${pr.headRefOid}^{commit}`]).code !== 0) {

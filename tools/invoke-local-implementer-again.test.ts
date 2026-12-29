@@ -1054,6 +1054,8 @@ test('--show refuses GhFailed when gh cannot list the pull requests, rather than
       { code: 1, found: false, stdout: '', stderr: 'spawnSync gh ENOENT' },
       { code: 0, found: true, stdout: 'not json', stderr: '' },
       { code: 0, found: true, stdout: '{}', stderr: '' },
+      { code: 0, found: true, stdout: '[null]', stderr: '' },
+      { code: 0, found: true, stdout: '[{}]', stderr: '' },
     ];
     for (const answer of answers) {
       const runner: Runner = (command, args, options) => command === 'gh' ? answer : run(command, args, options);
@@ -1061,6 +1063,16 @@ test('--show refuses GhFailed when gh cannot list the pull requests, rather than
       assert.ok(message.includes(commit) && message.includes('--delivered ' + p.Run + ' --pull-request'), message);
       assert.doesNotMatch(message, /FAKETOKEN123/);
     }
+    // GH_REPO lets gh list for a repository with no remote, so there a failure is not an answer either.
+    git(r.Repo, 'remote', 'remove', 'origin');
+    const down: Runner = (command, args, options) => command === 'gh' ? answers[0] : run(command, args, options);
+    const named = process.env.GH_REPO;
+    try {
+      delete process.env.GH_REPO;
+      assert.equal(show({ ...r.Deps, Runner: down }, p.Run).PullRequest, null);
+      process.env.GH_REPO = 'example/repository';
+      await refused(() => show({ ...r.Deps, Runner: down }, p.Run), 'GhFailed');
+    } finally { if (named === undefined) delete process.env.GH_REPO; else process.env.GH_REPO = named; }
     recordDelivery(r.Home, p.Run, null, '7', r.Deps.Api);
     const known = show({ ...r.Deps, Runner: (command, args, options) => command === 'gh' ? assert.fail('gh is not asked for a recorded pull request') : run(command, args, options) }, p.Run);
     assert.equal(known.PullRequest, '7');
