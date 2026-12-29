@@ -292,6 +292,8 @@ export function otherCheckouts(worktree: string, runner: Runner = run): Set<stri
   const here = realPath(worktree);
   for (const block of listed.split(/\r?\n\r?\n/)) {
     const path = /^worktree (.+)$/m.exec(block)?.[1], branch = /^branch (.+)$/m.exec(block)?.[1];
+    // A checkout git could not read the head of is listed with no branch, detached or bare line, and exit 0.
+    if (path && !branch && !/^(?:detached|bare)\r?$/m.test(block)) throw gitFailed(worktree, `git worktree list gave no branch for ${path.trim()},`);
     if (path && branch && realPath(path.trim()) !== here) out.add(branch.trim());
   }
   return out;

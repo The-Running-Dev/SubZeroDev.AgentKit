@@ -72,6 +72,14 @@ test('a ref for-each-ref leaves out with a warning and exit 0 is refused, never 
   assert.throws(() => refsOf(worktree), gitFailed('for-each-ref'));
 });
 
+test('a checkout git lists with no branch, detached or bare line is refused, never left out', () => {
+  const { main, worktree } = repo();
+  const partial = () => ({ code: 0, stdout: `worktree ${main}\nHEAD ${'0'.repeat(40)}\n\n`, stderr: '', found: true });
+  assert.throws(() => otherCheckouts(worktree, partial), gitFailed('gave no branch'));
+  git(main, 'checkout', '-q', '--detach');
+  assert.deepEqual([...otherCheckouts(worktree)], []);
+});
+
 test('a head git cannot read is refused, never taken as moved; a detached head or a deleted run branch is a move', () => {
   const { main, worktree, start } = repo();
   const record = { Worktree: worktree, Branch: 'work/w1' } as RunRecord, attempt = { StartHead: start } as Attempt;
