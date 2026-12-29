@@ -712,9 +712,9 @@ export function sessionMayRun(home: string, record: RunRecord): boolean {
 // Git quotes a remote's URL in its errors, and a token can be the URL's user name.
 const noUserinfo = (text: string) => text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s]*@/gi, '$1');
 
-/** What the branch and the repository's pull requests already hold for an accepted run. A git call
- *  that fails is refused, since "nothing delivered" would have the session commit again; exit 1 is
- *  git answering no. */
+/** What the branch and the repository's pull requests already hold for an accepted run. A git or gh
+ *  call that fails is refused, since "nothing delivered" would have the session commit or open a pull
+ *  request again; git's exit 1 is it answering no. */
 export function deliveredSoFar(record: RunRecord, runner: Runner = run): { Commit: string | null; PullRequest: string | null } {
   const latest = latestAttempt(record);
   // A git that never started also exits 1, with the reason on stderr.
@@ -742,9 +742,13 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run): { Commi
   }
   let pullRequest = record.PullRequest;
   if (!pullRequest && commit) {
-    const listed = createGh(runner).json<{ number: number; headRefOid: string }[]>(['pr', 'list', '--head', record.Branch, '--state', 'all', '--json', 'number,headRefOid', '--limit', '100'], { Cwd: record.Repository });
-    const prs = listed.Ok && Array.isArray(listed.Data) ? listed.Data : [];
-    for (const pr of prs.sort((a, b) => a.number - b.number)) {
+    const listed = createGh(runner).json<{ number: number; headRefOid: string }[]>(['pr', 'list', '--head', record.Branch, '--state', 'all', '--json', 'number,headRefOid', '--limit', '100'], { Cwd: record.Repository, TimeoutMs: 120_000 });
+    const prs = listed.Ok && Array.isArray(listed.Data) ? listed.Data : null;
+    // A repository with no remote has no pull request, whatever gh says about it.
+    if (!prs && ask(['remote']).stdout.trim()) {
+      throw new Refusal('GhFailed', 'gh pr list gave no list, so whether commit ' + commit + ' already has a pull request is not known: ' + (noUserinfo(listed.Detail) || 'its output is not a list.') + ' Run --show again once gh works; a pull request you know is this delivery\'s is recorded with --delivered ' + record.Run + ' --pull-request <n>, and where none can be opened the commit is recorded with --commit ' + commit + '.');
+    }
+    for (const pr of (prs ?? []).sort((a, b) => a.number - b.number)) {
       if (pr.headRefOid !== commit && ask(['rev-parse', '--verify', '--quiet', `${pr.headRefOid}^{commit}`]).code !== 0) {
         // Pushed to from elsewhere, so not held here: fetch the objects only, since only they can
         // answer. No branch, tracking ref, tag or FETCH_HEAD is written.

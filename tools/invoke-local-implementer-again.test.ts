@@ -1045,6 +1045,28 @@ test('--show keeps a token in the remote URL out of its GitFailed refusals', asy
   } finally { await r.Done(); }
 });
 
+test('--show refuses GhFailed when gh cannot list the pull requests, rather than reporting none', async () => {
+  const r = await rig();
+  try {
+    const { p, commit } = pushed(r);
+    const answers = [
+      { code: 1, found: true, stdout: '', stderr: 'HTTP 502: Bad Gateway (https://FAKETOKEN123@api.example.invalid/graphql)' },
+      { code: 1, found: false, stdout: '', stderr: 'spawnSync gh ENOENT' },
+      { code: 0, found: true, stdout: 'not json', stderr: '' },
+      { code: 0, found: true, stdout: '{}', stderr: '' },
+    ];
+    for (const answer of answers) {
+      const runner: Runner = (command, args, options) => command === 'gh' ? answer : run(command, args, options);
+      const { message } = await refused(() => show({ ...r.Deps, Runner: runner }, p.Run), 'GhFailed');
+      assert.ok(message.includes(commit) && message.includes('--delivered ' + p.Run + ' --pull-request'), message);
+      assert.doesNotMatch(message, /FAKETOKEN123/);
+    }
+    recordDelivery(r.Home, p.Run, null, '7', r.Deps.Api);
+    const known = show({ ...r.Deps, Runner: (command, args, options) => command === 'gh' ? assert.fail('gh is not asked for a recorded pull request') : run(command, args, options) }, p.Run);
+    assert.equal(known.PullRequest, '7');
+  } finally { await r.Done(); }
+});
+
 // ---- S62.7 --remove ------------------------------------------------------------------------------------------------
 test('S62.7 --remove on a worktree with uncommitted changes is WorktreeDirty and removes nothing; --discard removes it and the record and logs stay', async () => {
   const r = await rig();
