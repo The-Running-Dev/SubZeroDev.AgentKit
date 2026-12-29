@@ -288,18 +288,41 @@ export const refsOf = (worktree: string, runner: Runner = run): Record<string, s
     const [name, id, at] = line.trim().split(' ');
     if (name && id) out[name] = at ? `ref: ${at}` : id;
   }
-  return { ...out, ...symrefFiles(worktree, runner) };
+  return { ...out, ...symrefsOf(worktree, Object.keys(out).filter(name => pointsElsewhere(out[name])), runner) };
 };
-/**
- * The branches and tags whose ref file points at another ref. for-each-ref says nothing of one whose target is missing
- * or leads back to it. A reftable repository keeps no such files.
- */
-function symrefFiles(worktree: string, runner: Runner): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!existsSync(worktree)) return out;
+function commonDirOf(worktree: string, runner: Runner): string {
   const asked = gitIn(worktree, ['rev-parse', '--git-common-dir'], runner);
   if (asked.code !== 0) throw gitFailed(worktree, `git rev-parse --git-common-dir failed (${asked.code}): ${noUserinfo(asked.stderr.trim())},`);
-  const common = resolve(worktree, asked.stdout.trim());
+  return resolve(worktree, asked.stdout.trim());
+}
+const inReftable = (common: string) => existsSync(join(common, 'reftable'));
+/** What a symref names, one step along, or undefined for a ref that is not one. */
+function oneStep(worktree: string, name: string, runner: Runner): string | undefined {
+  const asked = gitIn(worktree, ['symbolic-ref', '-q', '--no-recurse', name], runner);
+  if (asked.code === 0) return asked.stdout.trim();
+  if (asked.code === 1) return undefined;
+  throw gitFailed(worktree, `git symbolic-ref -q --no-recurse ${name} failed (${asked.code}): ${noUserinfo(asked.stderr.trim())},`);
+}
+/**
+ * The branches and tags that point at another ref, and what each names. for-each-ref says nothing of one whose target is
+ * missing or leads back to it, and names the last ref of a chain: the ref files say both, and a reftable repository has
+ * none, so there fsck names the broken ones and `listed` are the others.
+ */
+function symrefsOf(worktree: string, listed: string[], runner: Runner): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!existsSync(worktree)) return out;
+  const common = commonDirOf(worktree, runner);
+  if (inReftable(common)) {
+    const checked = gitIn(worktree, ['fsck', '--connectivity-only', '--no-dangling', '--no-reflogs', '--no-progress'], runner, { LC_ALL: 'C' });
+    // fsck exits nonzero for what it finds; 128 and up, it did not look.
+    if (checked.code < 0 || checked.code >= 128) throw gitFailed(worktree, `git fsck failed (${checked.code}): ${noUserinfo(checked.stderr.trim())},`);
+    const broken = [...checked.stderr.matchAll(/^error: (refs\/(?:heads|tags)\/\S+): invalid sha1 pointer 0+\r?$/gm)].map(found => found[1]);
+    for (const name of new Set([...listed, ...broken])) {
+      const at = oneStep(worktree, name, runner);
+      if (at) out[name] = `ref: ${at}`;
+    }
+    return out;
+  }
   for (const kind of ['heads', 'tags']) {
     const folder = join(common, 'refs', kind);
     if (!existsSync(folder) || !statSync(folder).isDirectory()) continue;
@@ -316,6 +339,21 @@ function symrefFiles(worktree: string, runner: Runner): Record<string, string> {
   }
   return out;
 }
+/** The branch a checkout's HEAD is on where that branch points at another ref, or undefined. git cannot follow a loop to name it. */
+function headOnSymref(checkout: string, runner: Runner): string | undefined {
+  const asked = gitIn(checkout, ['rev-parse', '--git-dir', '--git-common-dir'], runner);
+  if (asked.code !== 0) return undefined;
+  const [own, common] = asked.stdout.trim().split(/\r?\n/).map(dir => resolve(checkout, dir));
+  if (!common) return undefined;
+  if (inReftable(common)) {
+    const at = oneStep(checkout, 'HEAD', runner);
+    return at && oneStep(checkout, at, runner) ? at : undefined;
+  }
+  let head: string;
+  try { head = readFileSync(join(own, 'HEAD'), 'utf8'); } catch { return undefined; }
+  const at = /^ref:\s*(\S+)/.exec(head)?.[1];
+  return at !== undefined && at in symrefsOf(checkout, [], runner) ? at : undefined;
+}
 
 /** Branches that belong to a checkout other than this worktree: another run's work, or the user's own. A check's cleanup never touches them. */
 export function otherCheckouts(worktree: string, runner: Runner = run): Set<string> {
@@ -324,9 +362,14 @@ export function otherCheckouts(worktree: string, runner: Runner = run): Set<stri
   const here = realPath(worktree);
   for (const block of listed.split(/\r?\n\r?\n/)) {
     const path = /^worktree (.+)$/m.exec(block)?.[1], branch = /^branch (.+)$/m.exec(block)?.[1];
+    if (!path || realPath(path.trim()) === here) continue;
+    if (branch) out.add(branch.trim());
     // Another checkout git could not read the head of is listed with no branch, detached or bare line, and exit 0.
-    if (path && !branch && !/^(?:detached|bare)\r?$/m.test(block) && realPath(path.trim()) !== here) throw gitFailed(worktree, `git worktree list gave no branch for ${path.trim()},`);
-    if (path && branch && realPath(path.trim()) !== here) out.add(branch.trim());
+    else if (!/^(?:detached|bare)\r?$/m.test(block)) {
+      const looped = headOnSymref(path.trim(), runner); // or one on a branch that leads round to itself
+      if (!looped) throw gitFailed(worktree, `git worktree list gave no branch for ${path.trim()},`);
+      out.add(looped);
+    }
   }
   return out;
 }
@@ -341,14 +384,16 @@ const ownedRefs = (worktree: string, runner: Runner = run): Record<string, strin
 
 const pointsElsewhere = (value: string) => value.startsWith('ref: ');
 
-/** What a ref held at the start: a pointer is followed through the refs saved then. A missing target holds nothing. */
-function heldAtStart(refsBefore: Record<string, string>, value: string | undefined): string | undefined {
-  for (let hop = 0; hop < 5 && value !== undefined && pointsElsewhere(value); hop++) value = refsBefore[value.slice(5)];
-  return value;
+/** The commit a ref's value comes to in these refs, pointers followed; a missing target or a loop holds nothing. */
+function follow(refs: Record<string, string>, value: string | undefined): string | undefined {
+  for (let hop = 0; hop < 5 && value !== undefined && pointsElsewhere(value); hop++) value = refs[value.slice(5)];
+  return value !== undefined && pointsElsewhere(value) ? undefined : value;
 }
+/** A ref that was a commit and is now a pointer to none: as good as gone. */
+const broken = (before: string, now: Record<string, string>, name: string) => !pointsElsewhere(before) && now[name] !== before && follow(now, now[name]) === undefined;
 
-/** What cleanup could not do, the branches and tags it made again, and those gone since the start that it left so. */
-export interface Cleanup { Refused: string[]; Made: string[]; Gone: string[] }
+/** What cleanup could not do, the branches and tags it made again, and those gone or moved since the start that it left so. */
+export interface Cleanup { Refused: string[]; Made: string[]; Gone: string[]; Moved: string[] }
 
 /**
  * Puts back the refs a check changed: one it made is removed, and one it made point at another ref, pointed elsewhere
@@ -357,7 +402,7 @@ export interface Cleanup { Refused: string[]; Made: string[]; Gone: string[] }
  * left. Every ref is tried.
  */
 function restoreRefs(w: string, refsBefore: Record<string, string>, owned: Record<string, string>, moved: boolean, runBranch: string, runner: Runner): Cleanup {
-  const out: Cleanup = { Refused: [], Made: [], Gone: [] };
+  const out: Cleanup = { Refused: [], Made: [], Gone: [], Moved: [] };
   let changed = false;
   const git = (what: string, args: string[]) => {
     changed = true;
@@ -371,13 +416,14 @@ function restoreRefs(w: string, refsBefore: Record<string, string>, owned: Recor
   for (const [name, value] of Object.entries(owned)) {
     const before = refsBefore[name];
     if (before === undefined || before === value || name === runBranch) continue;
-    if (pointsElsewhere(before) && !pointsElsewhere(value) && value !== heldAtStart(refsBefore, before)) {
+    if (pointsElsewhere(before) && !pointsElsewhere(value) && value !== follow(refsBefore, before)) {
       out.Refused.push(`${name} was left holding ${value}: it was ${noUserinfo(before)} at the start, and putting that back could lose commits`);
     } else if (moved || pointsElsewhere(before) || pointsElsewhere(value)) write(name, before);
+    else out.Moved.push(`${name} (it held ${before})`); // the head stayed, so this may be the user's own: named, not undone
   }
   const remake = changed, now = refsOf(w, runner), elsewhere = otherCheckouts(w, runner);
   for (const [name, value] of Object.entries(refsBefore)) {
-    if (name in now || name === runBranch || !/^refs\/(heads|tags)\//.test(name)) continue;
+    if (name === runBranch || !/^refs\/(heads|tags)\//.test(name) || (name in now && !(elsewhere.has(name) && broken(value, now, name)))) continue;
     // git deletes no branch a checkout is on, so one gone from under a checkout was taken by a check.
     if (!remake && !elsewhere.has(name)) out.Gone.push(`${name} (it held ${noUserinfo(value)})`);
     else if (write(name, value)) out.Made.push(name);
@@ -389,7 +435,7 @@ function restoreRefs(w: string, refsBefore: Record<string, string>, owned: Recor
 export function restoreHead(run_: RunRecord, attempt: Attempt, refsBefore: Record<string, string>, runner: Runner = run): Cleanup {
   const w = wt(run_), branch = `refs/heads/${run_.Branch}`;
   const owned = ownedRefs(w, runner); // listed before anything is changed, so a listing git cannot give changes nothing
-  if (!existsSync(w)) return { Refused: [], Made: [], Gone: [] };
+  if (!existsSync(w)) return { Refused: [], Made: [], Gone: [], Moved: [] };
   const attached = gitIn(w, ['symbolic-ref', 'HEAD', branch], runner);
   const cleanup = restoreRefs(w, refsBefore, owned, true, branch, runner);
   const put = gitIn(w, ['update-ref', '--no-deref', branch, attempt.StartHead], runner);
@@ -399,15 +445,6 @@ export function restoreHead(run_: RunRecord, attempt: Attempt, refsBefore: Recor
   if (attached.code !== 0) cleanup.Refused.push(`HEAD was not put back on ${branch}: ${noUserinfo(attached.stderr.trim())}`);
   if (reset.code !== 0) cleanup.Refused.push(`the index was not reset: ${noUserinfo(reset.stderr.trim())}`);
   return cleanup;
-}
-/** Whether HEAD is on a branch that itself points at another ref. */
-function headOnSymref(w: string, runner: Runner): boolean {
-  const asked = gitIn(w, ['rev-parse', '--git-dir'], runner);
-  if (asked.code !== 0) return false;
-  let head: string;
-  try { head = readFileSync(join(resolve(w, asked.stdout.trim()), 'HEAD'), 'utf8'); } catch { return false; }
-  const at = /^ref:\s*(\S+)/.exec(head)?.[1];
-  return at !== undefined && at in symrefFiles(w, runner);
 }
 /** Whether the head left the run's branch or its start commit. A read git cannot give is refused: taken as a move, it would undo other work. */
 export function headMoved(run_: RunRecord, attempt: Attempt, runner: Runner = run): boolean {
@@ -443,8 +480,8 @@ function changedSinceStart(home: string, record: RunRecord, n: number): string[]
   if (!existsSync(wt(record))) return []; // no worktree to ask: every ref would read as removed
   const now = refsOf(wt(record)), own = `refs/heads/${record.Branch}`;
   const differing = Object.entries(ownedRefs(wt(record))).filter(([name, value]) => before[name] !== value).map(([name]) => name);
-  const gone = Object.keys(before).filter(name => /^refs\/(heads|tags)\//.test(name) && !(name in now));
-  return [...differing, ...gone].filter(name => name !== own);
+  const gone = Object.keys(before).filter(name => /^refs\/(heads|tags)\//.test(name) && (!(name in now) || broken(before[name], now, name)));
+  return [...new Set([...differing, ...gone])].filter(name => name !== own);
 }
 
 /** Measures an attempt against what it found, undoes any move of the head, and records how it ended. */
@@ -466,8 +503,14 @@ export function endAttempt(home: string, record: RunRecord, attempt: Attempt, ou
       else if (before !== value && (pointsElsewhere(before) || pointsElsewhere(value))) { result = 'HeadMoved'; detail = `A command changed what the ref ${name} points at${undone('; it was put back.')}`; }
     }
   }
+  // A ref cleanup could not put back leaves the attempt's work on the refs standing, so it is not a clean one.
+  if (cleanup.Refused.length && (result === 'Finished' || result === 'NoChange')) {
+    result = 'HeadMoved';
+    detail = detail || 'A command changed a ref, and cleanup could not put it back.';
+  }
   if (cleanup.Made.length) detail = `${detail} Made again: ${cleanup.Made.join(', ')}.`.trim();
   if (cleanup.Gone.length) detail = `${detail} Gone since the attempt started and left so: ${cleanup.Gone.join(', ')}.`.trim();
+  if (cleanup.Moved.length) detail = `${detail} Moved since the attempt started and left so: ${cleanup.Moved.join(', ')}.`.trim();
   if (cleanup.Refused.length) detail = `${detail} Cleanup did not finish: ${cleanup.Refused.join('; ')}.`.trim();
   const end = snapshotFiles(wt(record));
   attempt.ChangedFiles = changedBetween(readStartFiles(home, record, attempt.Number), { ...end, ...ignoredFiles(wt(record)) });
