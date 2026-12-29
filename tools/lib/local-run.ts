@@ -631,7 +631,17 @@ function endPrepareProcesses(record: RunRecord, api: ProcessApi): void {
   if (left.length) throw new Refusal('StopUnconfirmed', `Could not end the unfinished prepare ${left.map(p => p.Pid).join(', ')} of run ${record.Run}; nothing was changed.`);
 }
 
-const worktreeMatches = (record: RunRecord) => record.Worktree !== null && existsSync(join(record.Worktree, '.git')) && gitOut(record.Worktree, ['symbolic-ref', '-q', 'HEAD']) === `refs/heads/${record.Branch}`;
+/** gitIn for a caller that takes a failure as a plain no, so a git that did not finish is refused. */
+function answered(root: string, args: string[], runner?: Runner) {
+  const r = gitIn(root, args, runner);
+  if (r.noStatus) throw gitFailed(root, `git ${args.join(' ')} failed (${r.code}): ${noUserinfo(r.stderr.trim())},`);
+  return r;
+}
+function worktreeMatches(record: RunRecord, runner?: Runner): boolean {
+  if (record.Worktree === null || !existsSync(join(record.Worktree, '.git'))) return false;
+  const on = answered(record.Worktree, ['symbolic-ref', '-q', 'HEAD'], runner);
+  return on.code === 0 && on.stdout.trim() === `refs/heads/${record.Branch}`;
+}
 // git reports real paths (macOS /var is /private/var), so a path is compared by where it really is, falling back to its spelling when it is not there.
 const realKey = (p: string) => { try { return realpathSync.native(p); } catch { return resolve(p); } };
 const pathKey = (p: string) => process.platform === 'win32' ? realKey(p).toLowerCase() : realKey(p);
@@ -639,7 +649,7 @@ export const sameRepository = (a: string, b: string) => pathKey(a) === pathKey(b
 
 /** The path of the checkout that has the branch checked out, if any. */
 function branchOwner(repository: string, branch: string, runner?: Runner): string | null {
-  const r = gitIn(repository, ['worktree', 'list', '--porcelain'], runner);
+  const r = answered(repository, ['worktree', 'list', '--porcelain'], runner);
   if (r.code !== 0) return null;
   for (const block of r.stdout.split(/\r?\n\r?\n/)) {
     const path = /^worktree (.+)$/m.exec(block)?.[1], ref = /^branch (.+)$/m.exec(block)?.[1];
@@ -650,12 +660,13 @@ function branchOwner(repository: string, branch: string, runner?: Runner): strin
 
 /** Makes the worktree for a run that has none or a half-made one. */
 function ensureWorktree(record: RunRecord, runner?: Runner): void {
-  if (worktreeMatches(record)) return;
+  if (worktreeMatches(record, runner)) return;
   const w = wt(record);
   if (existsSync(w)) {
     // Edits are never thrown away to make a worktree again: a populated one is refused, and so is one whose state cannot be read
     // when a transfer is carrying the earlier run's edits.
     const status = statusOf(w, runner);
+    if ('noStatus' in status) throw gitFailed(w, `git status failed (${status.code}): ${noUserinfo(status.stderr.trim())},`);
     if ((status.code === 0 && status.stdout.trim()) || (status.code !== 0 && record.Takes !== null)) {
       throw new Refusal('NotOwner', `The worktree ${w} is not on branch '${record.Branch}' and holds ${status.code === 0 ? 'uncommitted changes' : 'a state git cannot read'}; it was not replaced.`);
     }
@@ -777,7 +788,7 @@ export function openRun(home: string, repoRoot: string, request: Request, engine
     if (deps.Again && earlier && !stuck) {
       // Write 1: the new run, naming the path and holding Takes.
       const w = earlier.Worktree;
-      if (w !== null && existsSync(w) && !worktreeMatches(earlier)) {
+      if (w !== null && existsSync(w) && !worktreeMatches(earlier, deps.Runner)) {
         throw new Refusal('NotOwner', `The worktree ${w} is not on branch '${earlier.Branch}'; it was not taken over.`);
       }
       if (request.Branch !== earlier.Branch) {
