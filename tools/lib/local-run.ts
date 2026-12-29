@@ -198,16 +198,34 @@ export function gitIn(root: string, args: string[], runner: Runner = run, env?: 
 const gitOut = (root: string, args: string[], runner: Runner = run) => { const r = gitIn(root, args, runner); return r.code === 0 ? r.stdout.trim() : null; };
 export const headOf = (worktree: string, runner: Runner = run) => gitOut(worktree, ['rev-parse', 'HEAD'], runner) ?? '';
 
+// Git names a path its own way (a short Windows name, /private/var for /var), so paths are compared through the file system.
+const realPath = (p: string) => { try { return realpathSync.native(p).toLowerCase(); } catch { return resolve(p).toLowerCase(); } };
+/** Why git would not be answering for this folder itself, or null. Git walks up, so a worktree without its .git answers for any repository around it. */
+function notItsOwn(worktree: string): string | null {
+  const r = gitIn(worktree, ['rev-parse', '--show-toplevel']);
+  if (r.code !== 0) return noUserinfo(r.stderr.trim());
+  return realPath(r.stdout.trim()) === realPath(worktree) ? null : `git answers there for the repository at ${r.stdout.trim()}`;
+}
+const gitFailed = (worktree: string, what: string) => new Refusal('GitFailed', `${what} in ${worktree}. Nothing was taken as empty or changed on it; make git work there and run again. If the worktree is beyond repair, deleting its folder, edits and all, lets its run be settled.`);
+/** `git status` of the worktree itself; a folder git cannot answer for reads as a failed call. */
+function statusOf(worktree: string, runner?: Runner) {
+  const stray = notItsOwn(worktree);
+  return stray ? { code: 128, stdout: '', stderr: stray } : gitIn(worktree, ['status', '--porcelain', '--untracked-files=all'], runner);
+}
+
 /**
  * What a git listing printed. A listing git could not give is not an empty one: read as empty, the refs before an
  * attempt have its cleanup delete every branch and tag, and a worktree looks quiet. A folder that is gone holds
  * nothing, so it is empty, and its run can still be settled.
  */
-function listing(worktree: string, args: string[], runner: Runner): string {
-  const r = gitIn(worktree, args, runner);
-  if (r.code === 0) return r.stdout;
+function listing(worktree: string, args: string[], runner: Runner, silent = false): string {
   if (!existsSync(worktree)) return '';
-  throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${r.code}) in ${worktree}: ${noUserinfo(r.stderr.trim())}. Nothing was taken as empty; make git work there and run again. If the worktree is beyond repair, deleting its folder, edits and all, lets its run be settled.`);
+  const stray = notItsOwn(worktree);
+  if (stray) throw gitFailed(worktree, `git ${args.join(' ')} was not run, because ${stray},`);
+  const r = gitIn(worktree, args, runner);
+  // for-each-ref leaves out a ref it cannot read, warns, and exits 0, so for it a warning is a failure too.
+  if (r.code === 0 && !(silent && r.stderr.trim())) return r.stdout;
+  throw gitFailed(worktree, `git ${args.join(' ')} failed (${r.code}): ${noUserinfo(r.stderr.trim())},`);
 }
 const listedFiles = (worktree: string, ignored: boolean): string[] =>
   listing(worktree, ['ls-files', '-z', '--cached', '--others', ...(ignored ? [] : ['--exclude-standard'])], run).split('\0').filter(Boolean);
@@ -263,7 +281,7 @@ export function fingerprint(worktree: string): Record<string, string> {
 
 export const refsOf = (worktree: string, runner: Runner = run): Record<string, string> => {
   const out: Record<string, string> = {};
-  for (const line of listing(worktree, ['for-each-ref', '--format=%(refname) %(objectname)'], runner).split('\n')) { const [name, id] = line.trim().split(' '); if (name && id) out[name] = id; }
+  for (const line of listing(worktree, ['for-each-ref', '--format=%(refname) %(objectname)'], runner, true).split('\n')) { const [name, id] = line.trim().split(' '); if (name && id) out[name] = id; }
   return out;
 };
 
@@ -271,39 +289,49 @@ export const refsOf = (worktree: string, runner: Runner = run): Record<string, s
 export function otherCheckouts(worktree: string, runner: Runner = run): Set<string> {
   const out = new Set<string>();
   const listed = listing(worktree, ['worktree', 'list', '--porcelain'], runner);
-  // Git names a path its own way (a short Windows name, /private/var for /var), so both sides are read through the file system first.
-  const real = (p: string) => { try { return realpathSync.native(p).toLowerCase(); } catch { return resolve(p).toLowerCase(); } };
-  const here = real(worktree);
+  const here = realPath(worktree);
   for (const block of listed.split(/\r?\n\r?\n/)) {
     const path = /^worktree (.+)$/m.exec(block)?.[1], branch = /^branch (.+)$/m.exec(block)?.[1];
-    if (path && branch && real(path.trim()) !== here) out.add(branch.trim());
+    if (path && branch && realPath(path.trim()) !== here) out.add(branch.trim());
   }
   return out;
 }
 /** The refs a check in the worktree could have made or moved: local branches and tags, less the other checkouts' branches. */
-const ownedRefs = (worktree: string): Record<string, string> => {
-  const skip = otherCheckouts(worktree), out: Record<string, string> = {};
-  for (const [name, id] of Object.entries(refsOf(worktree))) {
+const ownedRefs = (worktree: string, runner: Runner = run): Record<string, string> => {
+  const skip = otherCheckouts(worktree, runner), out: Record<string, string> = {};
+  for (const [name, id] of Object.entries(refsOf(worktree, runner))) {
     if ((name.startsWith('refs/heads/') || name.startsWith('refs/tags/')) && !skip.has(name)) out[name] = id;
   }
   return out;
 };
 
 /** Puts the run's branch back at the attempt's start head and removes any ref a check made. The written files stay as changes. */
-export function restoreHead(run_: RunRecord, attempt: Attempt, refsBefore: Record<string, string>): void {
+export function restoreHead(run_: RunRecord, attempt: Attempt, refsBefore: Record<string, string>, runner: Runner = run): void {
   const w = wt(run_);
-  const owned = ownedRefs(w); // listed before anything is changed, so a listing git cannot give changes nothing
-  gitIn(w, ['symbolic-ref', 'HEAD', `refs/heads/${run_.Branch}`]);
+  const owned = ownedRefs(w, runner); // listed before anything is changed, so a listing git cannot give changes nothing
+  if (!existsSync(w)) return;
+  gitIn(w, ['symbolic-ref', 'HEAD', `refs/heads/${run_.Branch}`], runner);
   for (const [name, id] of Object.entries(owned)) {
-    if (!(name in refsBefore)) gitIn(w, ['update-ref', '-d', name]);
-    else if (refsBefore[name] !== id) gitIn(w, ['update-ref', name, refsBefore[name]]);
+    if (!(name in refsBefore)) gitIn(w, ['update-ref', '-d', name], runner);
+    else if (refsBefore[name] !== id) gitIn(w, ['update-ref', name, refsBefore[name]], runner);
   }
-  gitIn(w, ['update-ref', `refs/heads/${run_.Branch}`, attempt.StartHead]);
-  gitIn(w, ['reset', '--mixed', '-q']);
+  gitIn(w, ['update-ref', `refs/heads/${run_.Branch}`, attempt.StartHead], runner);
+  gitIn(w, ['reset', '--mixed', '-q'], runner);
 }
-export function headMoved(run_: RunRecord, attempt: Attempt): boolean {
-  const w = wt(run_);
-  return headOf(w) !== attempt.StartHead || gitOut(w, ['symbolic-ref', '-q', 'HEAD']) !== `refs/heads/${run_.Branch}`;
+/** Whether the head left the run's branch or its start commit. A read git cannot give is refused: taken as a move, it would undo other work. */
+export function headMoved(run_: RunRecord, attempt: Attempt, runner: Runner = run): boolean {
+  const w = wt(run_), branch = `refs/heads/${run_.Branch}`;
+  if (!existsSync(w)) return true;
+  const stray = notItsOwn(w);
+  if (stray) throw gitFailed(w, `The head was not read, because ${stray},`);
+  const on = gitIn(w, ['symbolic-ref', '-q', 'HEAD'], runner);
+  if (on.code === 1 && !on.stderr.trim()) return true; // detached
+  if (on.code !== 0) throw gitFailed(w, `git symbolic-ref -q HEAD failed (${on.code}): ${noUserinfo(on.stderr.trim())},`);
+  if (on.stdout.trim() !== branch) return true;
+  const head = gitIn(w, ['rev-parse', 'HEAD'], runner);
+  if (head.code === 0) return head.stdout.trim() !== attempt.StartHead;
+  if (!(branch in refsOf(w, runner))) return true; // the run's branch was deleted
+  throw gitFailed(w, `git rev-parse HEAD failed (${head.code}): ${noUserinfo(head.stderr.trim())},`);
 }
 
 // ---- Ending an attempt --------------------------------------------------------------------------
@@ -315,17 +343,17 @@ export function readStartFiles(home: string, record: RunRecord, n: number): Reco
 }
 
 /** Measures an attempt against what it found, undoes any move of the head, and records how it ended. */
-export function endAttempt(home: string, record: RunRecord, attempt: Attempt, outcome: Outcome, detail: string, refsBefore: Record<string, string>, startedMs: number): void {
+export function endAttempt(home: string, record: RunRecord, attempt: Attempt, outcome: Outcome, detail: string, refsBefore: Record<string, string>, startedMs: number, runner: Runner = run): void {
   let result = outcome;
-  if (headMoved(record, attempt)) {
-    restoreHead(record, attempt, refsBefore);
+  if (headMoved(record, attempt, runner)) {
+    restoreHead(record, attempt, refsBefore, runner);
     if (result === 'Finished' || result === 'NoChange') result = 'HeadMoved';
     if (result === 'HeadMoved') detail = detail || 'A command left the branch at another commit; the branch was put back and the written files kept as changes.';
   } else {
-    const after = ownedRefs(wt(record));
+    const after = ownedRefs(wt(record), runner);
     for (const [name, id] of Object.entries(after)) {
       if (!(name in refsBefore) && result === 'Finished') { result = 'HeadMoved'; detail = `A command made the ref ${name} (${id}); it was removed.`; }
-      if (!(name in refsBefore)) gitIn(wt(record), ['update-ref', '-d', name]);
+      if (!(name in refsBefore)) gitIn(wt(record), ['update-ref', '-d', name], runner);
     }
   }
   const end = snapshotFiles(wt(record));
@@ -456,7 +484,7 @@ function ensureWorktree(record: RunRecord, runner?: Runner): void {
   if (existsSync(w)) {
     // Edits are never thrown away to make a worktree again: a populated one is refused, and so is one whose state cannot be read
     // when a transfer is carrying the earlier run's edits.
-    const status = gitIn(w, ['status', '--porcelain', '--untracked-files=all'], runner);
+    const status = statusOf(w, runner);
     if ((status.code === 0 && status.stdout.trim()) || (status.code !== 0 && record.Takes !== null)) {
       throw new Refusal('NotOwner', `The worktree ${w} is not on branch '${record.Branch}' and holds ${status.code === 0 ? 'uncommitted changes' : 'a state git cannot read'}; it was not replaced.`);
     }
@@ -803,7 +831,7 @@ export function removeRun(home: string, id: string, discard: boolean, deps: Open
     noRunning(record);
     const w = record.Worktree;
     if (existsSync(w)) {
-      const status = gitIn(w, ['status', '--porcelain', '--untracked-files=all']);
+      const status = statusOf(w);
       if (status.code !== 0 && !discard) {
         throw new Refusal('WorktreeDirty', `git could not read the worktree ${w} (${(status.stderr.trim() || status.stdout.trim()).split('\n')[0]}), so it cannot be shown clean; --discard throws it away.`);
       }

@@ -194,7 +194,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
   } catch (error) { releaseLane(home, holder); throw error; }
 
   const finish = (outcome: Outcome, detail: string) => {
-    endAttempt(home, record, entry, outcome, scrub(detail, key), refsBefore, startedMs);
+    endAttempt(home, record, entry, outcome, scrub(detail, key), refsBefore, startedMs, deps.Runner);
     saveRun(home, record);
     releaseLane(home, holder);
     return {
