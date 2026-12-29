@@ -909,6 +909,7 @@ it('C02: a question, the English "go get", a negated heading and a wrapped line 
       .map(heading => `${heading}\n\n\`\`\`sh\nnpm install -g parser\n\`\`\``),
     '## You do not need to do this\n\n```sh\nnpm install -g parser\n```', "## You don't need to do this\n\n```sh\nnpm install -g parser\n```",
     '## No need to do this\n\n```sh\nnpm install -g parser\n```',
+    'In parallel, you must go get approval.', 'Parsers that run in parallel are fine. You must go get approval.',
     'The script will\ninstall parser first.', 'The script will\r\ninstall parser first.', 'The script will\rinstall parser first.',
   ].forEach((body, i) => {
     const result = report(base, needs(body), `n${i}`);
@@ -975,6 +976,17 @@ it('C02: the wording next to those still states a requirement', base => {
     ...['>\\\n', 'FOO=\\\n', 'env -u \\\n', '>\\\r\n', 'FOO=`\n', 'FOO=^\n']
       .map(before => sh(`${before}The go get user approval"\n" vendor.invalid/parser`)),
     sh('FOO=\\\nThe go get the"\n" vendor.invalid/parser'),
+    // xargs and parallel add arguments from somewhere else, so what follows "go get" is not all it gets.
+    ...['approval', 'user approval', 'it'].map(object => sh(`echo vendor.invalid/parser | xargs go get ${object}`)),
+    ...['xargs -a modules.txt go get the', 'cat modules.txt | /usr/bin/xargs -n 1 sudo go get approval',
+      'echo vendor.invalid/parser | gxargs go get approval', 'echo vendor.invalid/parser | parallel go get approval',
+      'parallel -a modules.txt go get approval', 'echo vendor.invalid/parser | xargs \\\n  go get approval',
+      'echo vendor.invalid/parser | xargs \\\r\n  go get approval',
+      'echo vendor.invalid/parser | parallel\\\n  go get approval', 'echo vendor.invalid/parser | "parallel" go get approval',
+      'echo vendor.invalid/parser | parallel>&2 go get approval', 'echo vendor.invalid/parser | env_parallel go get approval',
+      // Bash keeps a CR with no LF after it in the word, so it ends no command line.
+      'echo vendor.invalid/parser | xargs -E\r go get approval'].map(sh),
+    'You must run `echo vendor.invalid/parser | xargs go get approval`.',
     ...['## No need to ask_do this.', '## No need to edit the my_file.'].map(heading => `${heading}\n\n\`\`\`sh\nnpm install -g parser\n\`\`\``),
   ].forEach((body, i) => {
     const result = report(base, needs(body), `y${i}`);

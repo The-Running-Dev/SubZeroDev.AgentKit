@@ -151,9 +151,24 @@ function goObject(text: string, index: number, from: number): boolean {
   const rest = /^[^\r\n]{0,300}(?=[\r\n]|$)/.exec(text.slice(GO_OBJECT.lastIndex, GO_OBJECT.lastIndex + 301));
   return rest !== null && PROSE.test(rest[0]) && (!RUNS_ON.test(rest[0]) || sentence(text, index, rest[0]));
 }
+// xargs and parallel hand the command more arguments from somewhere else, so what follows "go get" is not all it gets.
+// "in parallel" is how prose says it. The command is read back over the lines a continuation leads from, and one too long
+// to read back through counts as fed. Only a LF ends a line here: Bash keeps a lone CR in the word before it.
+const FEEDS = /\bg?xargs\b|(?<!\bin[ \t]+)(?:\b|env_)parallel(?=[ \t"'\\^<>]|\x60[\r\n])/i;
+function fed(text: string, index: number): boolean {
+  let start = index;
+  for (; start > 0 && index - start <= 2000; start--) {
+    if (text[start - 1] !== '\n') continue;
+    let end = start - 1;
+    if (text[end - 1] === '\r') end--;
+    if (!/[\\^\x60]/.test(text[end - 1] ?? '')) break;
+    start = end + 1;
+  }
+  return index - start > 2000 || FEEDS.test(text.slice(start, index));
+}
 function english(text: string, index: number, said: string): boolean {
   if (!/^go\s+get$/i.test(said)) return false;
-  if (!goObject(text, index, index + said.length)) return false;
+  if (!goObject(text, index, index + said.length) || fed(text, index)) return false;
   let i = text[index - 1] === '`' ? index - 1 : index;
   while (text[i - 1] === ' ' || text[i - 1] === '\t') i--;
   return !/\b(?:run|execute)$/i.test(text.slice(Math.max(0, i - 8), i));
