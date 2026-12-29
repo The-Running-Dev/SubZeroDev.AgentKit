@@ -165,9 +165,14 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
     throw new Refusal('LaneBusy', `Run ${runId} changed while this attempt waited for the lane; read it again.`);
   }
   const startedMs = Date.now();
-  const startHead = headOf(wt(record));
-  const startFiles = snapshotFiles(wt(record));
-  const refsBefore = refsOf(wt(record));
+  // What the end of the attempt is measured against. An attempt that cannot read all of it does not start.
+  const { startHead, startFiles, ignored, refsBefore } = (() => {
+    try {
+      const startHead = headOf(wt(record), deps.Runner);
+      if (!startHead) throw new Refusal('GitFailed', `git rev-parse HEAD failed in ${wt(record)}, so the attempt has no start to be measured against.`);
+      return { startHead, startFiles: snapshotFiles(wt(record)), ignored: ignoredFiles(wt(record)), refsBefore: refsOf(wt(record), deps.Runner) };
+    } catch (error) { releaseLane(home, holder); throw error; }
+  })();
   const entry: Attempt = {
     Number: number, StartedAt: new Date(startedMs).toISOString(), Token: attemptToken, LauncherPid: self.Pid, LauncherStarted: self.Started,
     ChildPid: null, ChildStarted: null, StartHead: startHead, StartSnapshot: snapshotHash(number, startHead, startFiles),
@@ -179,7 +184,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
   record.ClaudeVersion = claude.Version;
   record.Variables = Object.keys(plan.Env);
   record.Attempts.push(entry);
-  writeStartFiles(home, record, number, { ...startFiles, ...ignoredFiles(wt(record)) });
+  writeStartFiles(home, record, number, { ...startFiles, ...ignored });
   // A close written since the record was read above must not be overwritten with this one.
   try {
     underPrepareLock(home, runId, api, now => {

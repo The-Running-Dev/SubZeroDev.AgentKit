@@ -198,11 +198,19 @@ export function gitIn(root: string, args: string[], runner: Runner = run, env?: 
 const gitOut = (root: string, args: string[], runner: Runner = run) => { const r = gitIn(root, args, runner); return r.code === 0 ? r.stdout.trim() : null; };
 export const headOf = (worktree: string, runner: Runner = run) => gitOut(worktree, ['rev-parse', 'HEAD'], runner) ?? '';
 
-function listedFiles(worktree: string, ignored: boolean): string[] {
-  const args = ['ls-files', '-z', '--cached', '--others', ...(ignored ? [] : ['--exclude-standard'])];
-  const r = gitIn(worktree, args);
-  return r.code === 0 ? r.stdout.split('\0').filter(Boolean) : [];
+/**
+ * What a git listing printed. A listing git could not give is not an empty one: read as empty, the refs before an
+ * attempt have its cleanup delete every branch and tag, and a worktree looks quiet. A folder that is gone holds
+ * nothing, so it is empty, and its run can still be settled.
+ */
+function listing(worktree: string, args: string[], runner: Runner): string {
+  const r = gitIn(worktree, args, runner);
+  if (r.code === 0) return r.stdout;
+  if (!existsSync(worktree)) return '';
+  throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${r.code}) in ${worktree}: ${noUserinfo(r.stderr.trim())}. Nothing was taken as empty; make git work there and run again. If the worktree is beyond repair, deleting its folder, edits and all, lets its run be settled.`);
 }
+const listedFiles = (worktree: string, ignored: boolean): string[] =>
+  listing(worktree, ['ls-files', '-z', '--cached', '--others', ...(ignored ? [] : ['--exclude-standard'])], run).split('\0').filter(Boolean);
 /** Path → content hash of every tracked or unignored file; a tracked file that is gone is 'deleted'. */
 export function snapshotFiles(worktree: string): Record<string, string> {
   const map: Record<string, string> = {};
@@ -253,22 +261,20 @@ export function fingerprint(worktree: string): Record<string, string> {
   return map;
 }
 
-export const refsOf = (worktree: string): Record<string, string> => {
+export const refsOf = (worktree: string, runner: Runner = run): Record<string, string> => {
   const out: Record<string, string> = {};
-  const r = gitIn(worktree, ['for-each-ref', '--format=%(refname) %(objectname)']);
-  for (const line of r.code === 0 ? r.stdout.split('\n') : []) { const [name, id] = line.trim().split(' '); if (name && id) out[name] = id; }
+  for (const line of listing(worktree, ['for-each-ref', '--format=%(refname) %(objectname)'], runner).split('\n')) { const [name, id] = line.trim().split(' '); if (name && id) out[name] = id; }
   return out;
 };
 
 /** Branches that belong to a checkout other than this worktree: another run's work, or the user's own. A check's cleanup never touches them. */
-export function otherCheckouts(worktree: string): Set<string> {
+export function otherCheckouts(worktree: string, runner: Runner = run): Set<string> {
   const out = new Set<string>();
-  const r = gitIn(worktree, ['worktree', 'list', '--porcelain']);
-  if (r.code !== 0) return out;
+  const listed = listing(worktree, ['worktree', 'list', '--porcelain'], runner);
   // Git names a path its own way (a short Windows name, /private/var for /var), so both sides are read through the file system first.
   const real = (p: string) => { try { return realpathSync.native(p).toLowerCase(); } catch { return resolve(p).toLowerCase(); } };
   const here = real(worktree);
-  for (const block of r.stdout.split(/\r?\n\r?\n/)) {
+  for (const block of listed.split(/\r?\n\r?\n/)) {
     const path = /^worktree (.+)$/m.exec(block)?.[1], branch = /^branch (.+)$/m.exec(block)?.[1];
     if (path && branch && real(path.trim()) !== here) out.add(branch.trim());
   }
@@ -286,8 +292,9 @@ const ownedRefs = (worktree: string): Record<string, string> => {
 /** Puts the run's branch back at the attempt's start head and removes any ref a check made. The written files stay as changes. */
 export function restoreHead(run_: RunRecord, attempt: Attempt, refsBefore: Record<string, string>): void {
   const w = wt(run_);
+  const owned = ownedRefs(w); // listed before anything is changed, so a listing git cannot give changes nothing
   gitIn(w, ['symbolic-ref', 'HEAD', `refs/heads/${run_.Branch}`]);
-  for (const [name, id] of Object.entries(ownedRefs(w))) {
+  for (const [name, id] of Object.entries(owned)) {
     if (!(name in refsBefore)) gitIn(w, ['update-ref', '-d', name]);
     else if (refsBefore[name] !== id) gitIn(w, ['update-ref', name, refsBefore[name]]);
   }

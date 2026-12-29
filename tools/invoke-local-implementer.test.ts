@@ -456,6 +456,28 @@ test('S61.8 a run takes two attempts, a trial one; a switched-off engine takes a
   } finally { await r.Done(); }
 });
 
+for (const [call, stops] of [['for-each-ref', /for-each-ref.*could not read/s], ['rev-parse', /rev-parse HEAD failed/]] as const) test(`a failed git ${call} at the start refuses the attempt and deletes no branch or tag`, needsClaude, async () => {
+  const r = await rig([{ Text: 'Nothing to do.' }]);
+  try {
+    const p = prepare(r.Deps, r.Repo, 'local1', r.Request, false);
+    git(r.Repo, 'tag', 'keep-me');
+    git(r.Repo, 'branch', 'spare');
+    const refs = () => git(r.Repo, 'for-each-ref', '--format=%(refname) %(objectname)');
+    const before = refs();
+    let failed = false;
+    const fails: Runner = (command, args, options) => {
+      if (!failed && args.includes(call) && (call !== 'rev-parse' || args.at(-1) === 'HEAD')) { failed = true; return { code: 128, stdout: '', stderr: 'fatal: could not read', found: true }; }
+      return run(command, args, options);
+    };
+    const error = await refused(() => attempt({ ...r.Deps, Runner: fails }, p.Run), 'GitFailed');
+    assert.match(error.message, stops);
+    assert.equal(refs(), before);
+    assert.equal(recordOf(r, p.Run).Attempts.length, 0);
+    assert.equal((await attempt(r.Deps, p.Run)).Outcome, 'NoChange', 'the lane was left free');
+    assert.equal(refs(), before);
+  } finally { await r.Done(); }
+});
+
 test('S61.8 an attempt while another holds the lane is LaneBusy and starts nothing', needsClaude, async () => {
   const r = await rig();
   try {
