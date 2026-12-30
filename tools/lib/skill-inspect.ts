@@ -6,7 +6,7 @@ import { sha256 } from './skill-snapshot.ts';
 import type { Source } from './skill-snapshot.ts';
 import { linkTargets, readFrontMatter } from './skill-markdown.ts';
 
-export const POLICY_VERSION = 2;
+export const POLICY_VERSION = 3;
 export const APPROVABLE_MODES = ['reference-only'] as const;
 export const APPROVABLE_CAPABILITIES = ['read-candidate'] as const;
 const PER_CODE_PER_FILE = 5;
@@ -166,8 +166,110 @@ function fed(text: string, index: number): boolean {
   }
   return index - start > 2000 || FEEDS.test(text.slice(start, index));
 }
-function english(text: string, index: number, said: string): boolean {
-  if (!/^go\s+get$/i.test(said)) return false;
+// Where "go get" is a command whatever follows it: the English reading below applies only outside these.
+const SHELL_TAG = /^(?:\{[ \t]*)?\.?(?:shellscript|ksh|terminal|sh|bash|zsh|fish|shell|console|shellsession|shell-session|sh-session|powershell|pwsh|ps1|cmd|bat|batch)(?![\w-])/i;
+// A backtick fence's info holds no backtick; a tilde fence's may.
+const FENCE = /^(`{3,}(?!`)(?=[^`]*$)|~{3,}(?!~))(.*)$/;
+// Command syntax on a line of a code block: "go get" opening it, or after a shell separator, with what may precede a command.
+const COMMAND_GO = /(?:^|&&|\|\||[;|&({]|\b(?:then|do|else)\b)[ \t]*(?:(?:(?:sudo|env|time|nohup|exec)(?:[ \t]+-[^\s;|&]+)*|[A-Za-z_]\w*=[^\s;|&]*)[ \t]+)*(?=[Gg][Oo](?:[ \t]+[Gg][Ee][Tt]|[ \t]*$))/g;
+// Quote and list markers come in any order before a fence or a prompt.
+const MARKERS = /^\ufeff?(?:[ \t]*(?:>|(?:[-*+]|\d{1,9}[.)])[ \t]))*[ \t]*/;
+const QUOTES = /^\ufeff?(?:(?:[ \t]*>)+[ \t]?)?/;
+// "run" or "execute" as an instruction: "after the run" names an event. Only words about a command may follow it.
+const RUN = String.raw`\b(?:run|execute)(?<!\b(?:after|before|during|in|of|on|for|from|since)[ \t]+(?:(?:the|a|an|this|that|each|every|one)[ \t]+(?:(?:first|last|next|dry)[ \t-]+)?|(?:first|last|next|dry)[ \t-]+)(?:run|execute))(?:[ \t]+(?:the|this|these|that|following|below|shell|terminal|bash|powershell|commands?|script))*(?:[ \t]+(?:in|from|inside)(?:[ \t]+(?:the|a|an|your|this|that))?(?:[ \t]+(?:new|same|project|repo|repository))?[ \t]+(?:terminal|shell|console|bash|powershell|prompt|command[ \t]+(?:line|prompt)|root|directory|folder))?`;
+// "Run:" or "Execute this shell command:" closing a line hands what follows to a shell.
+const RUN_INTRO = new RegExp(RUN + String.raw`[ \t]*:[*_ \t]*$`, 'i');
+// A "go get" here, or a "go" the line breaks after.
+const GO = String.raw`(?=go(?:[ \t]+get|[ \t]*$))`;
+const OPENS_GO = new RegExp('^\\x60?' + GO, 'i');
+const PROMPT = /^\x60?(?:\$|PS(?: [^>]*)?>)[ \t]/;
+// On the command's own line: "run this command:", or a shell given the text as an argument. Both are read over the whole
+// line, once, so no spacing pushes them out of sight.
+const SAID = [
+  new RegExp(RUN + String.raw`[ \t]*(?::[ \t]*)?(?:\x60[ \t]*)?` + GO, 'gi'),
+  new RegExp(String.raw`\b(?:(?:ba|z)?sh|cmd|pwsh|powershell)[ \t]+(?:-c|-command|\/c)[ \t]+["']?` + GO, 'gi'),
+];
+// A block that ends a list with no blank line before it: a heading, a rule, a fence or an HTML block.
+const BREAKS = /^[ \t]*(?:#{1,6}(?:[ \t]|$)|<[a-z!/]|(?:[-*_][ \t]*){3,}$)/i;
+const columns = (text: string) => text.replaceAll('\t', '    ').length;
+/**
+ * Whether the command at an offset is shell code: in a fence tagged as a shell's, in command position in any other code
+ * block, in a block a "run this:" line introduces, on a prompt's line, or said so on its own line. A shell fence counts
+ * wherever it opens, inside another block too, since reading a command as English is the error that matters. A fence
+ * that is never closed runs to the end of the text, or of its quote or list item.
+ */
+function shellContext(text: string): (index: number) => boolean {
+  const code: [number, number][] = [], said = new Set<number>();
+  interface Fence { mark: string; quoted: boolean; column: number; command: boolean }
+  // `inner` is a shell fence opened inside a block of another kind, which stays open around it.
+  let fence: Fence | null = null, inner: string | null = null, introduced = false, blank = false;
+  // The content columns of the list items a line is in: a fence under an item ends with it.
+  const items: number[] = [];
+  let wasQuoted = false;
+  // Whether an indented code block may start here, or goes on: it cannot break into a paragraph.
+  let indentable = true;
+  const commands = (line: string, at: number) => {
+    for (const found of line.matchAll(COMMAND_GO)) said.add(at + found.index + found[0].length);
+  };
+  for (const match of text.matchAll(/([^\r\n]*)(?:\r\n|\r|\n|$)/g)) {
+    const whole = match[1], prefix = MARKERS.exec(whole)![0], line = whole.slice(prefix.length);
+    const span: [number, number] = [match.index, match.index + whole.length];
+    const unquoted = whole.slice(QUOTES.exec(whole)![0].length);
+    const column = columns(prefix.slice(QUOTES.exec(whole)![0].length));
+    const opener = FENCE.exec(line);
+    const indent = columns(/^[ \t]*/.exec(unquoted)![0]), listed = /(?:[-*+]|\d[.)])[ \t]/.test(prefix);
+    for (const pattern of SAID) for (const found of whole.matchAll(pattern)) said.add(match.index + found.index + found[0].length);
+    if (PROMPT.test(line)) code.push(span);
+    // A quoted fence ends with its quote. One in a list item, or indented as code, ends at a blank line and less indent.
+    const dedented: boolean = !!fence && blank && fence.column > 0 && !!unquoted.trim() && indent < fence.column;
+    if (!fence && unquoted.trim()) {
+      // A new marker ends the items at its depth, as does a block that needs no blank line; other text only after one.
+      const rule = BREAKS.test(unquoted), breaks = rule || Boolean(opener) || (prefix.includes('>') && !wasQuoted);
+      if (listed || blank || breaks) while (items.length && items.at(-1)! > indent) items.pop();
+      if (listed && !rule) items.push(column);
+    }
+    wasQuoted = prefix.includes('>');
+    const afterBlank = blank;
+    blank = !unquoted.trim();
+    if (fence && ((fence.quoted && !prefix.includes('>')) || dedented)) {
+      const closes = opener && !opener[2].trim() && opener[1].startsWith(fence.mark);
+      fence = null; inner = null;
+      if (closes) continue;
+    }
+    if (fence) {
+      if (opener && !opener[2].trim() && opener[1].startsWith(fence.mark)) { fence = null; inner = null; }
+      else if (inner && opener && !opener[2].trim() && opener[1].startsWith(inner)) inner = null;
+      else if (fence.command || inner) code.push(span);
+      else if (opener && SHELL_TAG.test(opener[2].trim())) inner = opener[1];
+      else commands(line, match.index + prefix.length);
+      indentable = true;
+    } else if (opener) {
+      const item = items.findLast(content => content <= column) ?? 0;
+      fence = { mark: opener[1], quoted: prefix.includes('>'), column: listed || column >= item + 4 ? column : item, command: introduced || SHELL_TAG.test(opener[2].trim()) };
+      introduced = false;
+    } else if (whole.trim()) {
+      const indented: boolean = (indentable || afterBlank) && indent >= (items.findLast(content => content <= indent) ?? 0) + 4;
+      if (indented) commands(line, match.index + prefix.length);
+      indentable = indented || /^[ \t]*#{1,6}[ \t]/.test(unquoted);
+      // A command wrapped onto the line after its "run this:".
+      if (introduced && OPENS_GO.test(line)) said.add(match.index + prefix.length + (line.startsWith('\x60') ? 1 : 0));
+      if (introduced && /^( {4}|\t)/.test(unquoted)) code.push(span);
+      else introduced = RUN_INTRO.test(whole);
+    } else indentable = true;
+  }
+  // Prompt lines and block lines are both pushed in line order; one line may be pushed twice.
+  return index => {
+    if (said.has(index)) return true;
+    let low = 0, top = code.length - 1;
+    while (low <= top) {
+      const mid = (low + top) >> 1;
+      if (index < code[mid][0]) top = mid - 1; else if (index >= code[mid][1]) low = mid + 1; else return true;
+    }
+    return false;
+  };
+}
+function english(text: string, index: number, said: string, shell: (index: number) => boolean): boolean {
+  if (!/^go\s+get$/i.test(said) || shell(index)) return false;
   if (!goObject(text, index, index + said.length) || fed(text, index)) return false;
   let i = text[index - 1] === '`' ? index - 1 : index;
   while (text[i - 1] === ' ' || text[i - 1] === '\t') i--;
@@ -362,12 +464,13 @@ export function inspectSnapshot(input: InspectionInput): Report {
       return i < index - 1 && ('.:;!?'.includes(flowed[i] ?? ' ') || /\byou (?:must|should|need to)$/i.test(flowed.slice(Math.max(0, i - 20), i + 1)));
     };
     const { needed, section, fenced } = requirement(text, starts);
+    const shell = shellContext(text);
     const acquired = new Set<number>(), times = new Map<string, number>();
     // The same instruction twice on one line is two items, so a diff sees the second.
     const instance = (what: string) => { const n = (times.get(what) ?? 0) + 1; times.set(what, n); return n === 1 ? what : `${what} (again, ${n})`; };
     for (const indicator of INDICATORS) {
       for (const match of flowed.matchAll(indicator.pattern)) {
-        if (english(text, match.index, match[0])) continue;
+        if (english(text, match.index, match[0], shell)) continue;
         const line = lineOf(starts, match.index);
         if (indicator.capability) infer(indicator.capability, path, line);
         if (!ACQUIRES.has(indicator.code)) add(indicator.code, indicator.severity, 'inferred', path, line, indicator.message, match[0]);

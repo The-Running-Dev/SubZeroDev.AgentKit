@@ -1515,6 +1515,23 @@ A report states separately: `completeness.complete` (every captured file was ins
 `dependencyClosure.complete` (nothing needed is missing from the snapshot, and nothing is undecided),
 `unresolved`, and `activation`.
 
+**"go get".** In prose, "go get" before a plain English object ("go get approval") is not a command.
+It is a command, whatever follows, in any of these:
+
+- a fence tagged as a shell's, also quoted, listed or inside another fence;
+- command position in any other fenced or indented code block, whatever introduces it: opening a
+  line, or after a shell separator, with `sudo`, `env` or an assignment allowed before it, in any letter
+  case, since Windows runs `Go` as `go`;
+- a code block or wrapped line that follows a line ending "run:", "execute this shell command:" or
+  the like, or text straight after such a "run" or "execute" or a shell's `-c` or `-Command`, or `cmd /c`;
+- a line opening on a `$` or `PS>` prompt.
+
+A tilde fence's info may hold backticks; a backtick fence's may not. A fence that is never closed runs
+to the end of the text, its quote, or (at a blank line followed by less indent) its list item, and is
+read that way even where that reports more. A heading, rule, fence, quote or HTML block ends a list
+item. The phrases that name a command in prose are a fixed list: other wordings on the command's own
+line, outside a code block, are read as English.
+
 Links are Markdown links, reference definitions, footnote targets that hold a path, `href`, `src`,
 `srcset`, `poster` and autolinks of any scheme, inside code as well as prose. A reference definition
 is read where one can begin: at the start of a line, after quote, list, definition-list or footnote
@@ -1572,7 +1589,7 @@ anything that is not this kit's record of the same thing.
   `path` being null for a directory. `repository` is what the local configuration claims: an `http`,
   `https`, `ssh` or `git` address without user, query or fragment, or `git@host:path`; any other form
   is null.
-- **Report** (`reports/<skill>/<revisionId>.report.json`) — `schemaVersion: 2`, `policyVersion: 2`,
+- **Report** (`reports/<skill>/<revisionId>.report.json`) — `schemaVersion: 2`, `policyVersion: 3`,
   `skillId`, `candidateRevisionId`, `contentDigest`, `source`, `inventory`, `frontMatter`,
   `dependencies`, `dependencyClosure`, `unresolved`,
   `capabilities:{requested,inferred,approvable,hostEnforced:[]}`,

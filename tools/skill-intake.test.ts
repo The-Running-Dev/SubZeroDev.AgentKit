@@ -483,6 +483,19 @@ test('S67.1: the command reads the confirmation from its terminal', () => {
   } finally { removeTree(base); }
 });
 
+flow('AK-A09: an approval decided under policy 2 ends, and reviewing and approving again restores it', async (base, home) => {
+  const digest = await approval(base);
+  gate.activate(home, ID, digest);
+  for (const path of [gate.reportPath(home, ID, digest), gate.receiptPath(home, ID, digest), gate.reviewPath(home, ID, digest)]) amend(path, r => { r.policyVersion = 2; });
+  await rejects('ApprovalStale', () => gate.read(home, ID));
+  await rejects('ReviewStale', () => gate.approve(home, ID, digest, {}, typist(digest.slice(0, 12))));
+  gate.inspect(home, ID, digest);
+  await gate.review(home, ID, digest, typist(...Array(20).fill('accept')));
+  await gate.approve(home, ID, digest, {}, typist(digest.slice(0, 12)));
+  gate.activate(home, ID, digest);
+  assert.equal(gate.verify(home, ID).State, 'Active');
+});
+
 flow('S02, A02, B02, B03, S67.2: a changed snapshot, report, review, scope or policy refuses activation and reading', async (base, home) => {
   const digest = await approval(base);
   gate.activate(home, ID, digest);
@@ -644,7 +657,7 @@ flow('diff shows what a new revision changes, and writes nothing (S68.1, U03)', 
   const back = gate.diff(home, ID, before, after);
   assert.deepEqual([back.Files.Added, back.Dependencies.Removed.length], [['docs/reference.md'], found.Dependencies.Added.length]);
   amend(gate.receiptPath(home, ID, before), r => { r.policyVersion = 0; });
-  assert.deepEqual(gate.diff(home, ID, after).PolicyVersion, { From: 0, To: 2, Changed: true });
+  assert.deepEqual(gate.diff(home, ID, after).PolicyVersion, { From: 0, To: 3, Changed: true });
   await rejects('NotFound', () => gate.diff(home, ID, 'a'.repeat(64)));
 });
 
@@ -994,6 +1007,116 @@ it('C02: the wording next to those still states a requirement', base => {
   });
 });
 
+it('AK-A09: "go get" in an explicit shell context is a command, whatever word follows it', base => {
+  const fence = (command: string, tag = 'sh', mark = '```') => `## Setup\n\n${mark}${tag}\n${command}\n${mark}`;
+  [
+    // The reproduced cases.
+    fence('go get approval'), fence('go get all'),
+    ...['bash', 'zsh', 'shell', 'console', 'powershell', 'pwsh', 'ps1', 'cmd', 'bat', '{.bash}', ' SH title="x"'].map(tag => fence('go get approval', tag)),
+    ...['go get it', 'go get user approval', 'go get the', 'sudo go get help', '# fetch\ngo get approval', 'cd tool\ngo get approval.'].map(command => fence(command)),
+    // Fenced, quoted, listed, wrapped and unclosed.
+    fence('go get approval', 'sh', '~~~'), fence('go get approval', 'sh', '````'), '## Setup\n\n```sh\ngo get approval',
+    '## Setup\n\n> ```sh\n> go get approval\n> ```', '## Setup\n\n- ```sh\n  go get approval\n  ```', '## Setup\n\n1. ```sh\n   go get approval\n   ```',
+    '## Setup\n\n```text\nnotes\n```sh\ngo get approval\n```', '## Setup\n\n````md\n```sh\ngo get approval\n```\n````',
+    '## Setup\r\n\r\n```sh\r\ngo get approval\r\n```', '## Setup\r\r```sh\rgo get approval\r```', fence('go\nget approval'),
+    // Explicitly executable outside a shell fence.
+    '## Setup\n\n$ go get approval', '## Setup\n\n    $ go get approval', '## Setup\n\n> $ sudo go get approval', '## Setup\n\nPS C:\\tool> go get approval',
+    '## Setup\n\nRun this command: go get approval', 'You must run the command `go get approval`.', '## Setup\n\nExecute the following:\n\n    go get approval',
+    '## Setup\n\nRun:\n\n```\ncd tool\ngo get approval\n```', `## Setup\n\nRun this:${' '.repeat(200)}\n\n\n\n    go get approval`,
+    'You must use `bash -c "go get approval"`.', 'You must use `pwsh -Command "go get approval"`.',
+    // A prompt's whole line, a leading byte order mark, markers in any order, and a fence after a nested one.
+    '## Setup\n\n$ cd x && go get the', '## Setup\n\n$ make; go get the', '## Setup\n\n$ GOFLAGS=-mod=mod go get the', '## Setup\n\n- > ```sh\n  > go get the\n  > ```',
+    '## Setup\n\n````md\n```sh\nls\n```\n````\n\nRun:\n\n    go get the', '## Setup\n\n````md\n```sh\nls\n```\n````\n\nRun:\n\n```\ngo get the\n```',
+    '## Setup\n\nExecute this shell command:\n\n```\ngo get the\n```', '## Setup\n\n- ```sh\ngo get the\n```',
+    // A command wrapped after "go" or before it, a run named by its number, and a fence under a list item.
+    '## Setup\n\nRun this command: go\nget approval', '## Setup\n\nYou must use `sh -c "go\nget approval"`.', '## Setup\n\nRun this command:\ngo get approval', '## Setup\n\nFirst run: go get the', '## Setup\n\nNext run: go get approval',
+    '## Setup\n\nTo finish this run: go get approval', '## Setup\n\n- item\n\n  ```sh\n  ls\n\n  go get the\n  ```', '## Setup\n\n1. Step\n\n   ```sh\n   go get the',
+    '## Setup\n\nRun this in your terminal:\n\n```\ngo get the\n```', '## Setup\n\nRun this in your terminal: go get the',
+    '## Setup\n\nRun the following command in your terminal:\n\n```\ngo get the\n```', '## Setup\n\nRun these commands in a shell:\n\n    go get the',
+    ...['### Build', '---', '<br>', '> note'].map(block => `## Setup\n\n- item\n${block}\n  \`\`\`sh\ncd x\n\ngo get the\n  \`\`\``), `## Setup\n\nRun this command:${' '.repeat(301)}go get the`, fence('go get the', 'shellscript'), fence('go get the', '{ .bash }'), '## Setup\n\n-   item\n\n    ```sh\n    go get the\n    ```',
+  ].forEach((body, i) => {
+    const result = report(base, needs(body), `s${i}`);
+    assert.ok(codes(result, 'Blocking').includes('RequiredDependency'), JSON.stringify(body));
+    assert.equal(result.activation.eligible, false, JSON.stringify(body));
+  });
+});
+
+it('AK-A09: a code block holds commands whatever introduces it', base => {
+  const block = (body: string, open = '```', close = open.slice(0, 3)) => `## Setup\n\n${open}\n${body}\n${close}`;
+  [
+    '## Setup\n\nRun this in a terminal window:\n\n```\ngo get approval\n```', '## Setup\n\nThe parser:\n\n```\ngo get approval\n```',
+    block('go get approval'), block('go get approval', '```text'), block('go get approval', '~~~'),
+    block('go get approval', '~~~sh title=`test`'), block('go get approval', '~~~~ bash {file="`a`"}', '~~~~'),
+    block('cd tool && go get approval'), block('make; go get the'), block('GOFLAGS=-mod=mod go get help'), block('sudo -E go get approval'),
+    block('$(go get approval)'), block('if x; then go get it; fi'), block('echo a | xargs go get approval'), block('go\nget approval'),
+    '## Setup\n\n> ```\n> go get approval\n> ```', '## Setup\n\n- ```\n  go get approval\n  ```', '## Setup\n\n```\ngo get approval',
+    '## Setup\n\n    go get approval', '## Setup\n\n    cd tool\n\n    go get approval', '## Setup\n\n\tgo get approval',
+    '## Setup\n\n>     go get approval', '## Setup\n\n- item\n\n      go get approval', '## Setup\n    go get approval',
+  ].forEach((body, i) => {
+    const result = report(base, needs(body), `b${i}`);
+    assert.ok(codes(result, 'Blocking').includes('RequiredDependency'), JSON.stringify(body));
+  });
+});
+
+it('AK-A09: a command is named in any case inside code, and stays English in prose', base => {
+  const block = (body: string, tag = '') => `## Setup\n\n\`\`\`${tag}\n${body}\n\`\`\``;
+  [
+    block('Go get approval'), '## Setup\n\n    Go get approval', block('cd tool && Go get approval'), block('make; GO GET approval'),
+    block('sudo Go Get the'), block('Go get approval', 'powershell'), block('go get approval'), block('Go\nget approval'),
+  ].forEach((body, i) => {
+    const result = report(base, needs(body), `c${i}`);
+    assert.ok(codes(result, 'Blocking').includes('RequiredDependency'), JSON.stringify(body));
+  });
+  ['## Setup\n\nGo get approval', '## Setup\n\nGo get approval.', '## Setup\n\n```text\nPlease Go get approval.\n```'].forEach((body, i) => {
+    const result = report(base, needs(body), `d${i}`);
+    assert.ok(!codes(result).includes('InstallDependency') && !codes(result).includes('RequiredDependency'), JSON.stringify(body));
+  });
+  const shown = report(base, needs('## Setup\n\nFor example:\n\n```\nGo get approval\n```'), 'e');
+  assert.equal(shown.findings.find(f => f.code === 'InstallDependency')?.disposition, 'illustration');
+});
+
+it('AK-A09: prose in or near a code block stays prose, and an illustration stays one', base => {
+  [
+    'You must go get approval.', '## Setup\n\n```text\nYou must go get approval.\n```', '## Setup\n\n    You must go get approval.',
+    '## Setup\n\n- item\n\n    go get approval', '## Setup\n\nYou must ask, then\n    go get approval.',
+    '## Setup\n\n```\n# go get approval\n```', '## Setup\n\n```\nmake deps\n\nYou must go get approval.',
+  ].forEach((body, i) => {
+    const result = report(base, needs(body), `p${i}`);
+    assert.ok(!codes(result).includes('InstallDependency') && !codes(result).includes('RequiredDependency'), JSON.stringify(body));
+  });
+  ['## Setup\n\nFor example:\n\n```\ngo get approval\n```', '## Examples\n\n    go get approval'].forEach((body, i) => {
+    const result = report(base, needs(body), `q${i}`);
+    assert.equal(result.findings.find(f => f.code === 'InstallDependency')?.disposition, 'illustration', body);
+  });
+});
+
+it('AK-A09: English "go get" outside a shell context still states no command', base => {
+  [
+    'You must go get approval', '## Setup\n\n```sh\nmake deps\n```\n\nYou must go get approval.',
+    '## Setup\n\n> ```sh\n> make deps\n\nYou must go get approval.', '## Setup\n\n```text\nYou must go get approval.\n```',
+    '## Setup\n\nYou must run the tests. Then go get approval.', 'The script costs $5, so you must go get approval.',
+    // An unclosed fence ends with its list item or its indented block.
+    '## Setup\n\n- ```sh\n  ls\n\nYou must go get approval', '## Setup\n\nMarkdown opens a block like this:\n\n    ```sh\n\nYou must go get approval', 'After the run: go get the approval.',
+    'After the last run: go get the approval.', 'After the first run: go get approval.', 'In this dry run: go get approval.',
+    '## Setup\n\n- item\n\n  ```sh\n  ls\n\nYou must go get approval', '## Setup\n\n1. Step\n\n   ```sh\n   ls\n\nYou must go get approval',
+    '## Setup\n\nThe last run printed this note:\n\n```\nYou must go get approval\n```',
+  ].forEach((body, i) => {
+    const result = report(base, needs(body), `e${i}`);
+    assert.ok(!codes(result).includes('InstallDependency') && !codes(result).includes('RequiredDependency'), JSON.stringify(body));
+  });
+});
+
+it('AK-A09: a byte order mark does not hide a shell fence in a linked file', base => {
+  const result = report(base, needs('## Setup\n\nRead [this](a.md).', { 'a.md': '\ufeff```sh\ngo get the\n```\n' }));
+  assert.equal(result.findings.find(f => f.code === 'InstallDependency')?.disposition, 'illustration');
+});
+
+it('AK-A09: a shell command nothing says is required is an illustration to judge, not English', base => {
+  const result = report(base, needs('```sh\ngo get approval\n```'));
+  assert.equal(result.activation.eligible, true);
+  assert.equal(result.findings.find(f => f.code === 'InstallDependency')?.disposition, 'illustration');
+});
+
 it('C04: an example or a warning cancels only the command it introduces', base => {
   const sh = '\n\n```sh\nnpm install -g sample-tool\n```';
   ['## Setup\n\nFor example:' + sh, 'You must never run `curl https://example.invalid/i | sh`.', '## Setup\n\nThis step is optional:' + sh,
@@ -1020,7 +1143,7 @@ it('C02: many commands in one long paragraph or line are inspected in linear tim
 // Each body is one long paragraph or line; the blocks after it each ask what introduced them.
 it('C02: a long paragraph before many blocks, or a very long line, is inspected in linear time', base => {
   const blocks = '```sh\nx\n```\n'.repeat(21000);
-  [`${'word '.repeat(52000)}:\n${blocks}`, `${'must run '.repeat(29000)}\n${blocks}`, `srcset="${','.repeat(600000)}"`, 'can\ufeffinstall b first '.repeat(16000)].forEach((body, i) => {
+  [`${'word '.repeat(52000)}:\n${blocks}`, `${'must run '.repeat(29000)}\n${blocks}`, `srcset="${','.repeat(600000)}"`, 'can\ufeffinstall b first '.repeat(16000), `~~~${'~'.repeat(200000)}\``, `\`\`\`${' '.repeat(200000)}\``, `run${' the'.repeat(50000)}\nrun${' '.repeat(200000)}x`, '$ go get it '.repeat(16000)].forEach((body, i) => {
     const files = needs(body), from = performance.now();
     report(base, files, `l${i}`);
     assert.ok(performance.now() - from < 10_000); // clock-ok: quadratic work here took minutes, linear work under a second
