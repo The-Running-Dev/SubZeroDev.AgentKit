@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { removePath } from './lib/held-files.ts';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SOURCE } from './build-chat-bundle.ts';
-import { chatBundleNotice, chatBundleStatus, readRecord, recordPath, settlePending, settledPending, syncedBundles } from './lib/chat-bundle-state.ts';
+import { chatBundleNotice, chatBundleStatus, readRecord, recordPath, settlePending, settledPending, syncedBundles, writeRecord } from './lib/chat-bundle-state.ts';
 import { run } from './lib/process.ts';
 import type { ProcessOptions, Runner } from './lib/process.ts';
 import * as publisher from './publish-chat-bundle.ts';
@@ -17,13 +18,13 @@ import { git, put, repo, temp } from './lib/fixtures.ts';
 const publish = (input: PublishInput) => publishChatBundle({ waitSeconds: 0, ...input });
 
 // A clock the watch's sleeps advance; onSleep runs after each sleep, as the user's upload would.
-function clock(onSleep: (count: number) => void = () => {}) {
+function clock(onSleep: (count: number) => unknown = () => {}) {
   let at = Date.parse('2026-12-09T00:00:00Z');
   const sleeps: number[] = [];
   return {
     sleeps,
     now: () => new Date(at),
-    sleep: async (ms: number) => { sleeps.push(ms); at += ms; onSleep(sleeps.length); },
+    sleep: async (ms: number) => { sleeps.push(ms); at += ms; await onSleep(sleeps.length); },
   };
 }
 
@@ -72,7 +73,7 @@ test('builds into its own state folder, records the build as pending, copies the
   assert.deepEqual(calls[1].args, ['url.dll,FileProtocolHandler', DEFAULT_URL]);
   assert.match(result.Next, /Once claude\.ai shows the new version, record it: node ".*\/tools\/publish-chat-bundle\.ts" --uploaded$/);
   // Handed over is not uploaded: the build is only pending until an upload of it is confirmed.
-  assert.deepEqual(readRecord(home), { Url: DEFAULT_URL, Pending: { Tag: 'v2026.01.02', Sha: result.Sha, SkillArchive: result.SkillArchive, BuiltAt: '2026-12-01T00:00:00.000Z' } });
+  assert.deepEqual(readRecord(home), { Url: DEFAULT_URL, Pending: { Tag: 'v2026.01.02', Sha: result.Sha, SkillArchive: result.SkillArchive, BuiltAt: '2026-12-01T00:00:00.000Z', Digest: readRecord(home).Pending!.Digest, ArchiveSha256: readRecord(home).Pending!.ArchiveSha256 } });
   // A second run replaces the previous build without --force: the folder is the tool's own.
   assert.equal((await publish({ kitRoot: root, home, runner, platform: 'win32' })).Sha, result.Sha);
 });
@@ -105,7 +106,7 @@ test('uses each platform\'s clipboard and opener', async () => {
 
 test('stays silent when claude.ai was never published to', async () => {
   const root = kit(), home = temp();
-  assert.deepEqual(chatBundleStatus(root, home), { Known: false, Current: true, Published: null, Pending: null, Installed: '', Changed: [] });
+  assert.deepEqual(chatBundleStatus(root, home), { Known: false, Current: true, Published: null, Pending: null, Installed: '', Changed: [], Provenance: '' });
   assert.equal(chatBundleNotice(root, home), '');
 });
 
@@ -137,8 +138,9 @@ test('reads the synced claude.ai copy, old and new wording and folder name, and 
   const root = kit(), home = temp(), head = git(root, 'rev-parse', '--short', 'HEAD');
   put(home, '.claude/skills/synced/account_1/agentkit/SKILL.md', `---\nname: agentkit\n---\n\nInstalled from \`v2026.01.02\` (\`${head}\`), source\n<${SOURCE}>.\n`);
   put(home, '.claude/skills/synced/account_2/agentkit-chat/SKILL.md', `Built from \`v1\` (\`${head}\`), source <https://example.com/other>.\n`);
-  assert.deepEqual(syncedBundles(home), [{ Tag: 'v2026.01.02', Sha: head, From: 'synced' }]);
-  assert.equal(chatBundleStatus(root, home).Current, true);
+  assert.deepEqual(syncedBundles(home), [{ Tag: 'v2026.01.02', Sha: head, From: 'synced', Content: 'legacy' }]);
+  // Read, but a copy with no content digest is never reported current.
+  assert.deepEqual([chatBundleStatus(root, home).Current, chatBundleStatus(root, home).Provenance], [false, 'legacy']);
 });
 
 test('a synced copy from an unknown commit is out of date, and a confirmed current upload outranks it', async () => {
@@ -170,7 +172,7 @@ async function handedOverAndSynced() {
   const root = kit(), home = temp();
   const built = await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux' });
   const full = git(root, 'rev-parse', 'HEAD').trim();
-  synced(home, `Built from \`${built.Tag}\` (\`${full}\`), source <${SOURCE}>.\n`);
+  synced(home, copyOf(built.Tag, full, readRecord(home).Pending!.Digest!));
   return { root, home, built };
 }
 
@@ -246,7 +248,16 @@ async function movedOn() {
   git(root, 'tag', 'v2026.01.03');
   return { root, home, earlier: built, full: git(root, 'rev-parse', 'HEAD').trim() };
 }
-const copyOf = (tag: string, sha: string) => `Built from \`${tag}\` (\`${sha}\`), source <${SOURCE}>.\n`;
+const copyOf = (tag: string, sha: string, digest?: string) =>
+  `Built from \`${tag}\` (\`${sha}\`)${digest ? `, content \`sha256:${digest}\`` : ''}, source <${SOURCE}>.\n`;
+// The copy claude.ai would sync back for the build now pending.
+const syncPending = (home: string) => { const p = readRecord(home).Pending!; synced(home, copyOf(p.Tag, p.Sha, p.Digest)); };
+// What a publish of this kit would carry, learned from a run in a throwaway home.
+async function digestOf(root: string) {
+  const home = temp();
+  await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux' });
+  return readRecord(home).Pending!.Digest!;
+}
 
 test('S46.1 a publish run validates the URL, settles, builds, records it pending, copies, opens and prints the steps, in that order', async () => {
   const { root, home, earlier } = await movedOn();
@@ -283,7 +294,7 @@ test('S46.1 a publish run validates the URL, settles, builds, records it pending
 test('S46.2 a synced copy of the build within the wait confirms the run and records it published', async () => {
   const { root, home, full } = await movedOn();
   const lines: string[] = [];
-  const c = clock(count => { if (count === 2) synced(home, copyOf('v2026.01.03', full)); });
+  const c = clock(count => { if (count === 2) syncWhole(home); });
   const result = await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux', waitSeconds: DEFAULT_WAIT_SECONDS, now: c.now, sleep: c.sleep, log: line => lines.push(line) });
   assert.equal(result.Status, 'Confirmed');
   assert.equal(result.Next, 'Nothing — claude.ai now has AgentKit v2026.01.03.');
@@ -317,12 +328,12 @@ test('S46.2 no synced copy within the wait hands over and leaves the build pendi
 
 test('a synced copy already there confirms at once and says no upload happened in this run (#583)', async () => {
   const { root, home, full } = await movedOn();
-  synced(home, copyOf('v2026.01.03', full));
+  synced(home, copyOf('v2026.01.03', full, await digestOf(root)));
   const c = clock();
   const result = await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux', waitSeconds: DEFAULT_WAIT_SECONDS, now: c.now, sleep: c.sleep });
   assert.equal(result.Status, 'Confirmed');
   assert.deepEqual(c.sleeps, []);
-  assert.equal(result.Next, 'Nothing — claude.ai now has AgentKit v2026.01.03. It already did before this run, so no upload was needed.');
+  assert.equal(result.Next, 'Nothing — claude.ai now has AgentKit v2026.01.03. It already did before this run, so no upload was needed. Its synced copy holds only the index, so the contents are not verified.');
   assert.equal(readRecord(home).Pending, undefined);
 });
 
@@ -459,4 +470,173 @@ test('S51.4 nothing in tools/, skills/ or README.md states 600 seconds or ten mi
   const hits = files.filter(path => stale.test(readFileSync(path, 'utf8')));
   assert.deepEqual(hits, []);
   assert.match(readFileSync(join(kit, 'README.md'), 'utf8'), /`--wait-seconds` \(480 by default\)/);
+});
+
+test('AK-A08 an older synced copy of the same commit does not confirm a build with other contents', async () => {
+  const root = kit(), home = temp();
+  await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux' });
+  syncPending(home);
+  settlePending(home, '2026-12-09T00:00:00.000Z');
+  assert.equal(readRecord(home).Proof, 'marker');
+  // Same commit, other bytes: a second release tag renames the build.
+  git(root, 'tag', 'v2026.01.04');
+  const c = clock();
+  const result = await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux', waitSeconds: 10, now: c.now, sleep: c.sleep });
+  assert.equal(result.Status, 'HandedOver');
+  assert.equal(settledPending(home), null);
+  assert.equal(chatBundleStatus(root, home).Current, false);
+  confirmChatBundle({ home });
+  assert.equal(readRecord(home).Proof, 'attested');
+});
+
+test('AK-A08 a synced copy with no content digest never settles a pending build', async () => {
+  const root = kit(), home = temp();
+  const built = await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux' });
+  synced(home, copyOf(built.Tag, built.Sha));
+  assert.equal(settledPending(home), null);
+  assert.equal(chatBundleStatus(root, home).Current, false);
+});
+
+test('AK-A08 uncommitted, untracked or unreadable inputs are not reported current', async () => {
+  const root = kit(), home = temp();
+  await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux' });
+  syncPending(home);
+  assert.equal(chatBundleStatus(root, home).Current, true);
+  put(root, 'AGENTS.shared.md', '# edited\n');
+  const dirty = chatBundleStatus(root, home);
+  assert.deepEqual([dirty.Current, dirty.Changed], [false, ['AGENTS.shared.md (uncommitted)']]);
+  assert.match(chatBundleNotice(root, home), /Commit or discard/);
+  git(root, 'checkout', '--', 'AGENTS.shared.md');
+  put(root, 'skills/alpha/extra.md', 'x\n');
+  assert.deepEqual(chatBundleStatus(root, home).Changed, ['skills/alpha/extra.md (uncommitted)']);
+  const failing: Runner = (command, args, options) => args.includes('status')
+    ? { code: 128, stdout: '', stderr: 'injected', found: true } : run(command, args, options);
+  assert.equal(chatBundleStatus(root, home, failing).Current, false);
+});
+
+test('AK-A08 a package.json version change makes the bundle out of date, another field does not', async () => {
+  const root = kit(), home = temp();
+  const commit = (json: object) => { put(root, 'package.json', JSON.stringify(json)); git(root, 'add', 'package.json'); git(root, 'commit', '-qm', 'pkg'); };
+  commit({ version: '1.0.0' });
+  await publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux' });
+  confirmChatBundle({ home });
+  commit({ version: '1.0.0', private: true });
+  assert.equal(chatBundleStatus(root, home).Current, true);
+  commit({ version: '1.1.0', private: true });
+  assert.deepEqual([chatBundleStatus(root, home).Current, chatBundleStatus(root, home).Changed], [false, ['package.json']]);
+});
+
+// The whole skill folder of the last build, as claude.ai would sync it back.
+function syncWhole(home: string): string {
+  const copy = join(home, '.claude/skills/synced/account_1/agentkit-chat');
+  removePath(copy, { Recursive: true, Force: true });
+  cpSync(join(home, '.agent-kit-state/chat-bundle/agentkit-chat/skills/agentkit-chat'), copy, { recursive: true });
+  return copy;
+}
+const handOver = (root: string, home: string, extra: Partial<PublishInput> = {}) =>
+  publish({ kitRoot: root, home, runner: recorder().runner, open: false, platform: 'linux', ...extra });
+
+test('AK-A08 an invocation a later publication superseded never confirms, whatever claude.ai syncs', async () => {
+  const root = kit(), home = temp();
+  let second = '';
+  const c = clock(async count => {
+    if (count !== 1) return;
+    git(root, 'tag', 'v2026.01.03');
+    second = (await handOver(root, home)).Tag;
+    syncWhole(home);
+  });
+  const first = await handOver(root, home, { waitSeconds: 30, now: c.now, sleep: c.sleep });
+  assert.equal(second, 'v2026.01.03');
+  assert.equal(first.Status, 'Superseded');
+  assert.match(first.Next, /another publish run replaced it/);
+  const record = readRecord(home);
+  assert.deepEqual([record.Pending?.Tag, record.Tag], ['v2026.01.03', undefined]);
+});
+
+test('AK-A08 settlement is conditional on the expected pending build', async () => {
+  const root = kit(), home = temp();
+  const first = await handOver(root, home);
+  git(root, 'tag', 'v2026.01.03');
+  const next = await handOver(root, home);
+  assert.equal(next.Sha, first.Sha);
+  syncWhole(home);
+  const before = readFileSync(recordPath(home));
+  assert.equal(settlePending(home, '2026-12-09T00:00:00.000Z', { Sha: first.Sha, Digest: first.Digest }), null);
+  assert.deepEqual(readFileSync(recordPath(home)), before);
+  assert.equal(settlePending(home, '2026-12-09T00:00:00.000Z', { Sha: next.Sha, Digest: next.Digest })?.Tag, 'v2026.01.03');
+});
+
+test('AK-A08 a whole synced copy is verified content; an altered, missing or unreadable file is not', async () => {
+  for (const damage of [
+    (copy: string) => writeFileSync(join(copy, 'reference/AGENTS.shared.md'), '# other\n'),
+    (copy: string) => removePath(join(copy, 'reference/AGENTS.shared.md')),
+    (copy: string) => { removePath(join(copy, 'commands/alpha.md')); mkdirSync(join(copy, 'commands/alpha.md')); },
+    (copy: string) => writeFileSync(join(copy, 'extra.md'), 'x\n'),
+  ]) {
+    const root = kit(), home = temp();
+    await handOver(root, home);
+    damage(syncWhole(home));
+    assert.equal(settledPending(home), null);
+    assert.equal(chatBundleStatus(root, home).Current, false);
+    assert.equal(readRecord(home).UploadedAt, undefined);
+  }
+  const root = kit(), home = temp();
+  await handOver(root, home);
+  syncWhole(home);
+  assert.equal(chatBundleStatus(root, home).Provenance, 'verified');
+  settlePending(home, '2026-12-09T00:00:00.000Z');
+  assert.equal(readRecord(home).Proof, 'synced');
+  // A copy damaged afterwards is not read as the build it names, even over the record of that build.
+  writeRecord(home, {});
+  writeFileSync(join(syncWhole(home), 'reference/AGENTS.shared.md'), '# other\n');
+  const altered = chatBundleStatus(root, home);
+  assert.deepEqual([altered.Known, altered.Current], [true, false]);
+  assert.match(altered.Changed[0], /differ from the build it names/);
+});
+
+test('AK-A08 an index-only synced copy is marker evidence, kept apart from verified and attested', async () => {
+  const root = kit(), home = temp();
+  await handOver(root, home);
+  syncPending(home);
+  assert.equal(chatBundleStatus(root, home).Provenance, 'marker');
+  settlePending(home, '2026-12-09T00:00:00.000Z');
+  assert.equal(readRecord(home).Proof, 'marker');
+  const other = temp();
+  await handOver(root, other);
+  confirmChatBundle({ home: other });
+  assert.deepEqual([chatBundleStatus(root, other).Current, chatBundleStatus(root, other).Provenance], [true, 'attested']);
+});
+
+test('AK-A08 a publication with no content digest is read, kept and reported unverified', async () => {
+  const root = kit(), sha = git(root, 'rev-parse', '--short', 'HEAD');
+  const recorded = temp(), copied = temp();
+  put(recorded, '.agent-kit-state/chat-bundle.json', JSON.stringify({ Tag: 'v2026.01.02', Sha: sha }));
+  synced(copied, copyOf('v2026.01.02', sha));
+  for (const home of [recorded, copied]) {
+    const status = chatBundleStatus(root, home);
+    assert.deepEqual([status.Current, status.Provenance, status.Published?.Sha], [false, 'legacy', sha]);
+    assert.match(chatBundleNotice(root, home), /cannot be verified.*\n[\s\S]*Publish the new version/);
+  }
+  assert.deepEqual(readRecord(recorded), { Tag: 'v2026.01.02', Sha: sha });
+});
+
+test('AK-A08 a record that cannot be parsed is not overwritten, and a held lock refuses the run', async () => {
+  const root = kit(), home = temp();
+  put(home, '.agent-kit-state/chat-bundle.json', '{ torn');
+  await assert.rejects(handOver(root, home), /chat-bundle\.json.*left as it is/);
+  assert.equal(readFileSync(recordPath(home), 'utf8'), '{ torn');
+
+  const other = temp();
+  const lock = put(other, '.agent-kit-state/chat-bundle.lock', '1\n');
+  await assert.rejects(handOver(root, other, { lockWaitMs: 50 }), /chat-bundle\.lock/);
+  assert.equal(existsSync(recordPath(other)), false);
+  assert.equal(existsSync(lock), true);
+});
+
+test('AK-A08 --uploaded refuses when the pending archive is no longer the build it recorded', async () => {
+  const root = kit(), home = temp();
+  const built = await handOver(root, home);
+  writeFileSync(built.SkillArchive, 'something else');
+  assert.throws(() => confirmChatBundle({ home }), /no longer holds the build/);
+  assert.equal(readRecord(home).UploadedAt, undefined);
 });
