@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { cli, delivered, remove, show } from './invoke-local-implementer.ts';
-import { KEY, recordOf, rig } from './lib/local-rig.ts';
+import { attempt, cli, delivered, remove, show } from './invoke-local-implementer.ts';
+import { claude, KEY, recordOf, rig } from './lib/local-rig.ts';
 import type { Rig } from './lib/local-rig.ts';
 import {
   changedBetween, closeRun, keyIdentity, listRuns, openRun, reviewRun, saveRun, sessionMayRun, settleRun, snapshotFiles, snapshotHash, writeStartRefs, refsOf, wt,
@@ -19,6 +19,7 @@ const windows = process.platform === 'win32';
 // chmod takes nothing away from root, and Windows has no such mode.
 const needsDenial = { skip: windows || process.getuid?.() === 0 ? 'a read cannot be denied by chmod here' : false };
 const needsLinks = { skip: windows ? 'symbolic links need a privilege on Windows' : false };
+const needsClaude = { skip: claude ? false : 'claude is not on PATH' };
 const needsModes = { skip: windows ? 'Windows has no executable bit' : false };
 
 const bytesOf = (r: Rig, id: string) => readFileSync(join(runsOf(r), id, 'run.json'), 'utf8');
@@ -623,6 +624,7 @@ const ghAt = (by: Record<string, object>, seen: string[][] = []): Runner => (com
   seen.push(args);
   const at = args.includes('--repo') ? args[args.indexOf('--repo') + 1].replace(/^github\.com\//, '') : 'attacker/redirect';
   const pr = by[at];
+  if (!pr && args.includes('list')) return { code: 0, found: true, stderr: '', stdout: '[]' };
   return pr ? { code: 0, found: true, stderr: '', stdout: JSON.stringify(args.includes('list') ? [pr] : pr) } : { code: 1, found: true, stdout: '', stderr: 'no such pull request' };
 };
 const prIn = (base: string, head: string, commit: string, over: object = {}) => ({
@@ -699,3 +701,36 @@ test('A06 with the earlier commit pruned, a commit that is no delivery is still 
   await refused(() => delivered(deps, id, git(r.Repo, 'rev-parse', 'main'), null, 'because'), 'DeliveryMismatch');
   assert.equal(recordOf(r, id).Commit, old);
 }));
+
+// ---- From the review of these fixes ----------------------------------------------------------------------
+test('A07 the attempt log keeps no earlier key after a rotation', needsClaude, async () => {
+  const r = await rig([], {}, OLD);
+  try {
+    const p = first(r);
+    r.Engine.Add({ Text: 'Done.' });
+    await attempt(r.Deps, p.Run);
+    writeFileSync(r.KeyPath, NEW);
+    r.Engine.Add({ Text: `the file said ${OLD}` });
+    await attempt(r.Deps, p.Run);
+    absent(readFileSync(join(runsOf(r), p.Run, 'attempt-2.jsonl'), 'utf8'));
+  } finally { await r.Done(); }
+});
+
+test('A06 a branch started from upstream/main and pushed to the fork is verified', () => committed((r, id, commit) => {
+  hosted(r, 'origin', 'me/r'); hosted(r, 'upstream', 'o/r');
+  git(r.Repo, 'config', 'branch.work/w1.remote', 'upstream'); git(r.Repo, 'config', 'branch.work/w1.merge', 'refs/heads/main');
+  const gh = ghAt({ 'o/r': prIn('o/r', 'me/r', commit) });
+  assert.equal(show({ ...r.Deps, Runner: gh }, id).PullRequest, '7');
+  delivered({ ...r.Deps, Runner: gh }, id, commit, '7');
+  assert.equal(recordOf(r, id).DeliveryEvidence?.PullRequest?.Kind, 'Verified');
+}));
+
+test('A01 a hidden edit to a file whose name is not UTF-8 is not taken for gone', { skip: process.platform === 'linux' ? false : 'only Linux takes such a name' }, () => interrupted(
+  (w, r) => {
+    git(r.Repo, 'worktree', 'add', '-q', '--detach', w, 'main');
+    const path = Buffer.concat([Buffer.from(`${w}/n`), Buffer.from([0xff])]);
+    writeFileSync(path, 'x\n'); git(w, 'add', '-A'); git(w, 'commit', '-qm', 'n'); git(r.Repo, 'branch', '-f', 'work/w1', git(w, 'rev-parse', 'HEAD'));
+    run('bash', ['-c', `git -C "$1" ls-files -z -- "n?" | git -C "$1" update-index -z --assume-unchanged --stdin`, '-', w]);
+    writeFileSync(path, 'precious\n');
+  },
+  async (r, id) => { await refused(() => remove(r.Deps, id, false), 'WorktreeDirty'); }));

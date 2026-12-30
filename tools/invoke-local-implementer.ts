@@ -13,7 +13,7 @@ import type { Claude, Proof } from './lib/local-launch.ts';
 import {
   attemptsLeft, endAttempt, gitIn, headOf, isAlive, logFile, openRun, readRun, refsOf, runFolderOf, saveRun, selfIdentity,
   ignoredFiles, settleRun, sha256, snapshotFiles, snapshotHash, systemProcesses, takeLane, token, tokenCarriers, underPrepareLock, updateLane, writeStartFiles, writeStartRefs,
-  releaseLane, wt, keyIdentity, configuredKeys, presented, assertOwnWorktree, closeRun, recordDelivery, removeRun, reviewRun, showRun, engineLineOf, listRuns, sameRepository,
+  releaseLane, wt, keyIdentity, cleanerFor, configuredKeys, presented, assertOwnWorktree, closeRun, recordDelivery, removeRun, reviewRun, showRun, engineLineOf, listRuns, sameRepository,
 } from './lib/local-run.ts';
 import type { Attempt, Outcome, ProcessApi, Request, RunRecord } from './lib/local-run.ts';
 import type { Runner } from './lib/process.ts';
@@ -218,6 +218,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
     };
   };
 
+  const clean = cleanerFor(home, record, key); // every attempt so far, this one among them
   const reach = await reachEngine(Engine, deps.ReachWaitMs ?? 10000);
   if (!reach.Reachable) return finish('Unreachable', reach.Detail);
 
@@ -246,7 +247,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
     const timer = setTimeout(() => { timedOut = true; stop(); }, deps.LimitMs ?? Engine.TimeLimitMinutes * 60000);
     const handle = (line: string) => {
       if (!line.trim()) return;
-      appendFileSync(log, `${scrub(line, key)}\n`);
+      appendFileSync(log, `${clean(line)}\n`);
       let event: Record<string, any>;
       try { event = JSON.parse(line); } catch { return; }
       if (event.type === 'assistant' && event.message) {
@@ -254,7 +255,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
         for (const block of event.message.content ?? []) if (block?.type === 'tool_use') uses.set(block.id, { name: block.name, input: block.input });
       } else if (event.type === 'system' && event.subtype === 'permission_denied') {
         const used = uses.get(event.tool_use_id);
-        refused.add(scrub(`${event.tool_name ?? used?.name ?? 'tool'}: ${describe(used?.input)}`, key));
+        refused.add(clean(`${event.tool_name ?? used?.name ?? 'tool'}: ${describe(used?.input)}`));
       } else if (event.type === 'system' && event.subtype === 'api_retry') {
         retry = { status: typeof event.error_status === 'number' ? event.error_status : null, error: String(event.error ?? '') };
         stop();
@@ -286,7 +287,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
   entry.InputTokens = typeof res?.usage?.input_tokens === 'number' ? res.usage.input_tokens : null;
   entry.OutputTokens = typeof res?.usage?.output_tokens === 'number' ? res.usage.output_tokens : null;
   entry.Refused = [...refused];
-  const tail = clip(scrub(stderr.trim(), key));
+  const tail = clip(clean(stderr.trim()));
   if (timedOut) return finish('TimedOut', `The attempt reached its limit of ${Math.round((deps.LimitMs ?? Engine.TimeLimitMinutes * 60000) / 1000)} seconds and the client was ended.`);
   const r = retry as { status: number | null; error: string } | null;
   if (r) {
@@ -296,7 +297,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
   }
   if (!res) return finish('EngineError', `The client ended without a result (exit ${outcome.Code}).${tail ? ` ${tail}` : ''}`);
   if (res.is_error || (outcome.Code !== 0 && outcome.Code !== null)) {
-    return finish('EngineError', `The client reported an error${res.api_error_status ? ` (HTTP ${res.api_error_status})` : ''}: ${clip(scrub(String(res.result ?? tail), key))}`);
+    return finish('EngineError', `The client reported an error${res.api_error_status ? ` (HTTP ${res.api_error_status})` : ''}: ${clip(clean(String(res.result ?? tail)))}`);
   }
   return finish('Finished', '');
 }

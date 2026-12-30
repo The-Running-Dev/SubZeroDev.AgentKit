@@ -227,7 +227,8 @@ function statusOf(worktree: string, runner?: Runner, more: string[] = []) {
 }
 /** Whether anything is, or may be, at a path: a link is, whatever it names, and only "no such file" says nothing is. */
 function mayBeThere(worktree: string, file: string): boolean {
-  if (underLink(worktree, file)) return true;
+  // A name that is not UTF-8 reads back as a different name, so its absence says nothing.
+  if (file.includes('\uFFFD') || underLink(worktree, file)) return true;
   try { lstatSync(join(worktree, file)); return true; }
   catch (error) { const code = (error as NodeJS.ErrnoException).code; return code !== 'ENOENT' && code !== 'ENOTDIR'; }
 }
@@ -661,6 +662,11 @@ function keysFor(home: string, record: RunRecord, held?: string | null): string[
 const scrubAll = (text: string, keys: string[]) => keys.reduce((out, key) => scrub(out, key), text);
 
 const WITHHELD = '[withheld]';
+/** How the launcher writes down what an attempt's process says: without any key of the worktree, or not at all. */
+export function cleanerFor(home: string, record: RunRecord, held: string | null): (text: string) => string {
+  const keys = keysFor(home, record, held);
+  return keys ? text => scrubAll(text, keys) : () => WITHHELD;
+}
 /** A name or line from the worktree, as a refusal may quote it. */
 function sayable(home: string, record: RunRecord, text: string): string {
   const keys = keysFor(home, record);
@@ -1365,19 +1371,22 @@ export function repositoryOf(url: string): string | null {
  * target: the `upstream` remote's (a fork delivering into it), `origin`'s, and the pushed one itself. Only the
  * repository's own remotes say so: not GH_REPO, not gh's configuration.
  */
-function intended(record: RunRecord, runner: Runner): { Head: string | null; Bases: string[] } {
+function intended(record: RunRecord, runner: Runner): { Heads: string[]; Bases: string[] } {
   const said = (args: string[]) => {
     const r = gitIn(record.Repository, args, runner);
     if (r.noStatus) throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${r.code}): ${noUserinfo(r.stderr.trim())}`);
     return r.code === 0 ? r.stdout.trim().split(/\r?\n/)[0] : '';
   };
   const configured = (name: string) => said(['config', '--get', name]);
-  const branchRemote = configured(`branch.${record.Branch}.remote`);
-  const push = configured(`branch.${record.Branch}.pushRemote`) || configured('remote.pushDefault') || (branchRemote !== '.' && branchRemote) || 'origin';
   const url = (remote: string, ...more: string[]) => repositoryOf(said(['remote', 'get-url', ...more, remote]));
-  const Head = url(push, '--push');
-  const Bases = [url('upstream'), url('origin'), url(push), Head].filter((repo): repo is string => !!repo);
-  return { Head, Bases: [...new Set(Bases)] };
+  // branch.<b>.remote may only be what the branch was started from (`upstream/main`), so unless a push remote is
+  // configured, both it and origin are places the branch can have gone.
+  const chosen = configured(`branch.${record.Branch}.pushRemote`) || configured('remote.pushDefault');
+  const tracked = configured(`branch.${record.Branch}.remote`);
+  const pushes = chosen ? [chosen] : ['origin', ...(tracked && tracked !== '.' ? [tracked] : [])];
+  const some = (repos: (string | null)[]) => [...new Set(repos.filter((repo): repo is string => !!repo))];
+  const Heads = some(pushes.map(remote => url(remote, '--push')));
+  return { Heads, Bases: some([url('upstream'), url('origin'), ...pushes.map(remote => url(remote)), ...Heads]) };
 }
 interface PullView { number?: number; url?: string; headRefName?: string; headRefOid?: string; headRepository?: { name?: string } | null; headRepositoryOwner?: { login?: string } | null }
 const PULL_FIELDS = 'number,url,headRefName,headRefOid,headRepository,headRepositoryOwner';
@@ -1391,16 +1400,16 @@ function placed(pr: PullView): { Base: string | null; Head: string | null } {
 /** Whether the pull request is the run's branch in the intended repository and holds the delivery commit. */
 function checkPullRequest(record: RunRecord, number: string, commit: string | null, runner: Runner): Checked {
   const at = intended(record, runner);
-  if (!at.Head) return unknown('no remote of the repository names where the branch is pushed, so which repository the pull request is in is not known');
+  if (!at.Heads.length) return unknown('no remote of the repository names where the branch is pushed, so which repository the pull request is in is not known');
   let worst: Checked | null = null;
   for (const base of at.Bases) {
-    const checked = checkPullRequestIn(record, base, at.Head, number, commit, runner);
+    const checked = checkPullRequestIn(record, base, at.Heads, number, commit, runner);
     if (checked.Ok) return checked;
     if (!worst || (worst.Ok === false && worst.Attestable && !checked.Attestable)) worst = checked;
   }
   return worst!;
 }
-function checkPullRequestIn(record: RunRecord, base: string, head: string, number: string, commit: string | null, runner: Runner): Checked {
+function checkPullRequestIn(record: RunRecord, base: string, heads: string[], number: string, commit: string | null, runner: Runner): Checked {
   const asked = createGh(runner).json<PullView>(['pr', 'view', number, '--repo', base, '--json', PULL_FIELDS], { Cwd: record.Repository, TimeoutMs: 120_000 });
   const pr = asked.Ok ? asked.Data : null;
   if (!pr || typeof pr.headRefName !== 'string' || typeof pr.headRefOid !== 'string') return unknown(`gh could not show it (${noUserinfo(asked.Detail) || 'its output is not a pull request'})`);
@@ -1408,7 +1417,7 @@ function checkPullRequestIn(record: RunRecord, base: string, head: string, numbe
   if (!found.Base) return unknown('gh did not say which repository it is in');
   if (found.Base !== base) return contradicted(`it is in ${found.Base}, not ${base}`);
   if (!found.Head) return unknown('gh did not say which repository its branch is in');
-  if (found.Head !== head) return contradicted(`its branch is in ${found.Head}, not ${head}, where this run's branch is pushed`);
+  if (!heads.includes(found.Head)) return contradicted(`its branch is in ${found.Head}, not ${heads.join(' or ')}, where this run's branch is pushed`);
   if (pr.headRefName !== record.Branch) return contradicted(`its branch is '${pr.headRefName}', not '${record.Branch}'`);
   if (!commit) return unknown('no delivery commit is recorded to compare its head with');
   if (pr.headRefOid === commit) return agrees;
@@ -1528,15 +1537,15 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run): { Commi
   let pullRequest = record.PullRequest;
   if (!pullRequest && commit) {
     const at = intended(record, runner);
-    let prs: { number: number; headRefOid: string }[] | null = at.Head ? [] : null, said = 'no remote of the repository names where the branch is pushed.';
-    for (const base of at.Head ? at.Bases : []) {
+    let prs: { number: number; headRefOid: string }[] | null = at.Heads.length ? [] : null, said = 'no remote of the repository names where the branch is pushed.';
+    for (const base of at.Heads.length ? at.Bases : []) {
       const listed = createGh(runner).json<PullView[]>(['pr', 'list', '--repo', base, '--head', record.Branch, '--state', 'all', '--json', PULL_FIELDS, '--limit', '100'], { Cwd: record.Repository, TimeoutMs: 120_000 });
       if (!listed.Ok || !Array.isArray(listed.Data) || !listed.Data.every(pr => Number.isInteger(pr?.number) && typeof pr.headRefOid === 'string')) {
         prs = null; said = noUserinfo(listed.Detail) || 'its output is not a list of pull requests.';
         break;
       }
       // A branch of the same name in anyone else's fork is not this run's.
-      prs!.push(...listed.Data.filter(pr => { const found = placed(pr); return found.Base === base && found.Head === at.Head; }) as { number: number; headRefOid: string }[]);
+      prs!.push(...listed.Data.filter(pr => { const found = placed(pr); return found.Base === base && !!found.Head && at.Heads.includes(found.Head); }) as { number: number; headRefOid: string }[]);
     }
     // With no remote, and no GH_REPO naming one for gh, there is no pull request to find.
     if (!prs && (process.env.GH_REPO || ask(['remote']).stdout.trim())) {
