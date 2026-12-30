@@ -778,3 +778,45 @@ test('A01 --discard keeps another repository’s worktree whose entry was pruned
     await refused(() => remove(r.Deps, id, true), 'NotOwner');
     assert.ok(existsSync(join(w, 'precious.txt')));
   }));
+
+// ---- #728 -----------------------------------------------------------------------------------------------
+/** A first attempt under one key, the key replaced, and a ref named with the old key that git cannot read. */
+const brokenRefAfterRotation = (body: (r: Rig, id: string) => void | Promise<void>) => keyed(async (r, id) => {
+  fake(r, id); rotate(r, NEW);
+  writeFileSync(join(r.Repo, '.git', 'refs', 'heads', `x-${OLD}`), 'not a commit\n');
+  await body(r, id);
+});
+
+test('A07 a refusal at the start of an attempt quotes no rotated key', needsClaude, () => brokenRefAfterRotation(async (r, id) => {
+  absent((await refused(() => attempt(r.Deps, id), 'GitFailed')).message);
+}));
+
+test('A07 a refusal while a crashed attempt is settled quotes no rotated key', () => brokenRefAfterRotation(async (r, id) => {
+  running(r, id);
+  absent((await refused(() => settleRun(r.Home, recordOf(r, id), { Api: procsOf([]), QuietMs: 0, Sleep: async () => undefined }), 'GitFailed')).message);
+}));
+
+test('A06 --show says a renamed repository is renamed, not that there is no pull request', () => committed(async (r, id, commit) => {
+  for (const pr of [prIn('o/new', 'o/new', commit), prIn('o/r', 'o/renamed-fork', commit)]) {
+    const error = await refused(() => show({ ...r.Deps, Runner: ghAt({ 'o/r': pr }) }, id), 'GhFailed');
+    assert.match(error.message, /remote's URL/);
+  }
+}));
+
+/** The runner, with ssh saying what each host alias stands for. */
+const sshSays = (hosts: Record<string, string>, inner: Runner): Runner => (command, args, options) => command !== 'ssh' ? inner(command, args, options)
+  : { code: 0, found: true, stderr: '', stdout: `user git\nhostname ${hosts[args.at(-1) as string] ?? args.at(-1)}\n` };
+
+for (const [url, hosts] of [
+  ['git@github-work:o/r.git', { 'github-work': 'github.com' }],
+  ['git@github.com-work:o/r.git', { 'github.com-work': 'github.com' }],
+  ['ssh://git@ssh.github.com:443/o/r.git', {}],
+  ['git@github.com:o/r.git', { 'github.com': 'ssh.github.com' }],
+  ['git@github.com:o/r.git', { 'github.com': '192.0.2.1' }],
+] as [string, Record<string, string>][]) {
+  test(`A06 ${url} with ssh saying ${JSON.stringify(hosts)} is github.com`, () => committed((r, id, commit) => {
+    git(r.Repo, 'remote', 'set-url', 'origin', url);
+    delivered({ ...r.Deps, Runner: sshSays(hosts, ghAt({ 'o/r': prIn('o/r', 'o/r', commit) })) }, id, commit, '7');
+    assert.equal(recordOf(r, id).DeliveryEvidence?.PullRequest?.Kind, 'Verified');
+  }));
+}

@@ -667,11 +667,11 @@ const scrubAll = (text: string, keys: string[]) => keys.reduce((out, key) => scr
 
 const WITHHELD = '[withheld]';
 /** Runs `act`, taking the keys out of what a refusal from reading the worktree quotes, or the quote when they cannot be had. */
-export function quotingSafely<T>(home: string, record: RunRecord, act: () => T): T {
+export function quotingSafely<T>(home: string, record: RunRecord, act: () => T, held?: string | null): T {
   try { return act(); }
   catch (error) {
     if (!(error instanceof Refusal) || !['SnapshotUnreadable', 'GitFailed'].includes(error.Code)) throw error;
-    const keys = keysFor(home, record);
+    const keys = keysFor(home, record, held);
     throw new Refusal(error.Code, keys ? scrubAll(error.message, keys) : 'The worktree could not be read. The details are withheld, since a key used in it can no longer be read; git status in the worktree shows why.');
   }
 }
@@ -744,6 +744,9 @@ function changedSinceStart(home: string, record: RunRecord, n: number): string[]
 
 /** Measures an attempt against what it found, undoes any move of the head, and records how it ended. */
 export function endAttempt(home: string, record: RunRecord, attempt: Attempt, outcome: Outcome, detail: string, refsBefore: Record<string, string>, startedMs: number, runner: Runner = run, key?: string | null): void {
+  quotingSafely(home, record, () => measureEnd(home, record, attempt, outcome, detail, refsBefore, startedMs, runner, key), key);
+}
+function measureEnd(home: string, record: RunRecord, attempt: Attempt, outcome: Outcome, detail: string, refsBefore: Record<string, string>, startedMs: number, runner: Runner, key?: string | null): void {
   // A repository that took the worktree's place is not measured, and above all not put back to anything.
   const owned = occupied(wt(record)) ? ownership(record, wt(record), runner) : null;
   if (owned?.Kind === 'Unknown') throw gitFailed(wt(record), `The attempt was not ended, because ${owned.Why},`);
@@ -828,7 +831,7 @@ export async function settleRun(home: string, record: RunRecord, deps: SettleDep
     if (left.length) throw new Refusal('StopUnconfirmed', `Could not end ${left.map(p => `${p.Pid} (${p.Command.slice(0, 80)})`).join(', ')}; attempt ${attempt.Number} stays Running and the lane stays closed.`);
   }
   // Another repository in the worktree's place is not watched: nothing of it is read.
-  const watched = () => occupied(wt(record)) && ownership(record, wt(record)).Kind === 'Foreign' ? {} : fingerprint(wt(record));
+  const watched = () => quotingSafely(home, record, () => occupied(wt(record)) && ownership(record, wt(record)).Kind === 'Foreign' ? {} : fingerprint(wt(record)));
   const before = watched();
   await sleep(quiet);
   const after = watched();
@@ -838,7 +841,7 @@ export async function settleRun(home: string, record: RunRecord, deps: SettleDep
   }
   // The wait above is long enough for another launcher to settle this attempt and hand the worktree on, so what is
   // written is the record as it is now, under the lock every transfer holds.
-  underPrepareLock(home, record.Run, api, fresh => {
+  underPrepareLock(home, record.Run, api, fresh => quotingSafely(home, fresh, () => {
     const running = fresh.Attempts.find(a => a.Number === attempt.Number && a.Outcome === 'Running');
     if (running) {
       // Named, never undone: the launcher may have died long ago, and these may be the user's own.
@@ -853,7 +856,7 @@ export async function settleRun(home: string, record: RunRecord, deps: SettleDep
       saveRun(home, fresh);
     }
     Object.assign(record, fresh);
-  });
+  }));
   return record;
 }
 
@@ -1394,6 +1397,20 @@ export function repositoryOf(url: string): string | null {
   return found ? `${found[1]}/${found[2]}/${found[3]}`.toLowerCase() : null;
 }
 /**
+ * The URL with an SSH host alias (`git@github-work:o/r`) replaced by the host ssh would connect to, as `ssh -G` says.
+ * A host that is a real name is kept, unless it stands for github.com: an ssh config may send it to a bare address.
+ */
+function unaliased(url: string, runner: Runner): string {
+  const found = /^(ssh:\/\/(?:[^\/@]*@)?)([^\/:]+)(.*)$/i.exec(url) ?? (url.includes('://') ? null : /^((?:[^\/\\@:]+@)?)([^\/\\:]{2,})(:.*)$/.exec(url));
+  if (!found || found[2].startsWith('-')) return url;
+  const [, before, host, after] = found;
+  const said = runner('ssh', ['-G', host], { timeout: 30_000 });
+  let real = (said.code === 0 && /^hostname (\S+)\r?$/mi.exec(said.stdout)?.[1]) || host;
+  if (real.toLowerCase() === 'ssh.github.com') real = 'github.com';
+  const alias = !host.includes('.') && !/^[\d.]+$|:/.test(real);
+  return alias || real.toLowerCase() === 'github.com' || host.toLowerCase() === 'ssh.github.com' ? `${before}${real}${after}` : url;
+}
+/**
  * Where this run's pull request can be. `Head` is the repository its branch is pushed to. `Bases` are the ones it may
  * target: the `upstream` remote's (a fork delivering into it), `origin`'s, and the pushed one itself. Only the
  * repository's own remotes say so: not GH_REPO, not gh's configuration.
@@ -1405,7 +1422,7 @@ function intended(record: RunRecord, runner: Runner): { Heads: string[]; Bases: 
     return r.code === 0 ? r.stdout.trim().split(/\r?\n/)[0] : '';
   };
   const configured = (name: string) => said(['config', '--get', name]);
-  const url = (remote: string, ...more: string[]) => repositoryOf(said(['remote', 'get-url', ...more, remote]));
+  const url = (remote: string, ...more: string[]) => repositoryOf(unaliased(said(['remote', 'get-url', ...more, remote]), runner));
   // branch.<b>.remote may only be what the branch was started from (`upstream/main`), so unless a push remote is
   // configured, both it and origin are places the branch can have gone.
   const chosen = configured(`branch.${record.Branch}.pushRemote`) || configured('remote.pushDefault');
@@ -1564,7 +1581,7 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: 
   let pullRequest = record.PullRequest;
   if (!pullRequest && commit) {
     const at = intended(record, runner);
-    let prs: { number: number; headRefOid: string; Unplaced?: boolean }[] | null = at.Heads.length ? [] : null, said = 'no remote of the repository names where the branch is pushed.';
+    let prs: { number: number; headRefOid: string; Unplaced?: boolean; Moved?: boolean }[] | null = at.Heads.length ? [] : null, said = 'no remote of the repository names where the branch is pushed.';
     for (const base of at.Heads.length ? at.Bases : []) {
       const listed = createGh(runner).json<PullView[]>(['pr', 'list', '--repo', base, '--head', record.Branch, '--state', 'all', '--json', PULL_FIELDS, '--limit', '100'], { Cwd: record.Repository, TimeoutMs: 120_000 });
       if (!listed.Ok || !Array.isArray(listed.Data) || !listed.Data.every(pr => Number.isInteger(pr?.number) && typeof pr.headRefOid === 'string')) {
@@ -1572,11 +1589,14 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: 
         break;
       }
       // A branch of the same name in anyone else's fork is not this run's.
-      // One gh does not place is kept, so that it is never read as "no pull request".
+      // One gh does not place, or places under another name, is kept, so that it is never read as "no pull request".
       for (const pr of listed.Data) {
         const found = placed(pr);
-        if ((found.Base && found.Base !== base) || (found.Head && !at.Heads.includes(found.Head))) continue;
-        prs!.push({ number: pr.number!, headRefOid: pr.headRefOid!, Unplaced: !found.Base || !found.Head });
+        // Asked for `base` and answered from another name, or a head of the pushing owner under another name: renamed.
+        const moved = !!found.Base && found.Base !== base
+          || !!found.Head && !at.Heads.includes(found.Head) && at.Heads.some(head => dirname(head) === dirname(found.Head!));
+        if (!moved && found.Head && !at.Heads.includes(found.Head)) continue;
+        prs!.push({ number: pr.number!, headRefOid: pr.headRefOid!, Unplaced: !found.Base || !found.Head, Moved: moved });
       }
     }
     // With no remote, and no GH_REPO naming one for gh, there is no pull request to find.
@@ -1590,6 +1610,7 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: 
         if (!got.Ok) throw new Refusal('GitFailed', `git ${got.Args.join(' ')} failed (${got.Code}), so pull request ${pr.number} cannot be compared with ${commit}: ${got.Said}. If that pull request is this delivery's, record it with --delivered ${record.Run} --pull-request ${pr.number} --attest "<how you know>"; if not, make git ${got.Args.join(' ')} work and run --show again.`);
       }
       if (pr.headRefOid === commit || ask(['merge-base', '--is-ancestor', commit, pr.headRefOid]).code === 0) {
+        if (pr.Moved) throw new Refusal('GhFailed', `gh answers for pull request ${pr.number} under another repository name than the remotes give, as after a rename or transfer. Set the remote's URL to the new name and run --show again.`);
         if (pr.Unplaced) throw new Refusal('GhFailed', `gh did not say which repository pull request ${pr.number} and its branch are in, so whether it is this delivery's is not known. If it is, record it with --delivered ${record.Run} --pull-request ${pr.number} --attest "<how you know>".`);
         pullRequest = String(pr.number); break;
       }

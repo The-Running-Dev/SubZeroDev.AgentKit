@@ -1256,7 +1256,10 @@ export function startStandIn(steps: StandInStep[]): Promise<{
 //       configuration, and gh is always given --repo. The head must be in the repository the
 //       branch is pushed to: branch.<b>.pushRemote or remote.pushDefault where set, else origin's
 //       or branch.<b>.remote's (which may only be what the branch started from). The pull request must be in that repository, origin's, or upstream's, which is
-//       the supported fork workflow. With no remote naming a hosted repository it cannot be
+//       the supported fork workflow. An SSH host alias is read as `ssh -G` resolves it: an alias
+//       without a dot, or one standing for github.com. --show refuses GhFailed, rather than
+//       reporting none, when the delivery's pull request is answered under another repository
+//       name than the remotes give (a rename or transfer). With no remote naming a hosted repository it cannot be
 //       verified, only attested.
 //   --show <run>                    → the engine record, with SessionMayRun, CurrentSnapshot and, for an accepted
 //       run, what the branch and the repository's pull requests already hold (Commit, PullRequest). A

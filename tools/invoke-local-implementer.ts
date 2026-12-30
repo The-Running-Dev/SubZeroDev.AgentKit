@@ -181,9 +181,11 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
   // What the end of the attempt is measured against. An attempt that cannot read all of it does not start.
   const { startHead, startFiles, ignored, refsBefore } = (() => {
     try {
-      const startHead = headOf(wt(record), deps.Runner);
-      if (!startHead) throw new Refusal('GitFailed', `git rev-parse HEAD failed in ${wt(record)}, so the attempt has no start to be measured against.`);
-      return { startHead, startFiles: quotingSafely(home, record, () => snapshotFiles(wt(record))), ignored: ignoredFiles(wt(record)), refsBefore: refsOf(wt(record), deps.Runner) };
+      return quotingSafely(home, record, () => {
+        const startHead = headOf(wt(record), deps.Runner);
+        if (!startHead) throw new Refusal('GitFailed', `git rev-parse HEAD failed in ${wt(record)}, so the attempt has no start to be measured against.`);
+        return { startHead, startFiles: snapshotFiles(wt(record)), ignored: ignoredFiles(wt(record)), refsBefore: refsOf(wt(record), deps.Runner) };
+      });
     } catch (error) { releaseLane(home, holder); throw error; }
   })();
   const entry: Attempt = {
