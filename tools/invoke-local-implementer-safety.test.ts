@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cli, delivered, remove, show } from './invoke-local-implementer.ts';
 import { KEY, recordOf, rig } from './lib/local-rig.ts';
 import type { Rig } from './lib/local-rig.ts';
 import {
-  changedBetween, closeRun, listRuns, openRun, reviewRun, saveRun, sessionMayRun, settleRun, snapshotFiles, snapshotHash, writeStartRefs, refsOf, wt,
+  changedBetween, closeRun, keyIdentity, listRuns, openRun, reviewRun, saveRun, sessionMayRun, settleRun, snapshotFiles, snapshotHash, writeStartRefs, refsOf, wt,
 } from './lib/local-run.ts';
 import { run } from './lib/process.ts';
 import type { Runner } from './lib/process.ts';
@@ -236,14 +236,20 @@ test('A03 ignored files are left out and unchanged content has one identity', ()
 // ---- A06 ------------------------------------------------------------------------------------------------
 const prView = (pr: object | null): Runner => (command, args, options) => command !== 'gh' ? run(command, args, options)
   : pr === null ? { code: 1, found: true, stdout: '', stderr: 'could not connect' } : { code: 0, found: true, stderr: '', stdout: JSON.stringify(pr) };
+/** gh with no pull request to show. */
+const noPulls: Runner = (command, args, options) => command === 'gh' && args.includes('list') ? { code: 0, found: true, stderr: '', stdout: '[]' } : prView(null)(command, args, options);
 /** An accepted run whose reviewed edits are committed on its branch. */
 const committed = (body: (r: Rig, id: string, commit: string, w: string) => void | Promise<void>) => attempted(async (r, id, w, snapshot) => {
   reviewRun(r.Home, id, 'm', snapshot);
   closeRun(r.Home, id, 'accepted', 'm', '');
   git(w, 'add', 'b.txt'); git(w, 'commit', '-qm', 'delivery');
+  git(r.Repo, 'remote', 'add', 'origin', 'https://github.com/o/r.git');
+  r.Deps.Runner = noPulls;
   await body(r, id, git(w, 'rev-parse', 'HEAD'), w);
 });
-const view = (commit: string, over: object = {}) => ({ number: 7, headRefName: 'work/w1', headRefOid: commit, ...over });
+const view = (commit: string, over: object = {}) => ({
+  number: 7, headRefName: 'work/w1', headRefOid: commit, url: 'https://github.com/o/r/pull/7', headRepository: { name: 'r' }, headRepositoryOwner: { login: 'o' }, ...over,
+});
 
 test('A06 a commit that is not the reviewed delivery is refused, and so is an unknown pull request', () => committed(async (r, id, commit, w) => {
   const base = git(r.Repo, 'rev-parse', 'main');
@@ -317,7 +323,7 @@ test('A03 an unreadable folder is refused whatever language git speaks', needsDe
 test('A07 with the key file changed, findings and an attested reason are withheld, not saved as written', () => attempted(async (r, id, w, snapshot) => {
   reviewRun(r.Home, id, 'm', snapshot);
   const record = recordOf(r, id);
-  record.Attempts[0].KeyStamp = 'another time and size';
+  record.Attempts[0].KeyIdentity = keyIdentity('a key that is no longer anywhere');
   saveRun(r.Home, record);
   closeRun(r.Home, id, 'accepted', 'm', 'quotes sk-synthetic-old');
   git(w, 'add', 'b.txt'); git(w, 'commit', '-qm', 'delivery');
@@ -415,3 +421,281 @@ test('A07 what --show prints has no key, even from a record an earlier version w
     assert.match((out.Output as { Attempts: { Detail: string }[] }).Attempts[0].Detail, /^old \[key\]$/);
   } finally { await r.Done(); }
 });
+
+// ---- The review of 2026-12-30 at 6bb9281 ----------------------------------------------------------------
+/** An independent repository at `w`, on `branch`, holding a committed file that exists nowhere else. */
+function independent(w: string, branch: string) {
+  mkdirSync(w, { recursive: true });
+  git(w, 'init', '-q', '-b', branch); git(w, 'config', 'user.name', 't'); git(w, 'config', 'user.email', 't@example.invalid');
+  put(w, 'theirs.txt', 'only here\n'); git(w, 'add', 'theirs.txt'); git(w, 'commit', '-qm', 'theirs');
+}
+const gitState = (w: string) => [git(w, 'for-each-ref'), git(w, 'ls-files', '-s'), git(w, 'rev-parse', 'HEAD')];
+const foreign: [string, (w: string, r: Rig) => void][] = [
+  ['an independent repository on the run branch', w => independent(w, 'work/w1')],
+  ['an independent repository on another branch', w => independent(w, 'other')],
+  ['a separate clone with the same commit', (w, r) => { git(r.Home, 'clone', '-q', r.Repo, w); git(w, 'checkout', '-q', '-B', 'work/w1'); put(w, 'theirs.txt', 'only here\n'); put(w, '.git/info/exclude', 'theirs.txt\n'); }],
+  ['a .git pointer to another repository', (w, r) => { const other = join(r.Home, 'theirs'); independent(other, 'work/w1'); mkdirSync(w, { recursive: true }); put(w, '.git', `gitdir: ${join(other, '.git')}\n`); put(w, 'theirs.txt', 'only here\n'); }],
+  ['an unregistered repository with its git folder elsewhere', (w, r) => { git(r.Home, 'init', '-q', '-b', 'work/w1', '--separate-git-dir', join(r.Home, 'apart.git'), w); git(w, 'config', 'user.name', 't'); git(w, 'config', 'user.email', 't@example.invalid'); put(w, 'theirs.txt', 'only here\n'); git(w, 'add', 'theirs.txt'); git(w, 'commit', '-qm', 'theirs'); }],
+  ['a .git pointer to another worktree of the repository', (w, r) => { const other = join(r.Home, 'sibling'); git(r.Repo, 'worktree', 'add', '-q', other, 'work/w1'); mkdirSync(w, { recursive: true }); put(w, '.git', readFileSync(join(other, '.git'), 'utf8')); put(w, 'a.txt', 'one\n'); put(w, 'tools/env.js', readFileSync(join(other, 'tools/env.js'), 'utf8')); put(w, 'theirs.txt', 'only here\n'); }],
+];
+for (const [name, make] of foreign) {
+  test(`A01 ${name} is never adopted or removed`, () => interrupted(make, async (r, id, w) => {
+    const before = gitState(w);
+    const intact = () => { assert.equal(readFileSync(join(w, 'theirs.txt'), 'utf8'), 'only here\n'); assert.ok(existsSync(join(w, '.git'))); assert.deepEqual(gitState(w), before); };
+    await refused(() => open(r), 'NotOwner');
+    assert.equal(recordOf(r, id).State, 'Preparing');
+    intact();
+    for (const discard of [false, true]) { await assert.rejects(async () => remove(r.Deps, id, discard), (e: { Code?: string }) => e.Code === 'NotOwner' || (!discard && e.Code === 'WorktreeDirty'), `discard ${discard}`); intact(); }
+  }));
+}
+
+test('A01 a foreign repository put where an open run’s worktree was gets no adoption, attempt, review or permission', () => attempted(async (r, id, w, snapshot) => {
+  removePath(w, { Recursive: true }); independent(w, 'work/w1');
+  const before = gitState(w);
+  await refused(() => open(r), 'NotOwner');
+  assert.equal(sessionMayRun(r.Home, recordOf(r, id)), false);
+  assert.equal(show(r.Deps, id).CurrentSnapshot, null);
+  await assert.rejects(async () => reviewRun(r.Home, id, 'm', snapshot));
+  await assert.rejects(async () => remove(r.Deps, id, true));
+  assert.deepEqual(gitState(w), before);
+}));
+
+test('A01 settling a crashed attempt does not touch a foreign repository in the worktree’s place', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    running(r, p.Run);
+    writeStartRefs(r.Home, recordOf(r, p.Run), 1, refsOf(p.Worktree));
+    removePath(p.Worktree, { Recursive: true }); independent(p.Worktree, 'other');
+    const before = [...gitState(p.Worktree), git(p.Worktree, 'symbolic-ref', 'HEAD')];
+    await settleRun(r.Home, recordOf(r, p.Run), { Api: procsOf([]), QuietMs: 0, Sleep: async () => undefined });
+    assert.deepEqual([...gitState(p.Worktree), git(p.Worktree, 'symbolic-ref', 'HEAD')], before);
+    assert.equal(recordOf(r, p.Run).Attempts[0].Outcome, 'Crashed');
+  } finally { await r.Done(); }
+});
+
+test('A01 when the repository’s identity cannot be looked up nothing is adopted or removed', () => interrupted(
+  (w, r) => linkedAt(r, w), async (r, id, w) => {
+    const runner: Runner = (command, args, options) => args.includes('--git-common-dir') ? { code: 128, stdout: '', stderr: 'fatal: no', found: true } : run(command, args, options);
+    await refused(() => open(r, runner), 'GitFailed');
+    await refused(() => remove({ ...r.Deps, Runner: runner }, id, true), 'GitFailed');
+    assert.ok(existsSync(join(w, 'a.txt')));
+  }));
+
+test('A01 a dangling link hidden from git keeps the worktree from being replaced or removed', needsLinks, async () => {
+  for (const flag of ['--skip-worktree', '--assume-unchanged']) {
+    await interrupted(
+      (w, r) => { git(r.Repo, 'worktree', 'add', '-q', '--detach', w, 'main'); git(w, 'update-index', flag, 'a.txt'); removePath(join(w, 'a.txt')); symlinkSync('nowhere', join(w, 'a.txt')); },
+      async (r, id, w) => {
+        await refused(() => open(r), 'NotOwner');
+        await refused(() => remove(r.Deps, id, false), 'WorktreeDirty');
+        assert.ok(lstatSync(join(w, 'a.txt')).isSymbolicLink(), flag);
+      });
+    await committed((r, id, _commit, w) => {
+      git(w, 'update-index', flag, 'a.txt'); removePath(join(w, 'a.txt')); symlinkSync('nowhere', join(w, 'a.txt'));
+      assert.equal(show(r.Deps, id).SessionMayRun, false, flag);
+    });
+  }
+});
+
+test('A01 a hidden file that cannot be looked at counts as there', needsDenial, () => interrupted(
+  (w, r) => { put(r.Repo, 'd/f', 'x\n'); git(r.Repo, 'add', 'd/f'); git(r.Repo, 'commit', '-qm', 'd'); git(r.Repo, 'branch', '-f', 'work/w1', 'main'); git(r.Repo, 'worktree', 'add', '-q', '--detach', w, 'main'); git(w, 'update-index', '--skip-worktree', 'd/f'); chmodSync(join(w, 'd'), 0o600); },
+  async (r, _id, w) => {
+    try { await refused(() => open(r), 'NotOwner'); } finally { chmodSync(join(w, 'd'), 0o755); }
+    assert.ok(existsSync(join(w, 'd/f')));
+  }));
+
+test('A03 a tracked link replaced by a file holding its target text is another identity', needsLinks, () => worktree(w => {
+  symlinkSync('a.txt', join(w, 'l')); git(w, 'add', 'l'); git(w, 'commit', '-qm', 'l');
+  const link = identity(w);
+  removePath(join(w, 'l')); writeFileSync(join(w, 'l'), 'a.txt');
+  assert.notEqual(identity(w), link);
+  removePath(join(w, 'l')); symlinkSync('a.txt', join(w, 'l'));
+  assert.equal(identity(w), link);
+}));
+
+test('A03 a review does not survive a tracked link becoming a file', needsLinks, () => attempted(async (r, id, w) => {
+  symlinkSync('a.txt', join(w, 'l')); git(w, 'add', 'l');
+  reviewRun(r.Home, id, 'm', show(r.Deps, id).CurrentSnapshot as string);
+  removePath(join(w, 'l')); writeFileSync(join(w, 'l'), 'a.txt');
+  await refused(() => closeRun(r.Home, id, 'accepted', 'm', ''), 'ReviewStale');
+}));
+
+test('A03 where git holds links as files, such a file is the link', () => worktree(w => {
+  git(w, 'config', 'core.symlinks', 'false');
+  const blob = git(w, 'hash-object', '-w', 'a.txt');
+  put(w, 'l', 'a.txt'); git(w, 'update-index', '--add', '--cacheinfo', `120000,${git(w, 'hash-object', '-w', 'l')},l`);
+  assert.ok(blob);
+  assert.match(snapshotFiles(w)['l'], /^link:/);
+  git(w, 'config', 'core.symlinks', 'true');
+  assert.doesNotMatch(snapshotFiles(w)['l'], /^link:/);
+}));
+
+test('A03 a listing that leaves a folder out is refused, because git is asked to speak its own words', () => worktree(async w => {
+  // Stands for a git with German messages: it warns in German unless it is told to use the C locale.
+  const german: Runner = (command, args, options) => {
+    const answer = run(command, args, options);
+    if (!args.includes('--others')) return answer;
+    return { ...answer, stderr: options?.env?.LC_ALL === 'C' ? "warning: could not open directory 'sub/': Permission denied\n" : "Warnung: Verzeichnis 'sub/' konnte nicht geöffnet werden: Keine Berechtigung\n" };
+  };
+  const files = snapshotFiles as (w: string, runner?: Runner) => unknown;
+  await refused(() => files(w, german), 'SnapshotUnreadable');
+}));
+
+// ---- A07 across key rotation ----------------------------------------------------------------------------
+const OLD = 'sk-old-synthetic-0001', NEW = 'sk-new-synthetic-0002', WRITTEN = 1_700_000_000;
+/** Replaces the key, keeping the file's size and modification time. */
+function rotate(r: Rig, key: string) {
+  const size = statSync(r.KeyPath).size;
+  writeFileSync(r.KeyPath, key); utimesSync(r.KeyPath, WRITTEN, WRITTEN);
+  assert.equal(statSync(r.KeyPath).size, size);
+}
+const keyed = async (body: (r: Rig, id: string, w: string) => void | Promise<void>) => {
+  const r = await rig([], {}, OLD);
+  utimesSync(r.KeyPath, WRITTEN, WRITTEN); // a whole second, which restoring it gives back exactly
+  try { const p = first(r); makeFile(p.Worktree, 'b.txt'); await body(r, p.Run, p.Worktree); } finally { await r.Done(); }
+};
+const absent = (text: string) => { for (const key of [OLD, NEW]) assert.equal(text.includes(key), false, text); };
+const printed = async (r: Rig, id: string) => JSON.stringify((await cli(['--show', id], { ...process.env, HOME: r.Home, USERPROFILE: r.Home })).Output);
+
+test('A07 findings that quote the keys of two attempts are not saved or printed', () => keyed(async (r, id) => {
+  fake(r, id); rotate(r, NEW); const a = fake(r, id);
+  reviewRun(r.Home, id, 'm', a.EndSnapshot as string);
+  closeRun(r.Home, id, 'accepted', 'm', `first ${OLD} then ${NEW}`);
+  absent(bytesOf(r, id)); absent(await printed(r, id));
+}));
+
+test('A07 a crash settled after a same-size, same-time key replacement saves no old key', () => keyed(async (r, id, w) => {
+  running(r, id);
+  writeStartRefs(r.Home, recordOf(r, id), 1, refsOf(w));
+  git(w, 'tag', `made-${OLD}`); put(w, `f-${OLD}`, 'x');
+  rotate(r, NEW);
+  await settleRun(r.Home, recordOf(r, id), { Api: procsOf([]), QuietMs: 0, Sleep: async () => undefined });
+  absent(bytesOf(r, id));
+  assert.match(recordOf(r, id).Attempts[0].Detail, /withheld/);
+}));
+
+test('A07 an attested reason that quotes an earlier key is not saved', () => keyed(async (r, id, w) => {
+  const a = fake(r, id); reviewRun(r.Home, id, 'm', a.EndSnapshot as string); closeRun(r.Home, id, 'accepted', 'm', '');
+  git(w, 'add', 'b.txt'); git(w, 'commit', '-qm', 'delivery');
+  rotate(r, NEW);
+  delivered({ ...r.Deps, Runner: prView(null) }, id, git(w, 'rev-parse', 'HEAD'), '7', `saw ${OLD}`);
+  absent(bytesOf(r, id));
+}));
+
+test('A07 the key of an earlier run in the same worktree counts', () => keyed(async (r, id) => {
+  fake(r, id); fake(r, id);
+  rotate(r, NEW);
+  const next = again(r).Run;
+  const b = fake(r, next);
+  reviewRun(r.Home, next, 'm', b.EndSnapshot as string);
+  closeRun(r.Home, next, 'accepted', 'm', `the first run saw ${OLD}`);
+  absent(bytesOf(r, next));
+}));
+
+test('A07 the same key in another file is still recognised', () => keyed(async (r, id) => {
+  const a = fake(r, id); reviewRun(r.Home, id, 'm', a.EndSnapshot as string);
+  renamePath(r.KeyPath, join(r.Home, '.agent-kit-state', 'y.key'));
+  const config = join(r.Home, '.agent-kit-state', 'config.json');
+  writeFileSync(config, readFileSync(config, 'utf8').replace('x.key', 'y.key'));
+  closeRun(r.Home, id, 'accepted', 'm', `kept words, ${OLD}`);
+  assert.equal(recordOf(r, id).Review!.Findings, 'kept words, [key]');
+}));
+
+test('A07 a record with no reliable key identity has its free text withheld, saved and printed', () => keyed(async (r, id) => {
+  const a = fake(r, id, { Detail: `old ${NEW}-gone sk-rotated-away-synthetic` });
+  const record = recordOf(r, id);
+  delete (record.Attempts[0] as unknown as Record<string, unknown>).KeyIdentity;
+  record.Attempts[0].KeyStamp = '1:2';
+  saveRun(r.Home, record);
+  reviewRun(r.Home, id, 'm', a.EndSnapshot as string);
+  closeRun(r.Home, id, 'accepted', 'm', 'quotes sk-rotated-away-synthetic');
+  assert.equal(recordOf(r, id).Review!.Findings.includes('sk-rotated-away-synthetic'), false);
+  assert.equal((await printed(r, id)).includes('sk-rotated-away-synthetic'), false);
+}));
+
+// ---- A06: which repository -------------------------------------------------------------------------------
+/** Points a remote of the run's repository at a hosted repository. */
+const hosted = (r: Rig, name = 'origin', repository = 'o/r') => git(r.Repo, 'remote', ...(git(r.Repo, 'remote').split(/\r?\n/).includes(name) ? ['set-url'] : ['add']), name, `https://github.com/${repository}.git`);
+/** gh as a repository would answer it: `by` holds the pull request each repository has under number 7. */
+const ghAt = (by: Record<string, object>, seen: string[][] = []): Runner => (command, args, options) => {
+  if (command !== 'gh') return run(command, args, options);
+  seen.push(args);
+  const at = args.includes('--repo') ? args[args.indexOf('--repo') + 1].replace(/^github\.com\//, '') : 'attacker/redirect';
+  const pr = by[at];
+  return pr ? { code: 0, found: true, stderr: '', stdout: JSON.stringify(args.includes('list') ? [pr] : pr) } : { code: 1, found: true, stdout: '', stderr: 'no such pull request' };
+};
+const prIn = (base: string, head: string, commit: string, over: object = {}) => ({
+  number: 7, headRefName: 'work/w1', headRefOid: commit, url: `https://github.com/${base}/pull/7`,
+  headRepository: { name: head.split('/')[1] }, headRepositoryOwner: { login: head.split('/')[0] }, isCrossRepository: base !== head, ...over,
+});
+
+test('A06 gh is told which repository to ask, whatever GH_REPO says', () => committed((r, id, commit) => {
+  hosted(r);
+  const seen: string[][] = [], named = process.env.GH_REPO;
+  process.env.GH_REPO = 'attacker/redirect';
+  try { delivered({ ...r.Deps, Runner: ghAt({ 'o/r': prIn('o/r', 'o/r', commit) }, seen) }, id, commit, '7'); }
+  finally { if (named === undefined) delete process.env.GH_REPO; else process.env.GH_REPO = named; }
+  assert.equal(recordOf(r, id).DeliveryEvidence?.PullRequest?.Kind, 'Verified');
+  assert.ok(seen.every(args => args.includes('github.com/o/r')), JSON.stringify(seen));
+}));
+
+test('A06 a pull request from another repository with the same branch and commit is refused, even with a reason', () => committed(async (r, id, commit) => {
+  hosted(r);
+  for (const pr of [prIn('o/r', 'stranger/r', commit), prIn('other/r', 'other/r', commit)]) {
+    await refused(() => delivered({ ...r.Deps, Runner: ghAt({ 'o/r': pr }) }, id, commit, '7', 'because'), 'DeliveryMismatch');
+  }
+  assert.equal(recordOf(r, id).PullRequest, null);
+}));
+
+test('A06 a pull request from the fork the branch is pushed to into its upstream is verified', () => committed((r, id, commit) => {
+  hosted(r, 'origin', 'me/r'); hosted(r, 'upstream', 'o/r');
+  delivered({ ...r.Deps, Runner: ghAt({ 'o/r': prIn('o/r', 'me/r', commit) }) }, id, commit, '7');
+  assert.equal(recordOf(r, id).DeliveryEvidence?.PullRequest?.Kind, 'Verified');
+}));
+
+test('A06 with no remote that names a repository, a pull request is attested, never verified', () => committed(async (r, id, commit) => {
+  git(r.Repo, 'remote', 'remove', 'origin');
+  const deps = { ...r.Deps, Runner: ghAt({ 'attacker/redirect': prIn('o/r', 'o/r', commit) }) };
+  await refused(() => delivered(deps, id, commit, '7'), 'DeliveryUnverified');
+  delivered(deps, id, commit, '7', 'opened by hand');
+  assert.equal(recordOf(r, id).DeliveryEvidence?.PullRequest?.Kind, 'Attested');
+}));
+
+test('A06 --show finds only the pull request whose head is the pushed repository', () => committed((r, id, commit) => {
+  hosted(r);
+  assert.equal(show({ ...r.Deps, Runner: ghAt({ 'o/r': prIn('o/r', 'stranger/r', commit) }) }, id).PullRequest, null);
+  assert.equal(show({ ...r.Deps, Runner: ghAt({ 'o/r': prIn('o/r', 'o/r', commit) }) }, id).PullRequest, '7');
+}));
+
+// ---- A06: a rewritten commit whose evidence is gone -------------------------------------------------------
+/** A verified delivery commit, then amended; `lose` removes what would show the rewrite. */
+const rewritten = (lose: (r: Rig, w: string, old: string) => void, body: (r: Rig, id: string, old: string, now: string, deps: Rig['Deps']) => void | Promise<void>) => committed(async (r, id, old, w) => {
+  const deps = { ...r.Deps, Runner: prView(null) };
+  delivered(deps, id, old, null);
+  git(w, 'commit', '-q', '--amend', '-m', 'reworded');
+  const now = git(w, 'rev-parse', 'HEAD');
+  lose(r, w, old);
+  await body(r, id, old, now, deps);
+});
+const deleteBranch = (r: Rig, w: string) => { git(w, 'checkout', '-q', '--detach'); git(r.Repo, 'update-ref', '-d', 'refs/heads/work/w1'); };
+const prune = (r: Rig, _w: string, old: string) => { git(r.Repo, 'reflog', 'expire', '--expire=now', '--all'); git(r.Repo, 'gc', '-q', '--prune=now'); assert.throws(() => git(r.Repo, 'cat-file', '-e', old)); };
+
+test('A06 with the branch deleted, the replacement needs a reason, is marked attested and keeps the earlier evidence', () => rewritten(deleteBranch, async (r, id, old, now, deps) => {
+  await refused(() => delivered(deps, id, now, null), 'DeliveryUnverified');
+  delivered(deps, id, now, null, 'squashed and the branch deleted');
+  const record = recordOf(r, id);
+  assert.equal(record.Commit, now);
+  assert.deepEqual(record.DeliveryEvidence?.Commit, { Kind: 'Attested', Reason: 'squashed and the branch deleted', Replaced: old });
+  assert.deepEqual((record as unknown as { ReplacedDeliveries: object[] }).ReplacedDeliveries, [{ Commit: old, CommitEvidence: { Kind: 'Verified' }, PullRequest: null, PullRequestEvidence: null }]);
+}));
+
+test('A06 with the earlier commit pruned, the rewritten one on the branch is verified', () => rewritten(prune, (r, id, old, now, deps) => {
+  delivered(deps, id, now, null);
+  assert.deepEqual(recordOf(r, id).DeliveryEvidence?.Commit, { Kind: 'Verified', Replaced: old });
+}));
+
+test('A06 with the earlier commit pruned, a commit that is no delivery is still refused', () => rewritten(prune, async (r, id, old, _now, deps) => {
+  await refused(() => delivered(deps, id, git(r.Repo, 'rev-parse', 'main'), null, 'because'), 'DeliveryMismatch');
+  assert.equal(recordOf(r, id).Commit, old);
+}));

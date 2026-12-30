@@ -1066,8 +1066,12 @@ the files the kit writes, this section wins.
   before it is written. The same goes for what the launcher reads back afterwards: an attempt's
   `Detail`, `ChangedFiles`, `Refused` and `ReportedModel` are redacted once, after the last text is
   added, whether it finished or was settled after a crash, and everything the command prints is
-  redacted again. Where the key an attempt used can no longer be read (`KeyStamp` no longer
-  matches its file), those texts are withheld rather than saved unredacted. Maintained by
+  redacted again. A text may quote any key used in the worktree, by this run or one it continued,
+  so each attempt records its key's identity (`KeyIdentity`) and text is kept only when every one
+  of those keys is still in a configured key file; otherwise it is withheld, in the record, the
+  attempt log, a refusal and `--reviewed` findings or `--attest` reasons alike. What an earlier
+  version wrote without an identity is withheld from what `--show` prints. The start-of-attempt
+  file and ref lists under the run folder hold names as they were, for comparison. Maintained by
   `lib/local-launch.ts` and `lib/local-run.ts`.
 - **Work gets two local attempts, a trial one.** More needs the user's word, passed as `--again`.
   An attempt counts from the moment its record is written, so one that began always counts, even
@@ -1094,9 +1098,16 @@ the files the kit writes, this section wins.
 - **A folder is replaced only when nothing can be lost with it.** Making a worktree again removes a
   folder only when it is empty, holds only the `.git` file a killed `git worktree add` had begun,
   or is a clean checkout of the same repository with no ignored files whose head a branch or tag
-  holds. A folder git cannot read, a first preparation that left changes, and a lock other than
+  holds. **A run uses only its own worktree**: a linked worktree of the run's repository (by the
+  canonical git common directory), whose git folder is registered back to this path, and, where it
+  is run in or taken over, on the run's branch. That is asked before adoption, an attempt, a
+  review, a permission, settlement and removal; a matching branch name, path or `.git` file proves
+  nothing. A folder that is someone else's (another repository, clone, pointer or worktree) is
+  refused and never removed, `--discard` included, and settlement reads and writes nothing in it.
+  A folder git cannot read, a first preparation that left changes, and a lock other than
   git's own `initializing` are refused as `NotOwner`. Clean means git was also told to overlook
-  nothing: a file marked `assume-unchanged`, or `skip-worktree` and present, is not clean. The same
+  nothing: a file marked `assume-unchanged`, or `skip-worktree` with anything at its path (a link
+  that leads nowhere included, and a path that cannot be looked at), is not clean. The same
   test guards `--remove` without `--discard` and a delivery commit's `SessionMayRun`. `--remove <run> --discard` is how they are
   thrown away. Only that worktree's git entry is ever dropped. Maintained by `lib/local-run.ts`.
 - **Nothing the local process wrote is run by the session before a reviewer has read the diff.**
@@ -1226,11 +1237,20 @@ export function startStandIn(steps: StandInStep[]): Promise<{
 //       Verified when it is on the run's branch, follows the latest attempt's StartHead and has the
 //       reviewed tree; a pull request when gh shows it is for that branch and holds the commit. One
 //       that cannot be checked, or a commit on the branch with another tree, needs --attest and is
-//       recorded Attested with the reason. A commit off the branch, or a pull request of another
-//       branch or head, is DeliveryMismatch whatever the reason. A Verified value is never
-//       replaced (DeliveryConflict), and repeating a recorded value changes nothing. The one
-//       exception is a commit a rebase or amend took off the branch: the new one replaces it, the
-//       old is kept as Replaced, and the pull request is recorded again.
+//       recorded Attested with the reason. A commit off the branch or not after StartHead, or a
+//       pull request of another repository, branch or head, is DeliveryMismatch whatever the
+//       reason. A Verified value is never replaced (DeliveryConflict), and repeating a recorded
+//       value changes nothing. The one exception is a commit that can no longer be shown to be
+//       the delivery (the branch is deleted, the commit is pruned, or a rebase or amend took it
+//       off the branch): the new one is checked as any commit, so with the branch gone it needs
+//       --attest; the old one and both evidences are kept in ReplacedDeliveries, and the pull
+//       request is recorded again.
+//       Which repository: only the repository's own remotes say, never GH_REPO or gh's
+//       configuration, and gh is always given --repo. The head must be in the repository the
+//       branch is pushed to (branch.<b>.pushRemote, remote.pushDefault, branch.<b>.remote, else
+//       origin). The pull request must be in that repository, origin's, or upstream's, which is
+//       the supported fork workflow. With no remote naming a hosted repository it cannot be
+//       verified, only attested.
 //   --show <run>                    → the engine record, with SessionMayRun, CurrentSnapshot and, for an accepted
 //       run, what the branch and the repository's pull requests already hold (Commit, PullRequest). A
 //       run holding Takes whose prepare.lock has a live holder is reported Preparing and nothing is
@@ -1294,9 +1314,10 @@ trial or a rejected run, `Pending` once accepted, `Delivered`), `Commit`, `PullR
 `Attempts`. Each attempt has `Number`, `StartedAt`, `Token` (random, put on the process's command
 line), `LauncherPid`, `LauncherStarted`, `ChildPid`, `ChildStarted`, `StartHead` (the branch's head
 when the attempt began), `StartSnapshot`, `EndSnapshot` (a hash of a format line, the attempt's `Number`, its `StartHead`, and each tracked or
-unignored path that is there, with what git would record there: content, executable bit, link target, or the head
+unignored path that is there, with what git would record there: content, executable bit, link target (a file
+is taken as a link only where `core.symlinks` is false), or the head
 and content of a repository inside; null where the worktree could not be read, never read as a
-deletion), `KeyStamp` (the key file's time and size, never its content), `EndTree` (the git tree of that content), `InputBytes`, `InputSha256` (of the combined text the engine received), `TaskSha256`, `FindingsSha256`, `Seconds`, `Outcome` (`Running` until it
+deletion), `KeyIdentity` (a salted scrypt digest of the key under a version name, never the key; null for none), `EndTree` (the git tree of that content), `InputBytes`, `InputSha256` (of the combined text the engine received), `TaskSha256`, `FindingsSha256`, `Seconds`, `Outcome` (`Running` until it
 ends), `ReportedModel`, `Turns`, `InputTokens`, `OutputTokens`, `ChangedFiles` (against its own
 `StartSnapshot`, and including each change under an ignored path as `ignored:<path>`), `Refused` (tool and input of each refused call, scrubbed) and `Detail` (scrubbed).
 The attempt is written, with the launcher's identity and token, before the process starts, and the
@@ -1340,7 +1361,7 @@ Refusals. None uses an attempt.
 | `CredentialsPresent` | The run's `config/` holds sign-in data, settings, plugins, hooks or MCP servers | Report; stop |
 | `LaneBusy` | Another attempt is running | Wait for it, then retry |
 | `PrepareBusy` | A prepare, a removal or a run record write by a live process holds `prepare.lock`, which every repository shares, or a handover cannot finish yet | Wait for it, then retry |
-| `NotOwner` | `--remove` on a `Superseded` run, or on a run whose worktree another run owns | Remove through the owning run |
+| `NotOwner` | `--remove` on a `Superseded` run or one whose worktree another run owns; or the folder at a run's worktree path is not its own worktree | Remove through the owning run; move a foreign folder away by hand |
 | `ReviewStale` | `--reviewed` names a snapshot that is not what the worktree holds now, or `--close accepted` finds it changed since the review | Read the diff as it is now and record `CurrentSnapshot` |
 | `SnapshotUnreadable` | A file or folder in the worktree cannot be read | Make it readable and run again |
 | `DeliveryUnverified` | `--delivered` cannot check the value against git or gh, or the commit's tree is not the reviewed one | Record it with `--attest` only if it is known to be the delivery |

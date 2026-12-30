@@ -13,7 +13,7 @@ import type { Claude, Proof } from './lib/local-launch.ts';
 import {
   attemptsLeft, endAttempt, gitIn, headOf, isAlive, logFile, openRun, readRun, refsOf, runFolderOf, saveRun, selfIdentity,
   ignoredFiles, settleRun, sha256, snapshotFiles, snapshotHash, systemProcesses, takeLane, token, tokenCarriers, underPrepareLock, updateLane, writeStartFiles, writeStartRefs,
-  releaseLane, wt, keyStamp, closeRun, recordDelivery, removeRun, reviewRun, showRun, engineLineOf, listRuns, sameRepository,
+  releaseLane, wt, keyIdentity, configuredKeys, presented, assertOwnWorktree, closeRun, recordDelivery, removeRun, reviewRun, showRun, engineLineOf, listRuns, sameRepository,
 } from './lib/local-run.ts';
 import type { Attempt, Outcome, ProcessApi, Request, RunRecord } from './lib/local-run.ts';
 import type { Runner } from './lib/process.ts';
@@ -69,11 +69,7 @@ export function readRequest(path: string): Request {
 
 /** The last pass over what is printed: no configured engine's key, whatever text it arrived in. */
 function withoutKeys<T>(home: string, output: T): T {
-  const keys: string[] = [];
-  for (const engine of readLocalEngines(home).Engines) {
-    if (engine.KeyFile === null) continue;
-    try { keys.push(readFileSync(join(stateDir(home), engine.KeyFile), 'utf8').trim()); } catch { /* nothing to match against */ }
-  }
+  const keys = configuredKeys(home);
   const clean = (value: unknown): unknown => typeof value === 'string' ? keys.reduce((text, key) => scrub(text, key), value)
     : Array.isArray(value) ? value.map(clean)
     : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([name, v]) => [name, clean(v)])) : value;
@@ -159,11 +155,12 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
   const input = findings === null ? taskText : `${taskText}${FINDINGS_HEADING}${findings}`;
   const inputBytes = Buffer.byteLength(input);
   for (const dir of ['home', 'config']) mkdirSync(join(folder, dir), { recursive: true });
+  assertOwnWorktree(record, deps.Runner);
   const autoCrlf = gitIn(wt(record), ['config', '--get', 'core.autocrlf'], deps.Runner);
   // 1 is not set. Anything else is git not answering, and the attempt could run without a setting the worktree has.
   if (autoCrlf.code !== 0 && autoCrlf.code !== 1) throw new Refusal('GitFailed', `git config --get core.autocrlf failed (${autoCrlf.code}) in ${wt(record)}, so the attempt does not know the worktree's line endings.`);
-  const stamp = KeyPath ? keyStamp(KeyPath) : null;
   const key = KeyPath ? readFileSync(KeyPath, 'utf8').trim() : null;
+  const identity = key ? keyIdentity(key) : null;
   const number = record.Attempts.length + 1;
   const attemptToken = token('agentkit-attempt');
   const plan = planLaunch({
@@ -194,7 +191,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
     ChildPid: null, ChildStarted: null, StartHead: startHead, StartSnapshot: snapshotHash(number, startHead, startFiles),
     EndSnapshot: null, EndTree: null, InputBytes: inputBytes, InputSha256: sha256(input), TaskSha256: sha256(taskText), FindingsSha256: findings === null ? null : sha256(findings),
     Seconds: null, Outcome: 'Running', ReportedModel: null, Turns: null, InputTokens: null, OutputTokens: null,
-    ChangedFiles: [], Refused: [], Detail: '', KeyStamp: stamp,
+    ChangedFiles: [], Refused: [], Detail: '', KeyIdentity: identity,
   };
   record.DiffReviewedAt = null; record.ReviewedSnapshot = null;
   record.ReviewedAttempt = null; record.ReviewedHead = null; record.ReviewedTree = null;
@@ -318,11 +315,11 @@ export async function close(deps: Deps, runId: string, result: 'accepted' | 'rej
 }
 export function delivered(deps: Deps, runId: string, commit: string | null, pullRequest: string | null, attest: string | null = null) {
   const record = recordDelivery(deps.Home, runId, commit, pullRequest, deps.Api, attest, deps.Runner);
-  return { State: record.Delivery, Run: record.Run, Commit: record.Commit, PullRequest: record.PullRequest, Evidence: record.DeliveryEvidence };
+  return { State: record.Delivery, Run: record.Run, Commit: record.Commit, PullRequest: record.PullRequest, Evidence: presented(deps.Home, record).DeliveryEvidence };
 }
 export function show(deps: Deps, runId: string) {
   const shown = showRun(deps.Home, runId, { Api: deps.Api, Runner: deps.Runner });
-  const r = shown.Record;
+  const r = presented(deps.Home, shown.Record);
   return {
     State: shown.State, Run: r.Run, Engine: r.Engine, Model: r.Model, Mode: r.Trial ? 'Trial' : 'Standard', Work: r.Work, Branch: r.Branch,
     Worktree: r.Worktree, Previous: r.Previous, Takes: r.Takes, AttemptsLeft: attemptsLeft(r), Attempts: r.Attempts,

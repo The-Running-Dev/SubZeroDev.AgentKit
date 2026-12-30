@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { attempt, prepare } from '../invoke-local-implementer.ts';
 import { recordOf, rig } from './local-rig.ts';
 import type { Rig } from './local-rig.ts';
 import { Refusal } from './local-launch.ts';
-import { endAttempt, saveRun, snapshotFiles, snapshotHash, treeOf, wt } from './local-run.ts';
+import { endAttempt, keyIdentity, saveRun, snapshotFiles, snapshotHash, treeOf, wt } from './local-run.ts';
 import type { Attempt, Proc, ProcessApi } from './local-run.ts';
 import { git } from './fixtures.ts';
 
@@ -22,6 +22,11 @@ export const refused = async (work: () => unknown, code: string): Promise<Refusa
   return assert.fail(`expected the refusal ${code}`);
 };
 export const branches = (r: Rig) => git(r.Repo, 'branch', '--list').split('\n').filter(Boolean).length;
+/** What the launcher records about the key an attempt used. */
+function keyOfRig(r: Rig): Partial<Attempt> {
+  const path = join(r.Home, '.agent-kit-state', 'x.key');
+  return existsSync(path) ? { KeyIdentity: keyIdentity(readFileSync(path, 'utf8').trim()) } : {};
+}
 /** Puts an attempt on the run's record as the launcher would have left it, ending on what the worktree holds now. */
 export function fake(r: Rig, id: string, over: Partial<Attempt> = {}): Attempt {
   const record = recordOf(r, id), w = wt(record), n = record.Attempts.length + 1, head = git(w, 'rev-parse', 'HEAD');
@@ -29,7 +34,7 @@ export function fake(r: Rig, id: string, over: Partial<Attempt> = {}): Attempt {
     Number: n, StartedAt: new Date(1_800_000_000_000 + n * 1000).toISOString(), Token: `tok${n}`, LauncherPid: 4_000_000, LauncherStarted: 'long ago',
     ChildPid: null, ChildStarted: null, StartHead: head, StartSnapshot: 's', EndSnapshot: snapshotHash(n, head, snapshotFiles(w)), EndTree: treeOf(w),
     InputBytes: 1, InputSha256: 'i', TaskSha256: 't', FindingsSha256: null, Seconds: 1, Outcome: 'Finished', ReportedModel: null, Turns: null, InputTokens: null,
-    OutputTokens: null, ChangedFiles: [], Refused: [], Detail: '', ...over,
+    OutputTokens: null, ChangedFiles: [], Refused: [], Detail: '', ...keyOfRig(r), ...over,
   };
   record.Attempts.push(entry); saveRun(r.Home, record);
   return entry;

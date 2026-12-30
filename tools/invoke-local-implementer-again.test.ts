@@ -19,9 +19,14 @@ const recordFiles = (r: Rig) => filesUnder(runsOf(r)).filter(f => f.endsWith('ru
 const write = (p: { Worktree: string }, file: string, content = 'x\n') => ({ Tool: 'Write', Input: { file_path: join(p.Worktree, file), content } });
 const worktrees = (r: Rig) => git(r.Repo, 'worktree', 'list', '--porcelain').split('\n').filter(l => l.startsWith('worktree ')).length;
 const bytesOf = (r: Rig, id: string) => readFileSync(join(runsOf(r), id, 'run.json'), 'utf8');
-const ghRunner = (prs: { number: number; headRefOid: string }[]): Runner => (command, args, options) =>
-  command !== 'gh' ? run(command, args, options)
-    : { code: 0, found: true, stderr: '', stdout: JSON.stringify(args[1] === 'view' ? { headRefName: 'work/w1', ...prs.find(pr => String(pr.number) === args[2]) } : prs) };
+/** `inner`, with `origin` reading as a hosted repository, so a local path, or none, can stand for it. */
+const hostedAt = (inner: Runner): Runner => (command, args, options) => command === 'git' && args.includes('get-url') && args.at(-1) === 'origin'
+  ? { code: 0, found: true, stderr: '', stdout: 'https://github.com/o/r.git\n' } : inner(command, args, options);
+const ghRunner = (prs: { number: number; headRefOid: string }[]): Runner => hostedAt((command, args, options) => {
+  if (command !== 'gh') return run(command, args, options);
+  const shown = prs.map(pr => ({ ...pr, headRefName: 'work/w1', url: `https://github.com/o/r/pull/${pr.number}`, headRepository: { name: 'r' }, headRepositoryOwner: { login: 'o' } }));
+  return { code: 0, found: true, stderr: '', stdout: JSON.stringify(args[1] === 'view' ? shown.find(pr => String(pr.number) === args[2]) ?? {} : shown) };
+});
 /** As a run accepted before reviews recorded a tree, whose end tree git failed to record. */
 const forgetReviewedTree = (r: Rig, id: string) => { const record = recordOf(r, id); record.ReviewedTree = null; saveRun(r.Home, record); };
 /** A run with both of its attempts used, an edit in its worktree. */
@@ -857,14 +862,14 @@ test('--show refuses GhFailed when gh cannot list the pull requests, rather than
       { code: 0, found: true, stdout: '[{}]', stderr: '' },
     ];
     for (const answer of answers) {
-      const runner: Runner = (command, args, options) => command === 'gh' ? answer : run(command, args, options);
+      const runner = hostedAt((command, args, options) => command === 'gh' ? answer : run(command, args, options));
       const { message } = await refused(() => show({ ...r.Deps, Runner: runner }, p.Run), 'GhFailed');
       assert.ok(message.includes(commit) && message.includes('--delivered ' + p.Run + ' --pull-request'), message);
       assert.doesNotMatch(message, /FAKETOKEN123/);
     }
     // GH_REPO lets gh list for a repository with no remote, so there a failure is not an answer either.
     git(r.Repo, 'remote', 'remove', 'origin');
-    const down: Runner = (command, args, options) => command === 'gh' ? answers[0] : run(command, args, options);
+    const down = hostedAt((command, args, options) => command === 'gh' ? answers[0] : run(command, args, options));
     const named = process.env.GH_REPO;
     try {
       delete process.env.GH_REPO;
