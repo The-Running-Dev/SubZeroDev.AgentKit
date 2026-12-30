@@ -1058,6 +1058,23 @@ it('AK-A09: a code block holds commands whatever introduces it', base => {
   });
 });
 
+it('AK-A09: a command is named in any case inside code, and stays English in prose', base => {
+  const block = (body: string, tag = '') => `## Setup\n\n\`\`\`${tag}\n${body}\n\`\`\``;
+  [
+    block('Go get approval'), '## Setup\n\n    Go get approval', block('cd tool && Go get approval'), block('make; GO GET approval'),
+    block('sudo Go Get the'), block('Go get approval', 'powershell'), block('go get approval'), block('Go\nget approval'),
+  ].forEach((body, i) => {
+    const result = report(base, needs(body), `c${i}`);
+    assert.ok(codes(result, 'Blocking').includes('RequiredDependency'), JSON.stringify(body));
+  });
+  ['## Setup\n\nGo get approval', '## Setup\n\nGo get approval.', '## Setup\n\n```text\nPlease Go get approval.\n```'].forEach((body, i) => {
+    const result = report(base, needs(body), `d${i}`);
+    assert.ok(!codes(result).includes('InstallDependency') && !codes(result).includes('RequiredDependency'), JSON.stringify(body));
+  });
+  const shown = report(base, needs('## Setup\n\nFor example:\n\n```\nGo get approval\n```'), 'e');
+  assert.equal(shown.findings.find(f => f.code === 'InstallDependency')?.disposition, 'illustration');
+});
+
 it('AK-A09: prose in or near a code block stays prose, and an illustration stays one', base => {
   [
     'You must go get approval.', '## Setup\n\n```text\nYou must go get approval.\n```', '## Setup\n\n    You must go get approval.',

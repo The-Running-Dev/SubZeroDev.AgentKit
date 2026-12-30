@@ -1460,7 +1460,8 @@ It is a command, whatever follows, in any of these:
 
 - a fence tagged as a shell's, also quoted, listed or inside another fence;
 - command position in any other fenced or indented code block, whatever introduces it: opening a
-  line, or after a shell separator, with `sudo`, `env` or an assignment allowed before it;
+  line, or after a shell separator, with `sudo`, `env` or an assignment allowed before it, in any letter
+  case, since Windows runs `Go` as `go`;
 - a code block or wrapped line that follows a line ending "run:", "execute this shell command:" or
   the like, or text straight after such a "run" or "execute" or a shell's `-c` or `-Command`, or `cmd /c`;
 - a line opening on a `$` or `PS>` prompt.

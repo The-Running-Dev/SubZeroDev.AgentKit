@@ -171,7 +171,7 @@ const SHELL_TAG = /^(?:\{[ \t]*)?\.?(?:shellscript|ksh|terminal|sh|bash|zsh|fish
 // A backtick fence's info holds no backtick; a tilde fence's may.
 const FENCE = /^(`{3,}(?!`)(?=[^`]*$)|~{3,}(?!~))(.*)$/;
 // Command syntax on a line of a code block: "go get" opening it, or after a shell separator, with what may precede a command.
-const COMMAND_GO = /(?:^|&&|\|\||[;|&({]|\b(?:then|do|else)\b)[ \t]*(?:(?:(?:sudo|env|time|nohup|exec)(?:[ \t]+-[^\s;|&]+)*|[A-Za-z_]\w*=[^\s;|&]*)[ \t]+)*(?=go(?:[ \t]+get|[ \t]*$))/g;
+const COMMAND_GO = /(?:^|&&|\|\||[;|&({]|\b(?:then|do|else)\b)[ \t]*(?:(?:(?:sudo|env|time|nohup|exec)(?:[ \t]+-[^\s;|&]+)*|[A-Za-z_]\w*=[^\s;|&]*)[ \t]+)*(?=[Gg][Oo](?:[ \t]+[Gg][Ee][Tt]|[ \t]*$))/g;
 // Quote and list markers come in any order before a fence or a prompt.
 const MARKERS = /^\ufeff?(?:[ \t]*(?:>|(?:[-*+]|\d{1,9}[.)])[ \t]))*[ \t]*/;
 const QUOTES = /^\ufeff?(?:(?:[ \t]*>)+[ \t]?)?/;
