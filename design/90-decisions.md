@@ -931,3 +931,16 @@ once S31 and S32 implemented [#277](../../issues/277) and absorbed its decision 
 records go unchecked until it declares a glob, and `tools/Test-DesignState.Tests.ps1`'s S32.6
 asserted the skip. The 2026-09-13 entry below decided the code changes to match the contract; it
 was filed as [#291](../../issues/291) and is implemented, inverting S32.6's record half.
+
+### 2026-12-30 — A chat bundle is built from the committed tree and confirmed by its content digest
+Context: audit finding AK-A08. The builder named `HEAD` and copied live files, so two different bundles
+could carry one version and commit, and a synced copy of the older one confirmed the newer.
+Chosen: **build from `HEAD`'s blobs, refuse uncommitted or untracked inputs, and stamp the full commit
+and a content digest.** A synced copy settles a pending build only when both match. `--preview` builds
+from the working tree under wording the status reader ignores. A status read reports not current when
+the inputs are dirty or git cannot say. `package.json` is an input, counted only when its version
+changes. A record from before carries no digest: it stays valid as published, and its pending build
+needs `--uploaded`.
+Rejected: **refusing dirty inputs but still copying live files** — a file can change between the check
+and the copy. **Matching on the commit alone** — it does not name the bytes.
+Reversibility: cheap. One builder, one reader and two optional record fields.

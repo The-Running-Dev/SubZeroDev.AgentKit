@@ -14,7 +14,7 @@ import { isMain, main, writeJson } from './lib/runtime.ts';
 // last step is yours: this builds the bundle from the installed kit, puts the path of
 // agentkit-chat.skill on the clipboard, opens the plugin page in your default browser and says what
 // to click. It then watches ~/.claude/skills/synced/, where claude.ai syncs the skill back, and
-// records the upload itself once a copy carrying this build's commit appears. When none appears in
+// records the upload itself once a copy carrying this build's commit and content digest appears. When none appears in
 // time the build stays pending: any later status read or publish run settles it once the copy
 // arrives, and --uploaded records it by hand.
 // It records only uploads it has evidence of, so the skill reader can say when claude.ai falls behind
@@ -85,7 +85,7 @@ export async function publishChatBundle(input: PublishInput): Promise<PublishRes
   settlePending(input.home, now().toISOString());
   // The output folder belongs to this tool, so the previous build in it is always replaced.
   const bundle = buildChatBundle({ kitRoot: input.kitRoot, outDir: join(input.home, '.agent-kit-state', 'chat-bundle'), force: true, runner });
-  const built = { Tag: bundle.Tag, Sha: bundle.Sha, SkillArchive: bundle.SkillArchive, BuiltAt: now().toISOString() };
+  const built = { Tag: bundle.Tag, Sha: bundle.Sha, Digest: bundle.Digest, SkillArchive: bundle.SkillArchive, BuiltAt: now().toISOString() };
   // Pending until claude.ai's copy of it is seen or you record it, so a run stopped meanwhile leaves it pending.
   recordBuild(input.home, built, url);
   const copied = copyToClipboard(bundle.SkillArchive, runner, platform);
