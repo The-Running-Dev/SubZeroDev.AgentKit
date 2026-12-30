@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { stableTags } from './get-agentkit-skill.ts';
 import { versionTag } from './publish-release.ts';
 import { removePath, renamePath } from './lib/held-files.ts';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { crc32, deflateRawSync } from 'node:zlib';
 import { resolveKitRoot } from './lib/kit-root.ts';
 import { parseOptions, requiredOption } from './lib/options.ts';
@@ -22,7 +22,7 @@ export const options = {
   force: { type: 'boolean' },
   preview: { type: 'boolean' },
 } as const;
-export interface BundleInput { kitRoot: string; outDir: string; force?: boolean; preview?: boolean; runner?: Runner }
+export interface BundleInput { kitRoot: string; outDir: string; force?: boolean; preview?: boolean; runner?: Runner; rename?: (from: string, to: string) => void }
 export interface BundleResult {
   Tag: string; Sha: string; Digest: string; Commands: string[]; Plugin: string; Skill: string;
   SkillArchive: string; PluginArchive: string; DescriptionLength: number;
@@ -112,13 +112,40 @@ function exportCommitted(kitRoot: string, sha: string, into: string, runner: Run
 
 // The identity of what is uploaded: every skill file's path and bytes, the index taken before the
 // digest is written into it.
-function contentDigest(skill: string): string {
+export function contentDigest(entries: { name: string; data: Buffer }[]): string {
   const hash = createHash('sha256');
-  for (const name of files(skill)) {
-    const data = readFileSync(join(skill, name));
+  for (const { name, data } of [...entries].sort((a, b) => a.name < b.name ? -1 : 1)) {
     hash.update(JSON.stringify([name, data.length])).update(data);
   }
   return hash.digest('hex');
+}
+
+// A preview never goes where a publication bundle is, or where publishing builds one.
+function holdsPublication(out: string): boolean {
+  if (basename(out) === 'chat-bundle' && basename(dirname(out)) === '.agent-kit-state') return true;
+  const index = join(out, CHAT_NAME, 'skills', CHAT_NAME, 'SKILL.md');
+  return existsSync(index) && readFileSync(index, 'utf8').includes('Built from `');
+}
+
+// Moves the old outputs aside and the new ones in. Any failure puts the old ones back; a process
+// killed part way leaves them whole in the .chat-bundle-old- folder.
+function replaceOutputs(staging: string, out: string, present: string[], rename: (from: string, to: string) => void): void {
+  const backup = mkdtempSync(join(out, '.chat-bundle-old-'));
+  const moved: string[] = [], placed: string[] = [];
+  try {
+    for (const name of present) { rename(join(out, name), join(backup, name)); moved.push(name); }
+    for (const name of OUTPUTS) { rename(join(staging, name), join(out, name)); placed.push(name); }
+  } catch (error) {
+    try {
+      for (const name of placed) removePath(join(out, name), { Recursive: true, Force: true });
+      for (const name of moved) renamePath(join(backup, name), join(out, name));
+    } catch (restore) {
+      throw new Error(`Replacing the bundle failed (${(error as Error).message}), and the previous one could not be put back: it is in ${backup}. ${(restore as Error).message}`);
+    }
+    removePath(backup, { Recursive: true, Force: true });
+    throw error;
+  }
+  removePath(backup, { Recursive: true, Force: true });
 }
 
 function skillIndex(origin: string, rows: string[]): string {
@@ -221,6 +248,9 @@ export function buildChatBundle(input: BundleInput): BundleResult {
   if (!existsSync(join(kit, 'skills')) || !existsSync(join(kit, 'AGENTS.shared.md'))) {
     throw new Error(`${kit} is not an AgentKit checkout: it has no skills/ or AGENTS.shared.md.`);
   }
+  if (input.preview && holdsPublication(out)) {
+    throw new Error(`${out} is where a publication bundle is kept; build a preview into another folder. Nothing was written.`);
+  }
   const present = [...OUTPUTS, ...LEGACY_OUTPUTS].filter(name => existsSync(join(out, name)));
   if (present.length && !input.force) {
     throw new Error(`${out} already holds ${present.join(', ')}. Pass --force to replace them; nothing was written.`);
@@ -238,8 +268,7 @@ export function buildChatBundle(input: BundleInput): BundleResult {
     if (!input.preview) exportCommitted(kit, sha, source, runner);
     const built = assemble(source, staging, kit, { tag, sha, short, preview: input.preview === true }, runner);
     // --force removes only what this tool writes, never anything else in the output directory.
-    for (const name of present) removePath(join(out, name), { Recursive: true, Force: true });
-    for (const name of OUTPUTS) renamePath(join(staging, name), join(out, name));
+    replaceOutputs(staging, out, present, input.rename ?? renamePath);
     const plugin = join(out, CHAT_NAME);
     return {
       Tag: tag, Sha: sha, Digest: built.digest, Commands: built.commands, Plugin: plugin, Skill: join(plugin, 'skills', CHAT_NAME),
@@ -288,7 +317,7 @@ function assemble(kit: string, out: string, checkout: string, build: { tag: stri
     ? `Preview of uncommitted sources on \`${short}\`, not for publishing`
     : `Built from \`${tag}\` (\`${sha}\`)`;
   writeFileSync(join(skill, 'SKILL.md'), skillIndex(origin, rows));
-  const digest = contentDigest(skill);
+  const digest = contentDigest(files(skill).map(name => ({ name, data: readFileSync(join(skill, name)) })));
   writeFileSync(join(skill, 'SKILL.md'), skillIndex(`${origin}, content \`sha256:${digest}\``, rows));
 
   mkdirSync(join(plugin, '.claude-plugin'), { recursive: true });

@@ -7,6 +7,7 @@ import { crc32, inflateRawSync } from 'node:zlib';
 import { DESCRIPTION, buildChatBundle, frontmatterDescription, rewriteSkillLinks, unquote, zip } from './build-chat-bundle.ts';
 import { git, put, repo, temp } from './lib/fixtures.ts';
 import { run } from './lib/process.ts';
+import { renamePath } from './lib/held-files.ts';
 import type { Runner } from './lib/process.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -239,4 +240,30 @@ test('AK-A08 refuses two reference files of one name with different contents', (
   put(root, 'skills/alpha/references/native-host.md', '# Other\n');
   git(root, 'add', 'skills'); git(root, 'commit', '-qm', 'collide');
   assert.throws(() => buildChatBundle({ kitRoot: root, outDir: temp() }), /native-host\.md/);
+});
+
+test('AK-A08 a replacement that fails part way restores the previous bundle', () => {
+  const root = kit('v1.0.0'), out = temp();
+  const first = buildChatBundle({ kitRoot: root, outDir: out });
+  const before = [archiveOf(first.SkillArchive), archiveOf(first.PluginArchive)];
+  git(root, 'tag', 'v1.0.1');
+  for (const failAt of [1, 2, 3, 4, 5, 6]) {
+    let calls = 0;
+    const rename = (from: string, to: string) => {
+      if (++calls === failAt) throw new Error('injected rename failure');
+      renamePath(from, to);
+    };
+    assert.throws(() => buildChatBundle({ kitRoot: root, outDir: out, force: true, rename }), /injected rename failure/, String(failAt));
+    assert.deepEqual([archiveOf(first.SkillArchive), archiveOf(first.PluginArchive)], before, String(failAt));
+    assert.deepEqual(readdirSync(out).sort(), ['agentkit-chat', 'agentkit-chat-plugin.zip', 'agentkit-chat.skill']);
+  }
+});
+
+test('AK-A08 a preview never writes where a publication bundle is', () => {
+  const root = kit('v1.0.0'), out = temp(), home = temp();
+  const first = buildChatBundle({ kitRoot: root, outDir: out });
+  const before = archiveOf(first.SkillArchive);
+  assert.throws(() => buildChatBundle({ kitRoot: root, outDir: out, force: true, preview: true }), /preview/);
+  assert.throws(() => buildChatBundle({ kitRoot: root, outDir: join(home, '.agent-kit-state', 'chat-bundle'), preview: true }), /preview/);
+  assert.deepEqual(archiveOf(first.SkillArchive), before);
 });

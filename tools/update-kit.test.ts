@@ -55,7 +55,7 @@ const bundleCalls = (calls: { command: string; args: string[] }[]) =>
 
 test('S59.1 runs setup.ts from the kit checkout on the branch origin/HEAD names, else main, else --branch', async () => {
   const home = temp(), installed = kit();
-  put(home, '.agent-kit-state/chat-bundle.json', JSON.stringify({ Tag: 'v2026.01.02', Sha: head(installed), UploadedAt: '2026-12-01T00:00:00.000Z' }));
+  put(home, '.agent-kit-state/chat-bundle.json', JSON.stringify({ Tag: 'v2026.01.02', Sha: head(installed), Digest: digestOf(installed), UploadedAt: '2026-12-01T00:00:00.000Z' }));
   // No origin/HEAD: main.
   const plain = fake();
   const first = input(installed, home, plain.runner);
@@ -86,7 +86,7 @@ test('S59.2 a failed setup rejects with its error text, calls no bundle function
 
 test('S59.3 unchanged bundle inputs since the recorded bundle report Current, build nothing and leave the record', async () => {
   const home = temp(), installed = kit();
-  put(home, '.agent-kit-state/chat-bundle.json', JSON.stringify({ Tag: 'v2026.01.02', Sha: head(installed), UploadedAt: '2026-12-01T00:00:00.000Z' }));
+  put(home, '.agent-kit-state/chat-bundle.json', JSON.stringify({ Tag: 'v2026.01.02', Sha: head(installed), Digest: digestOf(installed), UploadedAt: '2026-12-01T00:00:00.000Z' }));
   const before = readFileSync(join(home, '.agent-kit-state/chat-bundle.json'), 'utf8');
   const { calls, runner } = fake();
   const result = await updateKit(input(installed, home, runner));
