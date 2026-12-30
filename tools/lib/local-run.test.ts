@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Refusal } from './local-launch.ts';
@@ -239,4 +239,32 @@ test('a symref name git could not check is refused, never left out', () => {
   const failing = (cmd: string, args: string[], options?: object) =>
     args.includes('check-ref-format') ? { code: 128, stdout: '', stderr: 'fatal: unreadable', found: true } : run(cmd, args, options);
   assert.throws(() => refsOf(worktree, failing), gitFailed('check-ref-format'));
+});
+
+for (const [shape, last] of [['resolves', 'main'], ['is missing', 'nothing']]) test(`cleanup keeps a new pointer branch another checkout is on, where what it names ${shape}`, () => {
+  const { base, main, worktree, start } = repo();
+  const before = refsOf(worktree);
+  const other = join(base, 'other');
+  git(main, 'worktree', 'add', '-q', '--detach', other);
+  git(main, 'symbolic-ref', 'refs/heads/mid', `refs/heads/${last}`);
+  git(main, 'symbolic-ref', 'refs/heads/late', 'refs/heads/mid');
+  git(other, 'symbolic-ref', 'HEAD', 'refs/heads/late');
+  git(main, 'symbolic-ref', 'refs/heads/loose', 'refs/heads/main'); // no checkout is on this one
+  restoreHead({ Worktree: worktree, Branch: 'work/w1' } as RunRecord, { StartHead: start } as Attempt, before);
+  assert.equal(git(other, 'symbolic-ref', '--no-recurse', 'HEAD'), 'refs/heads/late');
+  assert.equal(git(main, 'symbolic-ref', '--no-recurse', 'refs/heads/late'), 'refs/heads/mid');
+  assert.equal(git(main, 'symbolic-ref', '--no-recurse', 'refs/heads/mid'), `refs/heads/${last}`);
+  assert.ok(!('refs/heads/loose' in refsOf(worktree)));
+});
+
+test('cleanup keeps a new pointer branch that a checkout whose folder is gone is on', () => {
+  const { base, main, worktree, start } = repo();
+  const before = refsOf(worktree);
+  const other = join(base, 'other');
+  git(main, 'worktree', 'add', '-q', '--detach', other);
+  git(main, 'symbolic-ref', 'refs/heads/late', 'refs/heads/main');
+  git(other, 'symbolic-ref', 'HEAD', 'refs/heads/late');
+  rmSync(other, { recursive: true, force: true });
+  restoreHead({ Worktree: worktree, Branch: 'work/w1' } as RunRecord, { StartHead: start } as Attempt, before);
+  assert.equal(git(main, 'symbolic-ref', '--no-recurse', 'refs/heads/late'), 'refs/heads/main');
 });

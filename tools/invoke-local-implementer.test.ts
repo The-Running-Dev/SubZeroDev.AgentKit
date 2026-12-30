@@ -457,7 +457,7 @@ test('S61.8 a run takes two attempts, a trial one; a switched-off engine takes a
   } finally { await r.Done(); }
 });
 
-for (const [call, stops] of [['for-each-ref', /for-each-ref.*could not read/s], ['rev-parse', /rev-parse HEAD failed/]] as const) test(`a failed git ${call} at the start refuses the attempt and deletes no branch or tag`, needsClaude, async () => {
+for (const [call, stops] of [['for-each-ref', /for-each-ref.*could not read/s], ['rev-parse', /rev-parse HEAD failed/], ['core.autocrlf', /core\.autocrlf failed \(128\)/]] as const) test(`a failed git ${call} at the start refuses the attempt and deletes no branch or tag`, needsClaude, async () => {
   const r = await rig([{ Text: 'Nothing to do.' }]);
   try {
     const p = prepare(r.Deps, r.Repo, 'local1', r.Request, false);

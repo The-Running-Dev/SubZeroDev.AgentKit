@@ -147,6 +147,8 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
   const inputBytes = Buffer.byteLength(input);
   for (const dir of ['home', 'config']) mkdirSync(join(folder, dir), { recursive: true });
   const autoCrlf = gitIn(wt(record), ['config', '--get', 'core.autocrlf'], deps.Runner);
+  // 1 is not set. Anything else is git not answering, and the attempt could run without a setting the worktree has.
+  if (autoCrlf.code !== 0 && autoCrlf.code !== 1) throw new Refusal('GitFailed', `git config --get core.autocrlf failed (${autoCrlf.code}) in ${wt(record)}, so the attempt does not know the worktree's line endings.`);
   const key = KeyPath ? readFileSync(KeyPath, 'utf8').trim() : null;
   const number = record.Attempts.length + 1;
   const attemptToken = token('agentkit-attempt');

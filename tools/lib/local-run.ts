@@ -299,8 +299,8 @@ function commonDirOf(worktree: string, runner: Runner): string {
 }
 const inReftable = (common: string) => existsSync(join(common, 'reftable'));
 /** What a symref names, one step along, or undefined for a ref that is not one. */
-function oneStep(worktree: string, name: string, runner: Runner): string | undefined {
-  const asked = gitIn(worktree, ['symbolic-ref', '-q', '--no-recurse', name], runner);
+function oneStep(worktree: string, name: string, runner: Runner, gitDir?: string): string | undefined {
+  const asked = gitIn(worktree, [...(gitDir ? ['--git-dir', gitDir] : []), 'symbolic-ref', '-q', '--no-recurse', name], runner);
   if (asked.code === 0) return asked.stdout.trim();
   if (asked.code === 1) return undefined;
   throw gitFailed(worktree, `git symbolic-ref -q --no-recurse ${name} failed (${asked.code}): ${noUserinfo(asked.stderr.trim())},`);
@@ -389,6 +389,27 @@ const ownedRefs = (worktree: string, runner: Runner = run): Record<string, strin
 
 const pointsElsewhere = (value: string) => value.startsWith('ref: ');
 
+/**
+ * The refs made since the start that another checkout's HEAD goes through. `git worktree list` names only the last ref
+ * of such a chain, so each HEAD is asked for the one it names, at the git folder, which answers for a checkout that is gone.
+ */
+function newUnderCheckouts(worktree: string, before: Record<string, string>, runner: Runner): Set<string> {
+  const common = commonDirOf(worktree, runner);
+  const asked = gitIn(worktree, ['rev-parse', '--git-dir'], runner);
+  if (asked.code !== 0) throw gitFailed(worktree, `git rev-parse --git-dir failed (${asked.code}): ${noUserinfo(asked.stderr.trim())},`);
+  const own = realPath(resolve(worktree, asked.stdout.trim())), linked = join(common, 'worktrees');
+  const out = new Set<string>();
+  for (const folder of [common, ...(existsSync(linked) ? readdirSync(linked).map(name => join(linked, name)) : [])]) {
+    if (!existsSync(join(folder, 'HEAD')) || realPath(folder) === own) continue;
+    let name = oneStep(worktree, 'HEAD', runner, folder);
+    for (let hop = 0; hop < 5 && name !== undefined && !(name in before); hop++) {
+      out.add(name);
+      name = oneStep(worktree, name, runner);
+    }
+  }
+  return out;
+}
+
 /** The commit a ref's value comes to in these refs, pointers followed; a missing target or a loop holds nothing. */
 function follow(refs: Record<string, string>, value: string | undefined): string | undefined {
   for (let hop = 0; hop < 5 && value !== undefined && pointsElsewhere(value); hop++) value = refs[value.slice(5)];
@@ -412,6 +433,8 @@ function restoreRefs(w: string, refsBefore: Record<string, string>, owned: Recor
   // Seen before the writes below can mend one through another ref: git then lists that checkout on the other.
   const stuck = new Set<string>();
   otherCheckouts(w, runner, stuck);
+  const made = Object.keys(owned).filter(name => !(name in refsBefore));
+  const held = made.length ? newUnderCheckouts(w, refsBefore, runner) : new Set<string>(); // a checkout's, as any branch it is on is
   const git = (what: string, args: string[]) => {
     changed = true;
     const done = gitIn(w, args, runner);
@@ -420,7 +443,7 @@ function restoreRefs(w: string, refsBefore: Record<string, string>, owned: Recor
   };
   // --no-deref, and symbolic-ref for a pointer: a ref pointed at another must not have that other written over or deleted.
   const write = (name: string, value: string) => git(`${name} was not put back (it held ${noUserinfo(value)})`, pointsElsewhere(value) ? ['symbolic-ref', name, value.slice(5)] : ['update-ref', '--no-deref', name, value]);
-  for (const name of Object.keys(owned)) if (!(name in refsBefore)) git(`${name} was not removed`, ['update-ref', '--no-deref', '-d', name]);
+  for (const name of made) if (!held.has(name)) git(`${name} was not removed`, ['update-ref', '--no-deref', '-d', name]);
   for (const [name, value] of Object.entries(owned)) {
     const before = refsBefore[name];
     if (before === undefined || before === value || name === runBranch) continue;
