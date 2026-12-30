@@ -2,7 +2,8 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CHAT_NAME, buildChatBundle } from './build-chat-bundle.ts';
-import { chatBundleStatus, confirmPending, readRecord, recordBuild, settlePending, settledPending } from './lib/chat-bundle-state.ts';
+import { chatBundleStatus, confirmPending, fileSha256, readRecord, recordBuild, sameBuild, settlePending, storedRecord, withRecordLock } from './lib/chat-bundle-state.ts';
+import type { Proof } from './lib/chat-bundle-state.ts';
 import { resolveKitRoot } from './lib/kit-root.ts';
 import { integerOption, parseOptions } from './lib/options.ts';
 import { run } from './lib/process.ts';
@@ -14,7 +15,7 @@ import { isMain, main, writeJson } from './lib/runtime.ts';
 // last step is yours: this builds the bundle from the installed kit, puts the path of
 // agentkit-chat.skill on the clipboard, opens the plugin page in your default browser and says what
 // to click. It then watches ~/.claude/skills/synced/, where claude.ai syncs the skill back, and
-// records the upload itself once a copy carrying this build's commit appears. When none appears in
+// records the upload itself once a copy carrying this build's commit and content digest appears. When none appears in
 // time the build stays pending: any later status read or publish run settles it once the copy
 // arrives, and --uploaded records it by hand.
 // It records only uploads it has evidence of, so the skill reader can say when claude.ai falls behind
@@ -40,10 +41,12 @@ export interface PublishInput {
   runner?: Runner; platform?: NodeJS.Platform; now?: () => Date; sleep?: (ms: number) => Promise<void>;
   // Where the hand-over steps go as soon as they are known, before the watch starts.
   log?: (line: string) => void;
+  // How long to wait for another publish run to finish building.
+  lockWaitMs?: number;
 }
 export interface PublishResult {
-  Tag: string; Sha: string; SkillArchive: string; Url: string;
-  Status: 'Confirmed' | 'HandedOver'; Copied: boolean; Opened: boolean; Next: string;
+  Tag: string; Sha: string; Digest: string; SkillArchive: string; Url: string;
+  Status: 'Confirmed' | 'HandedOver' | 'Superseded'; Copied: boolean; Opened: boolean; Next: string;
 }
 
 export function copyToClipboard(text: string, runner: Runner = run, platform = process.platform): boolean {
@@ -80,14 +83,20 @@ export async function publishChatBundle(input: PublishInput): Promise<PublishRes
   const remembered = typeof previous.Url === 'string' && previous.Url !== LEGACY_URL ? previous.Url : undefined;
   const url = input.url ?? remembered ?? DEFAULT_URL;
   if (!/^https:\/\/claude\.ai\//.test(url)) throw new Error(`--url must be a https://claude.ai/ page; got ${url}. Nothing was built.`);
-  // A pending build claude.ai has already synced back is recorded as published before the new build
-  // replaces it, whatever then happens to the new one.
-  settlePending(input.home, now().toISOString());
-  // The output folder belongs to this tool, so the previous build in it is always replaced.
-  const bundle = buildChatBundle({ kitRoot: input.kitRoot, outDir: join(input.home, '.agent-kit-state', 'chat-bundle'), force: true, runner });
-  const built = { Tag: bundle.Tag, Sha: bundle.Sha, SkillArchive: bundle.SkillArchive, BuiltAt: now().toISOString() };
-  // Pending until claude.ai's copy of it is seen or you record it, so a run stopped meanwhile leaves it pending.
-  recordBuild(input.home, built, url);
+  // One publish run at a time settles, builds and records, so the pending record names the build in
+  // the folder.
+  const { bundle, built } = withRecordLock(input.home, () => {
+    storedRecord(input.home);
+    // A pending build claude.ai has already synced back is recorded as published before the new build
+    // replaces it, whatever then happens to the new one.
+    settlePending(input.home, now().toISOString());
+    // The output folder belongs to this tool, so the previous build in it is always replaced.
+    const bundle = buildChatBundle({ kitRoot: input.kitRoot, outDir: join(input.home, '.agent-kit-state', 'chat-bundle'), force: true, runner });
+    const built = { Tag: bundle.Tag, Sha: bundle.Sha, Digest: bundle.Digest, SkillArchive: bundle.SkillArchive, ArchiveSha256: fileSha256(bundle.SkillArchive), BuiltAt: now().toISOString() };
+    // Pending until claude.ai's copy of it is seen or you record it, so a run stopped meanwhile leaves it pending.
+    recordBuild(input.home, built, url);
+    return { bundle, built };
+  }, input.lockWaitMs);
   const copied = copyToClipboard(bundle.SkillArchive, runner, platform);
   const opened = input.open === false ? false : openUrl(url, runner, platform);
   const steps = [
@@ -96,15 +105,25 @@ export async function publishChatBundle(input: PublishInput): Promise<PublishRes
     copied ? 'The path is on the clipboard.' : `Copying to the clipboard failed, so copy the path yourself: ${bundle.SkillArchive}`,
   ].join(' ');
   log(wait > 0 ? `${steps} AgentKit watches for claude.ai's synced copy for up to ${minutes(wait)} and records the upload when it appears.` : steps);
-  const result = { Tag: bundle.Tag, Sha: bundle.Sha, SkillArchive: bundle.SkillArchive, Url: url, Copied: copied, Opened: opened };
+  const result = { Tag: bundle.Tag, Sha: bundle.Sha, Digest: bundle.Digest, SkillArchive: bundle.SkillArchive, Url: url, Copied: copied, Opened: opened };
   const deadline = now().getTime() + wait * 1000;
+  const confirmed = (proof: Proof | undefined, polls: number): PublishResult => {
+    // Seen before the first sleep, the copy was there before the hand-over: claude.ai already had
+    // these contents, and nothing was uploaded in this run (#583).
+    const before = polls === 0 ? ` It already did before this run, so no upload was needed.` : '';
+    const unverified = proof === 'marker' ? ' Its synced copy holds only the index, so the contents are not verified.' : '';
+    return { ...result, Status: 'Confirmed', Next: `Nothing — claude.ai now has AgentKit ${bundle.Tag}.${before}${unverified}` };
+  };
   for (let polls = 0; wait > 0; polls++) {
-    // Only this build's own copy confirms it: another commit's copy is evidence of nothing here.
-    if (settledPending(input.home)?.Sha === bundle.Sha && settlePending(input.home, now().toISOString())) {
-      // Seen before the first sleep, the copy was there before the hand-over: claude.ai already had
-      // this commit, and nothing was uploaded in this run (#583).
-      const before = polls === 0 ? ` It already did before this run, so no upload was needed.` : '';
-      return { ...result, Status: 'Confirmed', Next: `Nothing — claude.ai now has AgentKit ${bundle.Tag}.${before}` };
+    const record = readRecord(input.home);
+    // Only this exact build confirms this run: its commit and its content digest.
+    if (record.Pending && sameBuild(record.Pending, built)) {
+      const settled = settlePending(input.home, now().toISOString(), built);
+      if (settled) return confirmed(settled.Proof, polls);
+    } else if (record.Sha && sameBuild({ Sha: record.Sha, Digest: record.Digest }, built)) {
+      return confirmed(record.Proof, polls);
+    } else if (record.Pending || record.Sha) {
+      return { ...result, Status: 'Superseded', Next: `Nothing for this run — another publish run replaced it before its upload was confirmed, and the archive now holds that run's build. Follow that run's steps.` };
     }
     const left = deadline - now().getTime();
     if (left <= 0) break;

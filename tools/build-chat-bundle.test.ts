@@ -6,6 +6,9 @@ import { fileURLToPath } from 'node:url';
 import { crc32, inflateRawSync } from 'node:zlib';
 import { DESCRIPTION, buildChatBundle, frontmatterDescription, rewriteSkillLinks, unquote, zip } from './build-chat-bundle.ts';
 import { git, put, repo, temp } from './lib/fixtures.ts';
+import { run } from './lib/process.ts';
+import { renamePath } from './lib/held-files.ts';
+import type { Runner } from './lib/process.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -123,12 +126,12 @@ test('a commit with several release tags is named by the highest version', () =>
 
 test('an untagged kit names its commit and gets a prerelease plugin version', () => {
   const result = buildChatBundle({ kitRoot: kit(), outDir: temp() });
-  assert.equal(result.Tag, result.Sha);
-  assert.equal(JSON.parse(readFileSync(join(result.Plugin, '.claude-plugin', 'plugin.json'), 'utf8')).version, `0.0.0-dev.${result.Sha}`);
-  const root = kit(); writeFileSync(join(root, 'package.json'), '{"version":"1.2.3"}');
+  assert.ok(result.Sha.startsWith(result.Tag));
+  assert.equal(JSON.parse(readFileSync(join(result.Plugin, '.claude-plugin', 'plugin.json'), 'utf8')).version, `0.0.0-dev.${result.Tag}`);
+  const root = kit(); put(root, 'package.json', '{"version":"1.2.3"}'); git(root, 'add', 'package.json'); git(root, 'commit', '-qm', 'version');
   const version = () => {
     const built = buildChatBundle({ kitRoot: root, outDir: temp() });
-    return [JSON.parse(readFileSync(join(built.Plugin, '.claude-plugin', 'plugin.json'), 'utf8')).version, built.Sha];
+    return [JSON.parse(readFileSync(join(built.Plugin, '.claude-plugin', 'plugin.json'), 'utf8')).version, git(root, 'rev-parse', '--short', 'HEAD').trim()];
   };
   // Not tagged yet: a build below 1.2.3, so it never sorts above the release still to come.
   const [before, sha] = version();
@@ -165,10 +168,102 @@ test('refuses a folder that is not a kit checkout', () => {
 });
 
 test('bundles every command in this checkout with no broken links', () => {
-  const result = buildChatBundle({ kitRoot: repoRoot, outDir: temp() });
+  const result = buildChatBundle({ kitRoot: repoRoot, outDir: temp(), preview: true });
   const skills = readdirSync(join(repoRoot, 'skills')).filter(name => existsSync(join(repoRoot, 'skills', name, 'SKILL.md'))).sort();
   assert.deepEqual(result.Commands, skills);
   assert.deepEqual(brokenLinks(result.Plugin), []);
   const archive = unzip(readFileSync(result.SkillArchive));
   for (const name of skills) assert.ok(archive.has(`agentkit-chat/commands/${name}.md`), name);
+});
+
+const archiveOf = (path: string) => readFileSync(path);
+
+test('AK-A08 refuses a dirty tracked input or an untracked one, and leaves the previous bundle', () => {
+  const root = kit('v1.0.0'), out = temp();
+  const first = buildChatBundle({ kitRoot: root, outDir: out });
+  const before = archiveOf(first.SkillArchive);
+  put(root, 'AGENTS.shared.md', '# Agent contract, edited\n');
+  assert.throws(() => buildChatBundle({ kitRoot: root, outDir: out, force: true }), /uncommitted or untracked.*AGENTS\.shared\.md/s);
+  git(root, 'checkout', '--', 'AGENTS.shared.md');
+  put(root, 'templates/design/99-new.md', 'new\n');
+  assert.throws(() => buildChatBundle({ kitRoot: root, outDir: out, force: true }), /templates\/design\/99-new\.md/);
+  assert.deepEqual(archiveOf(first.SkillArchive), before);
+});
+
+test('AK-A08 a preview of uncommitted sources carries no publication marker', () => {
+  const root = kit('v1.0.0');
+  const clean = buildChatBundle({ kitRoot: root, outDir: temp() });
+  put(root, 'AGENTS.shared.md', '# Agent contract, edited\n');
+  const preview = buildChatBundle({ kitRoot: root, outDir: temp(), preview: true });
+  const index = readFileSync(join(preview.Skill, 'SKILL.md'), 'utf8');
+  assert.doesNotMatch(index, /(Built|Installed) from `/);
+  assert.match(index, /Preview of uncommitted sources/);
+  assert.notEqual(preview.Digest, clean.Digest);
+});
+
+test('AK-A08 names the full commit and a content digest that is stable for unchanged input', () => {
+  const root = kit('v1.0.0');
+  const one = buildChatBundle({ kitRoot: root, outDir: temp() }), two = buildChatBundle({ kitRoot: root, outDir: temp() });
+  assert.equal(one.Sha, git(root, 'rev-parse', 'HEAD').trim());
+  assert.match(one.Digest, /^[0-9a-f]{64}$/);
+  assert.equal(two.Digest, one.Digest);
+  assert.deepEqual(archiveOf(two.SkillArchive), archiveOf(one.SkillArchive));
+  assert.ok(readFileSync(join(one.Skill, 'SKILL.md'), 'utf8').includes(`Built from \`v1.0.0\` (\`${one.Sha}\`), content \`sha256:${one.Digest}\``));
+});
+
+test('AK-A08 bundles the committed bytes, not what the working tree holds', () => {
+  const root = kit('v1.0.0');
+  git(root, 'update-index', '--assume-unchanged', 'AGENTS.shared.md');
+  put(root, 'AGENTS.shared.md', '# hidden edit\n');
+  const result = buildChatBundle({ kitRoot: root, outDir: temp() });
+  assert.equal(readFileSync(join(result.Skill, 'reference', 'AGENTS.shared.md'), 'utf8'), '# Agent contract\n');
+});
+
+test('AK-A08 a failed git check or a failed build keeps the previous bundle', () => {
+  const root = kit('v1.0.0'), out = temp();
+  const first = buildChatBundle({ kitRoot: root, outDir: out });
+  const before = archiveOf(first.SkillArchive);
+  for (const failing of ['status', 'ls-tree', 'cat-file']) {
+    const runner: Runner = (command, args, options) => args.includes(failing)
+      ? { code: 128, stdout: '', stderr: 'injected', found: true } : run(command, args, options);
+    assert.throws(() => buildChatBundle({ kitRoot: root, outDir: out, force: true, runner }), /injected/, failing);
+  }
+  put(root, 'skills/beta/SKILL.md', '---\nname: beta\n---\n');
+  git(root, 'commit', '-qam', 'broken');
+  assert.throws(() => buildChatBundle({ kitRoot: root, outDir: out, force: true }), /No single-line description/);
+  assert.deepEqual(archiveOf(first.SkillArchive), before);
+  assert.deepEqual(readdirSync(out).sort(), ['agentkit-chat', 'agentkit-chat-plugin.zip', 'agentkit-chat.skill']);
+});
+
+test('AK-A08 refuses two reference files of one name with different contents', () => {
+  const root = kit('v1.0.0');
+  put(root, 'skills/alpha/references/native-host.md', '# Other\n');
+  git(root, 'add', 'skills'); git(root, 'commit', '-qm', 'collide');
+  assert.throws(() => buildChatBundle({ kitRoot: root, outDir: temp() }), /native-host\.md/);
+});
+
+test('AK-A08 a replacement that fails part way restores the previous bundle', () => {
+  const root = kit('v1.0.0'), out = temp();
+  const first = buildChatBundle({ kitRoot: root, outDir: out });
+  const before = [archiveOf(first.SkillArchive), archiveOf(first.PluginArchive)];
+  git(root, 'tag', 'v1.0.1');
+  for (const failAt of [1, 2, 3, 4, 5, 6]) {
+    let calls = 0;
+    const rename = (from: string, to: string) => {
+      if (++calls === failAt) throw new Error('injected rename failure');
+      renamePath(from, to);
+    };
+    assert.throws(() => buildChatBundle({ kitRoot: root, outDir: out, force: true, rename }), /injected rename failure/, String(failAt));
+    assert.deepEqual([archiveOf(first.SkillArchive), archiveOf(first.PluginArchive)], before, String(failAt));
+    assert.deepEqual(readdirSync(out).sort(), ['agentkit-chat', 'agentkit-chat-plugin.zip', 'agentkit-chat.skill']);
+  }
+});
+
+test('AK-A08 a preview never writes where a publication bundle is', () => {
+  const root = kit('v1.0.0'), out = temp(), home = temp();
+  const first = buildChatBundle({ kitRoot: root, outDir: out });
+  const before = archiveOf(first.SkillArchive);
+  assert.throws(() => buildChatBundle({ kitRoot: root, outDir: out, force: true, preview: true }), /preview/);
+  assert.throws(() => buildChatBundle({ kitRoot: root, outDir: join(home, '.agent-kit-state', 'chat-bundle'), preview: true }), /preview/);
+  assert.deepEqual(archiveOf(first.SkillArchive), before);
 });

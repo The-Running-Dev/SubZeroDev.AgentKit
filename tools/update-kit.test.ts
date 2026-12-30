@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SOURCE } from './build-chat-bundle.ts';
+import { SOURCE, buildChatBundle } from './build-chat-bundle.ts';
 import { readRecord, recordBuild } from './lib/chat-bundle-state.ts';
 import { run } from './lib/process.ts';
 import type { ProcessOptions, ProcessResult, Runner } from './lib/process.ts';
@@ -28,6 +28,8 @@ function kit() {
   return root;
 }
 const head = (root: string) => git(root, 'rev-parse', '--short', 'HEAD').trim();
+const fullHead = (root: string) => git(root, 'rev-parse', 'HEAD').trim();
+const digestOf = (root: string) => buildChatBundle({ kitRoot: root, outDir: temp() }).Digest;
 
 // Runs git for real unless an answer is given for it, records every call, and answers setup.ts
 // with the given result; the clipboard and the browser succeed without running.
@@ -53,7 +55,7 @@ const bundleCalls = (calls: { command: string; args: string[] }[]) =>
 
 test('S59.1 runs setup.ts from the kit checkout on the branch origin/HEAD names, else main, else --branch', async () => {
   const home = temp(), installed = kit();
-  put(home, '.agent-kit-state/chat-bundle.json', JSON.stringify({ Tag: 'v2026.01.02', Sha: head(installed), UploadedAt: '2026-12-01T00:00:00.000Z' }));
+  put(home, '.agent-kit-state/chat-bundle.json', JSON.stringify({ Tag: 'v2026.01.02', Sha: head(installed), Digest: digestOf(installed), UploadedAt: '2026-12-01T00:00:00.000Z' }));
   // No origin/HEAD: main.
   const plain = fake();
   const first = input(installed, home, plain.runner);
@@ -84,7 +86,7 @@ test('S59.2 a failed setup rejects with its error text, calls no bundle function
 
 test('S59.3 unchanged bundle inputs since the recorded bundle report Current, build nothing and leave the record', async () => {
   const home = temp(), installed = kit();
-  put(home, '.agent-kit-state/chat-bundle.json', JSON.stringify({ Tag: 'v2026.01.02', Sha: head(installed), UploadedAt: '2026-12-01T00:00:00.000Z' }));
+  put(home, '.agent-kit-state/chat-bundle.json', JSON.stringify({ Tag: 'v2026.01.02', Sha: head(installed), Digest: digestOf(installed), UploadedAt: '2026-12-01T00:00:00.000Z' }));
   const before = readFileSync(join(home, '.agent-kit-state/chat-bundle.json'), 'utf8');
   const { calls, runner } = fake();
   const result = await updateKit(input(installed, home, runner));
@@ -98,8 +100,8 @@ test('S59.3 unchanged bundle inputs since the recorded bundle report Current, bu
 
 test('S59.4 a pending build whose synced copy is present is Settled and recorded uploaded, with nothing built', async () => {
   const home = temp(), installed = kit(), sha = head(installed);
-  recordBuild(home, { Tag: 'v2026.01.02', Sha: sha, SkillArchive: 'old.skill', BuiltAt: '2026-12-01T00:00:00.000Z' }, 'https://claude.ai/plugins/x');
-  put(home, '.claude/skills/synced/account_1/agentkit-chat/SKILL.md', `Built from \`v2026.01.02\` (\`${sha}\`), source <${SOURCE}>.\n`);
+  recordBuild(home, { Tag: 'v2026.01.02', Sha: sha, Digest: digestOf(installed), SkillArchive: 'old.skill', BuiltAt: '2026-12-01T00:00:00.000Z' }, 'https://claude.ai/plugins/x');
+  put(home, '.claude/skills/synced/account_1/agentkit-chat/SKILL.md', `Built from \`v2026.01.02\` (\`${sha}\`), content \`sha256:${digestOf(installed)}\`, source <${SOURCE}>.\n`);
   const { calls, runner } = fake();
   const result = await updateKit(input(installed, home, runner));
   assert.deepEqual(result.Bundle, { Outcome: 'Settled', Tag: 'v2026.01.02', Sha: sha });
@@ -114,18 +116,18 @@ test('S59.4 a pending build whose synced copy is present is Settled and recorded
 // 90-decisions, 2026-12-11, S59: a settled build older than the installed kit does not end the run.
 test('S59.4 a settled build older than the installed kit is recorded, and the newer bundle is still handed over', async () => {
   const home = temp(), installed = kit(), older = head(installed);
-  recordBuild(home, { Tag: 'v2026.01.02', Sha: older, SkillArchive: 'old.skill', BuiltAt: '2026-12-01T00:00:00.000Z' }, 'https://claude.ai/plugins/x');
-  put(home, '.claude/skills/synced/account_1/agentkit-chat/SKILL.md', `Built from \`v2026.01.02\` (\`${older}\`), source <${SOURCE}>.\n`);
+  recordBuild(home, { Tag: 'v2026.01.02', Sha: older, Digest: digestOf(installed), SkillArchive: 'old.skill', BuiltAt: '2026-12-01T00:00:00.000Z' }, 'https://claude.ai/plugins/x');
+  put(home, '.claude/skills/synced/account_1/agentkit-chat/SKILL.md', `Built from \`v2026.01.02\` (\`${older}\`), content \`sha256:${digestOf(installed)}\`, source <${SOURCE}>.\n`);
   put(installed, 'skills/alpha/SKILL.md', '---\nname: alpha\ndescription: Alpha command\n---\n\nNew body.\n');
   git(installed, 'commit', '-qam', 'change a bundled file');
   const { runner } = fake();
   const result = await updateKit(input(installed, home, runner));
   assert.equal(result.Bundle.Outcome, 'HandedOver');
-  assert.equal(result.Bundle.Sha, head(installed));
+  assert.equal(result.Bundle.Sha, fullHead(installed));
   const record = readRecord(home);
   assert.equal(record.Sha, older, 'the settled build was not recorded uploaded');
   assert.equal(record.UploadedAt, NOW().toISOString());
-  assert.equal(record.Pending?.Sha, head(installed));
+  assert.equal(record.Pending?.Sha, fullHead(installed));
   assert.equal(record.Pending?.SkillArchive, result.Bundle.SkillArchive);
 });
 
@@ -137,7 +139,7 @@ test('S59.5 changed inputs are built and handed over without waiting; Next names
   // A real watch with no synced copy would sleep for minutes; the call returning is the proof none ran.
   const result = await updateKit(input(installed, home, runner, { Log: line => lines.push(line) }));
   assert.equal(result.Bundle.Outcome, 'HandedOver');
-  assert.equal(result.Bundle.Sha, head(installed));
+  assert.equal(result.Bundle.Sha, fullHead(installed));
   assert.ok(result.Bundle.SkillArchive && existsSync(result.Bundle.SkillArchive), 'SkillArchive names no built file');
   assert.equal(readRecord(home).Pending?.SkillArchive, result.Bundle.SkillArchive);
   assert.match(result.Next, /update-kit\.ts" --uploaded/);

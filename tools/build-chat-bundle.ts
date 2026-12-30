@@ -1,8 +1,10 @@
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
 import { stableTags } from './get-agentkit-skill.ts';
 import { versionTag } from './publish-release.ts';
-import { removePath } from './lib/held-files.ts';
-import { join, relative, resolve, sep } from 'node:path';
+import { removePath, renamePath } from './lib/held-files.ts';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { crc32, deflateRawSync } from 'node:zlib';
 import { resolveKitRoot } from './lib/kit-root.ts';
 import { parseOptions, requiredOption } from './lib/options.ts';
@@ -18,22 +20,22 @@ export const options = {
   'kit-root': { type: 'string' },
   'out-dir': { type: 'string' },
   force: { type: 'boolean' },
+  preview: { type: 'boolean' },
 } as const;
-export interface BundleInput { kitRoot: string; outDir: string; force?: boolean; runner?: Runner }
+export interface BundleInput { kitRoot: string; outDir: string; force?: boolean; preview?: boolean; runner?: Runner; rename?: (from: string, to: string) => void }
 export interface BundleResult {
-  Tag: string; Sha: string; Commands: string[]; Plugin: string; Skill: string;
+  Tag: string; Sha: string; Digest: string; Commands: string[]; Plugin: string; Skill: string;
   SkillArchive: string; PluginArchive: string; DescriptionLength: number;
 }
 
 // An untagged commit is past the release package.json names once that release is tagged, so it is a
 // prerelease of the next patch; before the tag it is a prerelease of the named version itself (#662).
-function untaggedVersion(kit: string, sha: string, runner: Runner): string {
+function untaggedVersion(kit: string, sha: string, runner: Runner, checkout: string): string {
   const tag = versionTag(kit).Tag;
   if (!tag) return `0.0.0-dev.${sha}`;
   const [major, minor, patch] = tag.slice(1).split('.').map(Number);
-  const listed = runner('git', ['-C', kit, 'tag', '--list', tag]);
-  if (listed.code !== 0) throw new Error(`git tag --list ${tag} failed in ${kit}: ${listed.stderr.trim()}`);
-  return `${major}.${minor}.${listed.stdout.trim() ? patch + 1 : patch}-dev.${sha}`;
+  const listed = gitOutput(checkout, runner, 'tag', '--list', tag);
+  return `${major}.${minor}.${listed.trim() ? patch + 1 : patch}-dev.${sha}`;
 }
 
 export const SOURCE = 'https://github.com/The-Running-Dev/SubZeroDev.AgentKit';
@@ -48,8 +50,9 @@ const OUTPUTS = [CHAT_NAME, `${CHAT_NAME}.skill`, `${CHAT_NAME}-plugin.zip`];
 // What builds before the rename wrote; --force clears them too, so the folder never holds both.
 const LEGACY_OUTPUTS = ['agentkit', 'agentkit.skill', 'agentkit-plugin.zip'];
 // Every kit path the bundle is made from, this builder included: a change under any of them makes a
-// published bundle out of date, and a change anywhere else does not.
-export const BUNDLE_INPUTS = ['skills', 'AGENTS.shared.md', 'templates', 'policy/model-profiles.json', 'LICENSE', 'tools/build-chat-bundle.ts'];
+// published bundle out of date, and a change anywhere else does not. package.json names the version of
+// an untagged build.
+export const BUNDLE_INPUTS = ['skills', 'AGENTS.shared.md', 'templates', 'policy/model-profiles.json', 'LICENSE', 'tools/build-chat-bundle.ts', 'package.json'];
 
 export function unquote(value: string): string {
   const text = value.trim();
@@ -71,18 +74,81 @@ export function rewriteSkillLinks(text: string): string {
   return text.replace(/\]\(\.\.\/([\w-]+)\/SKILL\.md/g, ']($1.md');
 }
 
-function version(kitRoot: string, runner: Runner): { tag: string; sha: string } {
-  const git = (...args: string[]) => {
-    const result = runner('git', ['-C', kitRoot, ...args]);
-    if (result.code !== 0) throw new Error(`git ${args.join(' ')} failed in ${kitRoot}: ${result.stderr.trim()}`);
-    return result.stdout.trim();
-  };
-  const sha = git('rev-parse', '--short', 'HEAD');
-  const tags = stableTags(git('tag', '--points-at', 'HEAD').split(/\r?\n/));
-  return { tag: tags[0] ?? sha, sha };
+function gitOutput(kitRoot: string, runner: Runner, ...args: string[]): string {
+  const result = runner('git', ['-C', kitRoot, ...args]);
+  if (result.code !== 0) throw new Error(`git ${args.join(' ')} failed in ${kitRoot}: ${result.stderr.trim()}`);
+  return result.stdout;
 }
 
-function skillIndex(tag: string, sha: string, rows: string[]): string {
+function version(kitRoot: string, runner: Runner): { tag: string; sha: string; short: string } {
+  const git = (...args: string[]) => gitOutput(kitRoot, runner, ...args).trim();
+  const sha = git('rev-parse', 'HEAD'), short = git('rev-parse', '--short', sha);
+  const tags = stableTags(git('tag', '--points-at', sha).split(/\r?\n/));
+  return { tag: tags[0] ?? short, sha, short };
+}
+
+// The bundle inputs that differ from HEAD, untracked ones included. A failed check throws: an
+// unreadable tree is not a clean one.
+export function uncommittedInputs(kitRoot: string, runner: Runner = run): string[] {
+  const entries = gitOutput(kitRoot, runner, '--no-optional-locks', 'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all', '--', ...BUNDLE_INPUTS);
+  return entries.split('\0').filter(Boolean).map(entry => entry.slice(3));
+}
+
+// Writes the inputs as commit `sha` holds them into `into`, so a publication never carries a byte
+// that is not committed, whatever the working tree does meanwhile. Each file is checked against its
+// object name, which also refuses one that does not survive being read as UTF-8 text.
+function exportCommitted(kitRoot: string, sha: string, into: string, runner: Runner): void {
+  const listing = gitOutput(kitRoot, runner, 'ls-tree', '-r', '-z', sha, '--', ...BUNDLE_INPUTS);
+  for (const entry of listing.split('\0').filter(Boolean)) {
+    const tab = entry.indexOf('\t'), [mode, , oid] = entry.slice(0, tab).split(' '), path = entry.slice(tab + 1);
+    if (mode !== '100644' && mode !== '100755') throw new Error(`${path} is not a regular file in ${sha}, so it cannot be bundled.`);
+    const data = Buffer.from(gitOutput(kitRoot, runner, 'cat-file', 'blob', oid), 'utf8');
+    const read = createHash(oid.length === 40 ? 'sha1' : 'sha256').update(`blob ${data.length}\0`).update(data).digest('hex');
+    if (read !== oid) throw new Error(`${path} could not be read byte for byte from ${sha}; bundled files must be UTF-8 text.`);
+    mkdirSync(dirname(join(into, path)), { recursive: true });
+    writeFileSync(join(into, path), data);
+  }
+}
+
+// The identity of what is uploaded: every skill file's path and bytes, the index taken before the
+// digest is written into it.
+export function contentDigest(entries: { name: string; data: Buffer }[]): string {
+  const hash = createHash('sha256');
+  for (const { name, data } of [...entries].sort((a, b) => a.name < b.name ? -1 : 1)) {
+    hash.update(JSON.stringify([name, data.length])).update(data);
+  }
+  return hash.digest('hex');
+}
+
+// A preview never goes where a publication bundle is, or where publishing builds one.
+function holdsPublication(out: string): boolean {
+  if (basename(out) === 'chat-bundle' && basename(dirname(out)) === '.agent-kit-state') return true;
+  const index = join(out, CHAT_NAME, 'skills', CHAT_NAME, 'SKILL.md');
+  return existsSync(index) && readFileSync(index, 'utf8').includes('Built from `');
+}
+
+// Moves the old outputs aside and the new ones in. Any failure puts the old ones back; a process
+// killed part way leaves them whole in the .chat-bundle-old- folder.
+function replaceOutputs(staging: string, out: string, present: string[], rename: (from: string, to: string) => void): void {
+  const backup = mkdtempSync(join(out, '.chat-bundle-old-'));
+  const moved: string[] = [], placed: string[] = [];
+  try {
+    for (const name of present) { rename(join(out, name), join(backup, name)); moved.push(name); }
+    for (const name of OUTPUTS) { rename(join(staging, name), join(out, name)); placed.push(name); }
+  } catch (error) {
+    try {
+      for (const name of placed) removePath(join(out, name), { Recursive: true, Force: true });
+      for (const name of moved) renamePath(join(backup, name), join(out, name));
+    } catch (restore) {
+      throw new Error(`Replacing the bundle failed (${(error as Error).message}), and the previous one could not be put back: it is in ${backup}. ${(restore as Error).message}`);
+    }
+    removePath(backup, { Recursive: true, Force: true });
+    throw error;
+  }
+  removePath(backup, { Recursive: true, Force: true });
+}
+
+function skillIndex(origin: string, rows: string[]): string {
   return `---
 name: ${CHAT_NAME}
 description: ${DESCRIPTION}
@@ -96,7 +162,7 @@ documents; \`/next\` then builds the plan slice by slice through to merge. This 
 is the chat-usable form — the kit's command cores and the contract they bind to, with
 nothing that needs a local checkout.
 
-Built from \`${tag}\` (\`${sha}\`), source
+${origin}, source
 <${SOURCE}>.
 
 ## How to use this skill
@@ -182,19 +248,46 @@ export function buildChatBundle(input: BundleInput): BundleResult {
   if (!existsSync(join(kit, 'skills')) || !existsSync(join(kit, 'AGENTS.shared.md'))) {
     throw new Error(`${kit} is not an AgentKit checkout: it has no skills/ or AGENTS.shared.md.`);
   }
+  if (input.preview && holdsPublication(out)) {
+    throw new Error(`${out} is where a publication bundle is kept; build a preview into another folder. Nothing was written.`);
+  }
   const present = [...OUTPUTS, ...LEGACY_OUTPUTS].filter(name => existsSync(join(out, name)));
   if (present.length && !input.force) {
     throw new Error(`${out} already holds ${present.join(', ')}. Pass --force to replace them; nothing was written.`);
   }
-  const { tag, sha } = version(kit, runner);
-  // --force removes only what this tool writes, never anything else in the output directory.
-  for (const name of present) removePath(join(out, name), { Recursive: true, Force: true });
+  const { tag, sha, short } = version(kit, runner);
+  const uncommitted = input.preview ? [] : uncommittedInputs(kit, runner);
+  if (uncommitted.length) {
+    throw new Error(`${kit} has uncommitted or untracked bundle inputs: ${uncommitted.join(', ')}. Commit or discard them, or pass --preview to build-chat-bundle.ts for a bundle that is not for publishing; nothing was written.`);
+  }
+  // Built beside the outputs and swapped in only once complete, so a failed build keeps the last one.
+  mkdirSync(out, { recursive: true });
+  const staging = mkdtempSync(join(out, '.chat-bundle-'));
+  const source = input.preview ? kit : mkdtempSync(join(tmpdir(), 'agentkit-bundle-'));
+  try {
+    if (!input.preview) exportCommitted(kit, sha, source, runner);
+    const built = assemble(source, staging, kit, { tag, sha, short, preview: input.preview === true }, runner);
+    // --force removes only what this tool writes, never anything else in the output directory.
+    replaceOutputs(staging, out, present, input.rename ?? renamePath);
+    const plugin = join(out, CHAT_NAME);
+    return {
+      Tag: tag, Sha: sha, Digest: built.digest, Commands: built.commands, Plugin: plugin, Skill: join(plugin, 'skills', CHAT_NAME),
+      SkillArchive: join(out, `${CHAT_NAME}.skill`), PluginArchive: join(out, `${CHAT_NAME}-plugin.zip`), DescriptionLength: DESCRIPTION.length,
+    };
+  } finally {
+    removePath(staging, { Recursive: true, Force: true });
+    if (source !== kit) removePath(source, { Recursive: true, Force: true });
+  }
+}
 
+// Writes the three outputs under `out` from the inputs under `kit`; git questions go to `checkout`.
+function assemble(kit: string, out: string, checkout: string, build: { tag: string; sha: string; short: string; preview: boolean }, runner: Runner) {
+  const { tag, sha, short, preview } = build;
   const plugin = join(out, CHAT_NAME), skill = join(plugin, 'skills', CHAT_NAME);
   mkdirSync(join(skill, 'commands'), { recursive: true });
   mkdirSync(join(skill, 'reference'), { recursive: true });
 
-  const commands: string[] = [], rows: string[] = [];
+  const commands: string[] = [], rows: string[] = [], seen = new Map<string, string>();
   for (const name of readdirSync(join(kit, 'skills')).sort()) {
     const source = join(kit, 'skills', name, 'SKILL.md');
     if (!existsSync(source)) continue;
@@ -203,6 +296,12 @@ export function buildChatBundle(input: BundleInput): BundleResult {
     writeFileSync(join(skill, 'commands', `${name}.md`), rewriteSkillLinks(text));
     const references = join(kit, 'skills', name, 'references');
     if (existsSync(references) && statSync(references).isDirectory()) {
+      // Every command's references share one folder, so two of one name must not differ.
+      for (const file of files(references)) {
+        const content = readFileSync(join(references, file), 'utf8'), earlier = seen.get(file);
+        if (earlier !== undefined && earlier !== content) throw new Error(`Two skills hold different references/${file}; the bundle keeps one.`);
+        seen.set(file, content);
+      }
       cpSync(references, join(skill, 'commands', 'references'), { recursive: true });
     }
     commands.push(name);
@@ -213,32 +312,34 @@ export function buildChatBundle(input: BundleInput): BundleResult {
   cpSync(join(kit, 'AGENTS.shared.md'), join(skill, 'reference', 'AGENTS.shared.md'));
   cpSync(join(kit, 'templates'), join(skill, 'reference', 'templates'), { recursive: true });
   cpSync(join(kit, 'policy', 'model-profiles.json'), join(skill, 'reference', 'model-profiles.json'));
-  writeFileSync(join(skill, 'SKILL.md'), skillIndex(tag, sha, rows));
+  // A preview never carries the wording the status reader takes as a published build.
+  const origin = preview
+    ? `Preview of uncommitted sources on \`${short}\`, not for publishing`
+    : `Built from \`${tag}\` (\`${sha}\`)`;
+  writeFileSync(join(skill, 'SKILL.md'), skillIndex(origin, rows));
+  const digest = contentDigest(files(skill).map(name => ({ name, data: readFileSync(join(skill, name)) })));
+  writeFileSync(join(skill, 'SKILL.md'), skillIndex(`${origin}, content \`sha256:${digest}\``, rows));
 
   mkdirSync(join(plugin, '.claude-plugin'), { recursive: true });
   writeFileSync(join(plugin, '.claude-plugin', 'plugin.json'), `${JSON.stringify({
     name: CHAT_NAME,
-    version: /^v\d/.test(tag) ? tag.slice(1) : untaggedVersion(kit, sha, runner),
+    version: /^v\d/.test(tag) && !preview ? tag.slice(1) : untaggedVersion(kit, short, runner, checkout),
     description: 'SubZeroDev AgentKit chat bundle: the design-first pipeline commands and the shared agent contract.',
     license: 'MIT',
   }, null, 2)}\n`);
   cpSync(join(kit, 'LICENSE'), join(plugin, 'LICENSE'));
   writeFileSync(join(plugin, 'README.md'), `# AgentKit (chat bundle)
 
-The chat-usable form of SubZeroDev AgentKit ${tag} (${sha}): one \`${CHAT_NAME}\` skill holding
+The chat-usable form of SubZeroDev AgentKit ${preview ? `preview on ${short}` : `${tag} (${sha})`}: one \`${CHAT_NAME}\` skill holding
 the design-first pipeline's command cores (/interview, /design, /plan, /next, /fix, /align
 and the rest), the shared agent contract they bind to, and the design document templates.
 Kit scripts do not run in chat; in Claude Code, install the full kit instead from
 ${SOURCE}.
 `);
 
-  const skillArchive = join(out, `${CHAT_NAME}.skill`), pluginArchive = join(out, `${CHAT_NAME}-plugin.zip`);
-  writeFileSync(skillArchive, zipFolder(skill, `${CHAT_NAME}/`));
-  writeFileSync(pluginArchive, zipFolder(plugin, ''));
-  return {
-    Tag: tag, Sha: sha, Commands: commands, Plugin: plugin, Skill: skill,
-    SkillArchive: skillArchive, PluginArchive: pluginArchive, DescriptionLength: DESCRIPTION.length,
-  };
+  writeFileSync(join(out, `${CHAT_NAME}.skill`), zipFolder(skill, `${CHAT_NAME}/`));
+  writeFileSync(join(out, `${CHAT_NAME}-plugin.zip`), zipFolder(plugin, ''));
+  return { commands, digest };
 }
 
 if (isMain(import.meta.url)) await main(() => {
@@ -247,5 +348,6 @@ if (isMain(import.meta.url)) await main(() => {
     kitRoot: values['kit-root'] ?? resolveKitRoot(import.meta.url),
     outDir: requiredOption(values['out-dir'], 'out-dir'),
     force: values.force,
+    preview: values.preview,
   }));
 });

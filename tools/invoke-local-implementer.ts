@@ -3,7 +3,7 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path';
 import { parseOptions } from './lib/options.ts';
 import { isMain, requireNode, writeJson } from './lib/runtime.ts';
-import { checkKeyFile, defaultHome, LocalEngineError, readLocalEngines, reachEngine } from './lib/local-engines.ts';
+import { checkKeyFile, defaultHome, LocalEngineError, readLocalEngines, reachEngine, stateDir } from './lib/local-engines.ts';
 import type { LocalEngine } from './lib/local-engines.ts';
 import {
   badCheck, checkLaunch, inputLimits, planLaunch, proveIsolation, readProven, recordProven, managedSettingsPaths,
@@ -13,7 +13,7 @@ import type { Claude, Proof } from './lib/local-launch.ts';
 import {
   attemptsLeft, endAttempt, gitIn, headOf, isAlive, logFile, openRun, readRun, refsOf, runFolderOf, saveRun, selfIdentity,
   ignoredFiles, settleRun, sha256, snapshotFiles, snapshotHash, systemProcesses, takeLane, token, tokenCarriers, underPrepareLock, updateLane, writeStartFiles, writeStartRefs,
-  releaseLane, wt, closeRun, recordDelivery, removeRun, reviewRun, showRun, engineLineOf, listRuns, sameRepository,
+  releaseLane, wt, keyIdentity, cleanerFor, quotingSafely, configuredKeys, presented, assertOwnWorktree, closeRun, recordDelivery, removeRun, reviewRun, showRun, engineLineOf, listRuns, sameRepository,
 } from './lib/local-run.ts';
 import type { Attempt, Outcome, ProcessApi, Request, RunRecord } from './lib/local-run.ts';
 import type { Runner } from './lib/process.ts';
@@ -23,7 +23,7 @@ import type { Runner } from './lib/process.ts';
 //   --attempt <run> [--findings-file <path>]
 //   --reviewed <run> --reviewer <model> --snapshot <hash>
 //   --close <run> --result accepted|rejected --reviewer <model> [--findings-file <path>]
-//   --delivered <run> [--commit <sha>] [--pull-request <n>]
+//   --delivered <run> [--commit <sha>] [--pull-request <n>] [--attest <reason>]
 //   --show <run>
 //   --remove <run> [--discard]
 // Prints one JSON object. Exit 0; 1 for a Failed attempt or a refusal; 2 for a bad argument.
@@ -32,7 +32,7 @@ export const options = {
   trial: { type: 'boolean' }, 'repo-root': { type: 'string' }, again: { type: 'boolean' }, 'findings-file': { type: 'string' },
   reviewed: { type: 'string' }, reviewer: { type: 'string' }, snapshot: { type: 'string' }, close: { type: 'string' },
   result: { type: 'string' }, delivered: { type: 'string' }, commit: { type: 'string' }, 'pull-request': { type: 'string' },
-  show: { type: 'string' }, remove: { type: 'string' }, discard: { type: 'boolean' },
+  show: { type: 'string' }, remove: { type: 'string' }, discard: { type: 'boolean' }, attest: { type: 'string' },
 } as const;
 
 export interface Deps {
@@ -65,6 +65,15 @@ export function readRequest(path: string): Request {
   const checks = parsed.Checks;
   if (!Array.isArray(checks) || checks.some(c => typeof c !== 'string')) throw new Error("The request file needs 'Checks' as a list of command lines.");
   return { Work: text('Work'), Branch: text('Branch'), Base: text('Base'), Task: text('Task'), Checks: checks as string[] };
+}
+
+/** The last pass over what is printed: no configured engine's key, whatever text it arrived in. */
+function withoutKeys<T>(home: string, output: T): T {
+  const keys = configuredKeys(home);
+  const clean = (value: unknown): unknown => typeof value === 'string' ? keys.reduce((text, key) => scrub(text, key), value)
+    : Array.isArray(value) ? value.map(clean)
+    : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([name, v]) => [name, clean(v)])) : value;
+  return clean(output) as T;
 }
 
 /** `--prepare`: ends and records any attempt a killed launcher left running for this work, then prepares. */
@@ -146,10 +155,12 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
   const input = findings === null ? taskText : `${taskText}${FINDINGS_HEADING}${findings}`;
   const inputBytes = Buffer.byteLength(input);
   for (const dir of ['home', 'config']) mkdirSync(join(folder, dir), { recursive: true });
+  assertOwnWorktree(record, deps.Runner);
   const autoCrlf = gitIn(wt(record), ['config', '--get', 'core.autocrlf'], deps.Runner);
   // 1 is not set. Anything else is git not answering, and the attempt could run without a setting the worktree has.
   if (autoCrlf.code !== 0 && autoCrlf.code !== 1) throw new Refusal('GitFailed', `git config --get core.autocrlf failed (${autoCrlf.code}) in ${wt(record)}, so the attempt does not know the worktree's line endings.`);
   const key = KeyPath ? readFileSync(KeyPath, 'utf8').trim() : null;
+  const identity = key ? keyIdentity(key) : null;
   const number = record.Attempts.length + 1;
   const attemptToken = token('agentkit-attempt');
   const plan = planLaunch({
@@ -172,7 +183,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
     try {
       const startHead = headOf(wt(record), deps.Runner);
       if (!startHead) throw new Refusal('GitFailed', `git rev-parse HEAD failed in ${wt(record)}, so the attempt has no start to be measured against.`);
-      return { startHead, startFiles: snapshotFiles(wt(record)), ignored: ignoredFiles(wt(record)), refsBefore: refsOf(wt(record), deps.Runner) };
+      return { startHead, startFiles: quotingSafely(home, record, () => snapshotFiles(wt(record))), ignored: ignoredFiles(wt(record)), refsBefore: refsOf(wt(record), deps.Runner) };
     } catch (error) { releaseLane(home, holder); throw error; }
   })();
   const entry: Attempt = {
@@ -180,9 +191,10 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
     ChildPid: null, ChildStarted: null, StartHead: startHead, StartSnapshot: snapshotHash(number, startHead, startFiles),
     EndSnapshot: null, EndTree: null, InputBytes: inputBytes, InputSha256: sha256(input), TaskSha256: sha256(taskText), FindingsSha256: findings === null ? null : sha256(findings),
     Seconds: null, Outcome: 'Running', ReportedModel: null, Turns: null, InputTokens: null, OutputTokens: null,
-    ChangedFiles: [], Refused: [], Detail: '',
+    ChangedFiles: [], Refused: [], Detail: '', KeyIdentity: identity,
   };
   record.DiffReviewedAt = null; record.ReviewedSnapshot = null;
+  record.ReviewedAttempt = null; record.ReviewedHead = null; record.ReviewedTree = null;
   record.ClaudeVersion = claude.Version;
   record.Variables = Object.keys(plan.Env);
   record.Attempts.push(entry);
@@ -197,8 +209,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
   } catch (error) { releaseLane(home, holder); throw error; }
 
   const finish = (outcome: Outcome, detail: string) => {
-    endAttempt(home, record, entry, outcome, scrub(detail, key), refsBefore, startedMs, deps.Runner);
-    entry.Detail = scrub(entry.Detail, key); // endAttempt adds git's own words after that scrub
+    endAttempt(home, record, entry, outcome, detail, refsBefore, startedMs, deps.Runner, key); // redacts, with the key this attempt used
     saveRun(home, record);
     releaseLane(home, holder);
     return {
@@ -207,6 +218,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
     };
   };
 
+  const clean = cleanerFor(home, record, key); // every attempt so far, this one among them
   const reach = await reachEngine(Engine, deps.ReachWaitMs ?? 10000);
   if (!reach.Reachable) return finish('Unreachable', reach.Detail);
 
@@ -235,7 +247,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
     const timer = setTimeout(() => { timedOut = true; stop(); }, deps.LimitMs ?? Engine.TimeLimitMinutes * 60000);
     const handle = (line: string) => {
       if (!line.trim()) return;
-      appendFileSync(log, `${scrub(line, key)}\n`);
+      appendFileSync(log, `${clean(line)}\n`);
       let event: Record<string, any>;
       try { event = JSON.parse(line); } catch { return; }
       if (event.type === 'assistant' && event.message) {
@@ -243,7 +255,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
         for (const block of event.message.content ?? []) if (block?.type === 'tool_use') uses.set(block.id, { name: block.name, input: block.input });
       } else if (event.type === 'system' && event.subtype === 'permission_denied') {
         const used = uses.get(event.tool_use_id);
-        refused.add(scrub(`${event.tool_name ?? used?.name ?? 'tool'}: ${describe(used?.input)}`, key));
+        refused.add(clean(`${event.tool_name ?? used?.name ?? 'tool'}: ${describe(used?.input)}`));
       } else if (event.type === 'system' && event.subtype === 'api_retry') {
         retry = { status: typeof event.error_status === 'number' ? event.error_status : null, error: String(event.error ?? '') };
         stop();
@@ -275,7 +287,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
   entry.InputTokens = typeof res?.usage?.input_tokens === 'number' ? res.usage.input_tokens : null;
   entry.OutputTokens = typeof res?.usage?.output_tokens === 'number' ? res.usage.output_tokens : null;
   entry.Refused = [...refused];
-  const tail = clip(scrub(stderr.trim(), key));
+  const tail = clip(clean(stderr.trim()));
   if (timedOut) return finish('TimedOut', `The attempt reached its limit of ${Math.round((deps.LimitMs ?? Engine.TimeLimitMinutes * 60000) / 1000)} seconds and the client was ended.`);
   const r = retry as { status: number | null; error: string } | null;
   if (r) {
@@ -285,7 +297,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
   }
   if (!res) return finish('EngineError', `The client ended without a result (exit ${outcome.Code}).${tail ? ` ${tail}` : ''}`);
   if (res.is_error || (outcome.Code !== 0 && outcome.Code !== null)) {
-    return finish('EngineError', `The client reported an error${res.api_error_status ? ` (HTTP ${res.api_error_status})` : ''}: ${clip(scrub(String(res.result ?? tail), key))}`);
+    return finish('EngineError', `The client reported an error${res.api_error_status ? ` (HTTP ${res.api_error_status})` : ''}: ${clip(clean(String(res.result ?? tail)))}`);
   }
   return finish('Finished', '');
 }
@@ -302,18 +314,18 @@ export async function close(deps: Deps, runId: string, result: 'accepted' | 'rej
   const closed = closeRun(deps.Home, runId, result, reviewer, findings, undefined, deps.Api);
   return { State: 'Closed', Run: closed.Run.Run, Result: result, Delivery: closed.Run.Delivery, EngineLine: closed.EngineLine };
 }
-export function delivered(deps: Deps, runId: string, commit: string | null, pullRequest: string | null) {
-  const record = recordDelivery(deps.Home, runId, commit, pullRequest, deps.Api);
-  return { State: record.Delivery, Run: record.Run, Commit: record.Commit, PullRequest: record.PullRequest };
+export function delivered(deps: Deps, runId: string, commit: string | null, pullRequest: string | null, attest: string | null = null) {
+  const record = recordDelivery(deps.Home, runId, commit, pullRequest, deps.Api, attest, deps.Runner);
+  return { State: record.Delivery, Run: record.Run, Commit: record.Commit, PullRequest: record.PullRequest, Evidence: presented(deps.Home, record).DeliveryEvidence };
 }
 export function show(deps: Deps, runId: string) {
   const shown = showRun(deps.Home, runId, { Api: deps.Api, Runner: deps.Runner });
-  const r = shown.Record;
+  const r = presented(deps.Home, shown.Record);
   return {
     State: shown.State, Run: r.Run, Engine: r.Engine, Model: r.Model, Mode: r.Trial ? 'Trial' : 'Standard', Work: r.Work, Branch: r.Branch,
     Worktree: r.Worktree, Previous: r.Previous, Takes: r.Takes, AttemptsLeft: attemptsLeft(r), Attempts: r.Attempts,
     DiffReviewedAt: r.DiffReviewedAt, ReviewedSnapshot: r.ReviewedSnapshot, Review: r.Review, Delivery: r.Delivery,
-    SessionMayRun: shown.SessionMayRun, Commit: shown.Commit, PullRequest: shown.PullRequest,
+    SessionMayRun: shown.SessionMayRun, CurrentSnapshot: shown.CurrentSnapshot, DeliveryEvidence: r.DeliveryEvidence ?? null, Commit: shown.Commit, PullRequest: shown.PullRequest,
     EngineLine: r.State === 'Accepted' ? engineLineOf(deps.Home, r) : null,
   };
 }
@@ -326,11 +338,15 @@ export function remove(deps: Deps, runId: string, discard: boolean) {
 const MODES = ['prepare', 'attempt', 'reviewed', 'close', 'delivered', 'show', 'remove'] as const;
 const ALLOWED: Record<(typeof MODES)[number], string[]> = {
   prepare: ['engine', 'request-file', 'trial', 'again', 'repo-root'], attempt: ['findings-file'], reviewed: ['reviewer', 'snapshot'],
-  close: ['result', 'reviewer', 'findings-file'], delivered: ['commit', 'pull-request'], show: [], remove: ['discard'],
+  close: ['result', 'reviewer', 'findings-file'], delivered: ['commit', 'pull-request', 'attest'], show: [], remove: ['discard'],
 };
 const bad = (Message: string) => ({ Output: { State: 'Error', Message }, Code: 2 });
 
 export async function cli(args: string[], env = process.env): Promise<{ Output: object; Code: number }> {
+  const done = await dispatch(args, env);
+  return { Output: withoutKeys(defaultHome(env), done.Output), Code: done.Code };
+}
+async function dispatch(args: string[], env: NodeJS.ProcessEnv): Promise<{ Output: object; Code: number }> {
   let values;
   try { values = parseOptions(options, args); }
   catch (error) { return bad((error as Error).message); }
@@ -351,6 +367,7 @@ export async function cli(args: string[], env = process.env): Promise<{ Output: 
     if (need('result') !== 'accepted' && need('result') !== 'rejected') return bad('--close needs --result accepted or --result rejected.');
   }
   if (mode === 'delivered' && !need('commit') && !need('pull-request')) return bad('--delivered needs --commit, --pull-request or both.');
+  if (values.attest !== undefined && !need('attest')) return bad('--attest needs the reason you know this is the delivery.');
   if (values['findings-file'] !== undefined && !need('findings-file')) return bad('--findings-file needs a path.');
   const deps: Deps = { Home: defaultHome(env), Env: env };
   try {
@@ -367,7 +384,7 @@ export async function cli(args: string[], env = process.env): Promise<{ Output: 
       }
       case 'reviewed': return { Output: reviewed(deps, named!, need('reviewer'), need('snapshot')), Code: 0 };
       case 'close': return { Output: await close(deps, named!, need('result') as 'accepted' | 'rejected', need('reviewer'), values['findings-file'] === undefined ? null : resolve(need('findings-file'))), Code: 0 };
-      case 'delivered': return { Output: delivered(deps, named!, need('commit') || null, need('pull-request') || null), Code: 0 };
+      case 'delivered': return { Output: delivered(deps, named!, need('commit') || null, need('pull-request') || null, need('attest') || null), Code: 0 };
       case 'show': return { Output: show(deps, named!), Code: 0 };
       case 'remove': return { Output: remove(deps, named!, !!values.discard), Code: 0 };
     }
