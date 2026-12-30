@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { attempt, close, delivered, prepare, prepareSettled, remove, reviewed, show } from './invoke-local-implementer.ts';
-import { claude, filesUnder, recordOf, rig } from './lib/local-rig.ts';
+import { claude, filesUnder, KEY, recordOf, rig } from './lib/local-rig.ts';
 import type { Rig } from './lib/local-rig.ts';
 import { removePath } from './lib/held-files.ts';
 import { Refusal } from './lib/local-launch.ts';
@@ -783,6 +783,17 @@ test('--show refuses GitFailed for commits on the branch of a run that recorded 
     assert.match((await refused(() => show(deps, p.Run), 'GitFailed')).message, /recorded no tree.*commit the reviewed edits/);
     recordDelivery(r.Home, p.Run, c, null, r.Deps.Api);
     assert.equal(show(deps, p.Run).Commit, c);
+  } finally { await r.Done(); }
+});
+
+test('the engine key in git\'s error from the end tree is scrubbed from the attempt detail', needsClaude, async () => {
+  const r = await rig([], { address: 'http://127.0.0.1:9' });
+  try {
+    const p = first(r);
+    const runner: Runner = (command, args, options) => args.includes('write-tree') ? { code: 128, found: true, stdout: '', stderr: `error: bad ${KEY}` } : run(command, args, options);
+    const out = await attempt({ ...r.Deps, Runner: runner }, p.Run);
+    assert.match(out.Detail, /git write-tree failed \(128\): error: bad \[key\]/);
+    assert.equal(recordOf(r, p.Run).Attempts[0].Detail, out.Detail);
   } finally { await r.Done(); }
 });
 
