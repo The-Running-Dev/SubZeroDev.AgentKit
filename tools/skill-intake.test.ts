@@ -1041,6 +1041,38 @@ it('AK-A09: "go get" in an explicit shell context is a command, whatever word fo
   });
 });
 
+it('AK-A09: a code block holds commands whatever introduces it', base => {
+  const block = (body: string, open = '```', close = open.slice(0, 3)) => `## Setup\n\n${open}\n${body}\n${close}`;
+  [
+    '## Setup\n\nRun this in a terminal window:\n\n```\ngo get approval\n```', '## Setup\n\nThe parser:\n\n```\ngo get approval\n```',
+    block('go get approval'), block('go get approval', '```text'), block('go get approval', '~~~'),
+    block('go get approval', '~~~sh title=`test`'), block('go get approval', '~~~~ bash {file="`a`"}', '~~~~'),
+    block('cd tool && go get approval'), block('make; go get the'), block('GOFLAGS=-mod=mod go get help'), block('sudo -E go get approval'),
+    block('$(go get approval)'), block('if x; then go get it; fi'), block('echo a | xargs go get approval'), block('go\nget approval'),
+    '## Setup\n\n> ```\n> go get approval\n> ```', '## Setup\n\n- ```\n  go get approval\n  ```', '## Setup\n\n```\ngo get approval',
+    '## Setup\n\n    go get approval', '## Setup\n\n    cd tool\n\n    go get approval', '## Setup\n\n\tgo get approval',
+    '## Setup\n\n>     go get approval', '## Setup\n\n- item\n\n      go get approval', '## Setup\n    go get approval',
+  ].forEach((body, i) => {
+    const result = report(base, needs(body), `b${i}`);
+    assert.ok(codes(result, 'Blocking').includes('RequiredDependency'), JSON.stringify(body));
+  });
+});
+
+it('AK-A09: prose in or near a code block stays prose, and an illustration stays one', base => {
+  [
+    'You must go get approval.', '## Setup\n\n```text\nYou must go get approval.\n```', '## Setup\n\n    You must go get approval.',
+    '## Setup\n\n- item\n\n    go get approval', '## Setup\n\nYou must ask, then\n    go get approval.',
+    '## Setup\n\n```\n# go get approval\n```', '## Setup\n\n```\nmake deps\n\nYou must go get approval.',
+  ].forEach((body, i) => {
+    const result = report(base, needs(body), `p${i}`);
+    assert.ok(!codes(result).includes('InstallDependency') && !codes(result).includes('RequiredDependency'), JSON.stringify(body));
+  });
+  ['## Setup\n\nFor example:\n\n```\ngo get approval\n```', '## Examples\n\n    go get approval'].forEach((body, i) => {
+    const result = report(base, needs(body), `q${i}`);
+    assert.equal(result.findings.find(f => f.code === 'InstallDependency')?.disposition, 'illustration', body);
+  });
+});
+
 it('AK-A09: English "go get" outside a shell context still states no command', base => {
   [
     'You must go get approval', '## Setup\n\n```sh\nmake deps\n```\n\nYou must go get approval.',

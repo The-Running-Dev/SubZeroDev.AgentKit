@@ -168,7 +168,10 @@ function fed(text: string, index: number): boolean {
 }
 // Where "go get" is a command whatever follows it: the English reading below applies only outside these.
 const SHELL_TAG = /^(?:\{[ \t]*)?\.?(?:shellscript|ksh|terminal|sh|bash|zsh|fish|shell|console|shellsession|shell-session|sh-session|powershell|pwsh|ps1|cmd|bat|batch)(?![\w-])/i;
-const FENCE = /^(`{3,}(?!`)|~{3,}(?!~))([^`]*)$/;
+// A backtick fence's info holds no backtick; a tilde fence's may.
+const FENCE = /^(`{3,}(?!`)(?=[^`]*$)|~{3,}(?!~))(.*)$/;
+// Command syntax on a line of a code block: "go get" opening it, or after a shell separator, with what may precede a command.
+const COMMAND_GO = /(?:^|&&|\|\||[;|&({]|\b(?:then|do|else)\b)[ \t]*(?:(?:(?:sudo|env|time|nohup|exec)(?:[ \t]+-[^\s;|&]+)*|[A-Za-z_]\w*=[^\s;|&]*)[ \t]+)*(?=go(?:[ \t]+get|[ \t]*$))/g;
 // Quote and list markers come in any order before a fence or a prompt.
 const MARKERS = /^\ufeff?(?:[ \t]*(?:>|(?:[-*+]|\d{1,9}[.)])[ \t]))*[ \t]*/;
 const QUOTES = /^\ufeff?(?:(?:[ \t]*>)+[ \t]?)?/;
@@ -190,9 +193,10 @@ const SAID = [
 const BREAKS = /^[ \t]*(?:#{1,6}(?:[ \t]|$)|<[a-z!/]|(?:[-*_][ \t]*){3,}$)/i;
 const columns = (text: string) => text.replaceAll('\t', '    ').length;
 /**
- * Whether the command at an offset is shell code: in a fence tagged as a shell's, in a block a "run this:" line
- * introduces, on a prompt's line, or said so on its own line. A shell fence counts wherever it opens, inside another
- * block too, since reading a command as English is the error that matters.
+ * Whether the command at an offset is shell code: in a fence tagged as a shell's, in command position in any other code
+ * block, in a block a "run this:" line introduces, on a prompt's line, or said so on its own line. A shell fence counts
+ * wherever it opens, inside another block too, since reading a command as English is the error that matters. A fence
+ * that is never closed runs to the end of the text, or of its quote or list item.
  */
 function shellContext(text: string): (index: number) => boolean {
   const code: [number, number][] = [], said = new Set<number>();
@@ -202,6 +206,11 @@ function shellContext(text: string): (index: number) => boolean {
   // The content columns of the list items a line is in: a fence under an item ends with it.
   const items: number[] = [];
   let wasQuoted = false;
+  // Whether an indented code block may start here, or goes on: it cannot break into a paragraph.
+  let indentable = true;
+  const commands = (line: string, at: number) => {
+    for (const found of line.matchAll(COMMAND_GO)) said.add(at + found.index + found[0].length);
+  };
   for (const match of text.matchAll(/([^\r\n]*)(?:\r\n|\r|\n|$)/g)) {
     const whole = match[1], prefix = MARKERS.exec(whole)![0], line = whole.slice(prefix.length);
     const span: [number, number] = [match.index, match.index + whole.length];
@@ -220,6 +229,7 @@ function shellContext(text: string): (index: number) => boolean {
       if (listed && !rule) items.push(column);
     }
     wasQuoted = prefix.includes('>');
+    const afterBlank = blank;
     blank = !unquoted.trim();
     if (fence && ((fence.quoted && !prefix.includes('>')) || dedented)) {
       const closes = opener && !opener[2].trim() && opener[1].startsWith(fence.mark);
@@ -231,16 +241,21 @@ function shellContext(text: string): (index: number) => boolean {
       else if (inner && opener && !opener[2].trim() && opener[1].startsWith(inner)) inner = null;
       else if (fence.command || inner) code.push(span);
       else if (opener && SHELL_TAG.test(opener[2].trim())) inner = opener[1];
+      else commands(line, match.index + prefix.length);
+      indentable = true;
     } else if (opener) {
       const item = items.findLast(content => content <= column) ?? 0;
       fence = { mark: opener[1], quoted: prefix.includes('>'), column: listed || column >= item + 4 ? column : item, command: introduced || SHELL_TAG.test(opener[2].trim()) };
       introduced = false;
     } else if (whole.trim()) {
+      const indented: boolean = (indentable || afterBlank) && indent >= (items.findLast(content => content <= indent) ?? 0) + 4;
+      if (indented) commands(line, match.index + prefix.length);
+      indentable = indented || /^[ \t]*#{1,6}[ \t]/.test(unquoted);
       // A command wrapped onto the line after its "run this:".
       if (introduced && OPENS_GO.test(line)) said.add(match.index + prefix.length + (line.startsWith('\x60') ? 1 : 0));
       if (introduced && /^( {4}|\t)/.test(unquoted)) code.push(span);
       else introduced = RUN_INTRO.test(whole);
-    }
+    } else indentable = true;
   }
   // Prompt lines and block lines are both pushed in line order; one line may be pushed twice.
   return index => {
