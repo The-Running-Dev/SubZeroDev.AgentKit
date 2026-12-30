@@ -8,6 +8,7 @@ export interface ProcessResult {
   // Present, and true, only when the timeout option stopped the process.
   timedOut?: boolean;
   // Present, and true, only when there is no exit status: a signal, a timeout, too much output or no such program.
+  // On Windows a process ended from outside (taskkill, Stop-Process) has a status, so it is not marked.
   noStatus?: boolean;
 }
 export interface ProcessOptions {
