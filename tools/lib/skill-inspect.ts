@@ -168,53 +168,69 @@ function fed(text: string, index: number): boolean {
 }
 // Where "go get" is a command whatever follows it: the English reading below applies only outside these.
 const SHELL_TAG = /^\{?\.?(?:sh|bash|zsh|fish|shell|console|shellsession|shell-session|sh-session|powershell|pwsh|ps1|cmd|bat|batch)(?![\w-])/i;
-const FENCE = /^[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(`{3,}(?!`)|~{3,}(?!~))([^`]*)$/;
-const QUOTE = /^[ \t]*(?:>[ \t]?)+/;
-// "Run:" or "Execute the following command:" closing a line hands the code block after it to a shell.
-const RUN_INTRO = /\b(?:run|execute)(?:[ \t]+(?:the|this|these|following|commands?))*[ \t]*:[*_ \t]*$/i;
-// On the command's own line: a shell prompt, "run this command:", or a shell given the text as an argument.
-const PROMPT = /^[ \t]*(?:(?:>|[-*+]|\d{1,9}[.)])[ \t]*)*\x60?(?:\$|PS(?: [^>]*)?>)[ \t]+(?:sudo[ \t]+)?$/;
-const RUN_SAID = /\b(?:run|execute)(?:[ \t]+(?:the|this|these|following|commands?))*[ \t]*(?::[ \t]*)?\x60?$/i;
-const SHELL_ARGUMENT = /\b(?:(?:ba|z)?sh|cmd|pwsh|powershell)[ \t]+(?:-c|-command|\/c)[ \t]+["']?$/i;
+const FENCE = /^(`{3,}(?!`)|~{3,}(?!~))([^`]*)$/;
+// Quote and list markers come in any order before a fence or a prompt.
+const MARKERS = /^\ufeff?(?:[ \t]*(?:>|(?:[-*+]|\d{1,9}[.)])[ \t]))*[ \t]*/;
+const QUOTES = /^\ufeff?(?:(?:[ \t]*>)+[ \t]?)?/;
+// "Run:" or "Execute this shell command:" closing a line hands the code block after it to a shell.
+const RUN_INTRO = /\b(?:run|execute)(?:[ \t]+[\w-]+){0,4}[ \t]*:[*_ \t]*$/i;
+const PROMPT = /^\x60?(?:\$|PS(?: [^>]*)?>)[ \t]/;
+// On the command's own line: "run this command:", or a shell given the text as an argument. Both are read over the whole
+// line, once, so no spacing pushes them out of sight.
+const SAID = [
+  /\b(?:run|execute)(?:[ \t]+(?:the|this|these|following|commands?))*[ \t]*(?::[ \t]*)?(?:\x60[ \t]*)?(?=go[ \t]+get)/gi,
+  /\b(?:(?:ba|z)?sh|cmd|pwsh|powershell)[ \t]+(?:-c|-command|\/c)[ \t]+["']?(?=go[ \t]+get)/gi,
+];
+const columns = (text: string) => text.replaceAll('\t', '    ').length;
 /**
  * Whether the command at an offset is shell code: in a fence tagged as a shell's, in a block a "run this:" line
- * introduces, or said so on its own line. A shell fence counts wherever it opens, inside another block too, since
- * reading a command as English is the error that matters.
+ * introduces, on a prompt's line, or said so on its own line. A shell fence counts wherever it opens, inside another
+ * block too, since reading a command as English is the error that matters.
  */
 function shellContext(text: string): (index: number) => boolean {
-  const code: [number, number][] = [];
-  let fence: { mark: string; quoted: boolean; command: boolean } | null = null, introduced = false;
+  const code: [number, number][] = [], said = new Set<number>();
+  interface Fence { mark: string; quoted: boolean; column: number; command: boolean }
+  // `inner` is a shell fence opened inside a block of another kind, which stays open around it.
+  let fence: Fence | null = null, inner: string | null = null, introduced = false, blank = false;
   for (const match of text.matchAll(/([^\r\n]*)(?:\r\n|\r|\n|$)/g)) {
-    const quote = QUOTE.exec(match[1])?.[0] ?? '', line = match[1].slice(quote.length);
-    const span: [number, number] = [match.index, match.index + match[1].length];
-    // A quoted fence ends with its quote.
-    if (fence?.quoted && !quote) fence = null;
+    const whole = match[1], prefix = MARKERS.exec(whole)![0], line = whole.slice(prefix.length);
+    const span: [number, number] = [match.index, match.index + whole.length];
+    const unquoted = whole.slice(QUOTES.exec(whole)![0].length);
+    const column = columns(prefix.slice(QUOTES.exec(whole)![0].length));
     const opener = FENCE.exec(line);
-    if (fence) {
-      if (opener && !opener[2].trim() && opener[1].startsWith(fence.mark)) { fence = null; continue; }
-      if (fence.command || !opener || !SHELL_TAG.test(opener[2].trim())) {
-        if (fence.command) code.push(span);
-        continue;
-      }
+    for (const pattern of SAID) for (const found of whole.matchAll(pattern)) said.add(match.index + found.index + found[0].length);
+    if (PROMPT.test(line)) code.push(span);
+    // A quoted fence ends with its quote. One in a list item, or indented as code, ends at a blank line and less indent.
+    const dedented: boolean = !!fence && blank && fence.column > 0 && !!unquoted.trim() && columns(/^[ \t]*/.exec(unquoted)![0]) < fence.column;
+    blank = !unquoted.trim();
+    if (fence && ((fence.quoted && !prefix.includes('>')) || dedented)) {
+      const closes = opener && !opener[2].trim() && opener[1].startsWith(fence.mark);
+      fence = null; inner = null;
+      if (closes) continue;
     }
-    if (opener) {
-      fence = { mark: opener[1], quoted: Boolean(quote), command: introduced || SHELL_TAG.test(opener[2].trim()) };
+    if (fence) {
+      if (opener && !opener[2].trim() && opener[1].startsWith(fence.mark)) { fence = null; inner = null; }
+      else if (inner && opener && !opener[2].trim() && opener[1].startsWith(inner)) inner = null;
+      else if (fence.command || inner) code.push(span);
+      else if (opener && SHELL_TAG.test(opener[2].trim())) inner = opener[1];
+    } else if (opener) {
+      const listed = /(?:[-*+]|\d[.)])[ \t]/.test(prefix);
+      fence = { mark: opener[1], quoted: prefix.includes('>'), column: listed || column >= 4 ? column : 0, command: introduced || SHELL_TAG.test(opener[2].trim()) };
       introduced = false;
-    } else if (line.trim()) {
-      if (introduced && /^( {4}|\t)/.test(line)) code.push(span);
-      else introduced = RUN_INTRO.test(line);
+    } else if (whole.trim()) {
+      if (introduced && /^( {4}|\t)/.test(unquoted)) code.push(span);
+      else introduced = RUN_INTRO.test(whole);
     }
   }
+  // Prompt lines and block lines are both pushed in line order; one line may be pushed twice.
   return index => {
+    if (said.has(index)) return true;
     let low = 0, top = code.length - 1;
     while (low <= top) {
       const mid = (low + top) >> 1;
       if (index < code[mid][0]) top = mid - 1; else if (index >= code[mid][1]) low = mid + 1; else return true;
     }
-    let start = index;
-    while (start > 0 && index - start <= 300 && text[start - 1] !== '\n' && text[start - 1] !== '\r') start--;
-    const head = text.slice(start, index);
-    return PROMPT.test(head) || RUN_SAID.test(head) || SHELL_ARGUMENT.test(head);
+    return false;
   };
 }
 function english(text: string, index: number, said: string, shell: (index: number) => boolean): boolean {
