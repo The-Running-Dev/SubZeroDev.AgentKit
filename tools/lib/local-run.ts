@@ -333,7 +333,9 @@ export function ignoredFiles(worktree: string): Record<string, string> {
 }
 /** The identity of a worktree's content as attempt `number` left it. The first line names the format, so a review recorded under another never matches. */
 export function snapshotHash(number: number, startHead: string, files: Record<string, string>): string {
-  return sha(`snapshot 2\n${number}\n${startHead}\n${JSON.stringify(Object.keys(files).sort().map(f => [f, files[f]]))}`);
+  // A deleted file is left out, so that staging the deletion, which unlists the path, changes nothing.
+  const there = Object.keys(files).filter(f => files[f] !== 'deleted').sort();
+  return sha(`snapshot 2\n${number}\n${startHead}\n${JSON.stringify(there.map(f => [f, files[f]]))}`);
 }
 const held = (files: Record<string, string>, name: string) => Object.hasOwn(files, name) ? files[name] : 'deleted';
 export const changedBetween = (before: Record<string, string>, after: Record<string, string>): string[] =>
@@ -352,6 +354,17 @@ export function treeOf(worktree: string, runner: Runner = run, failed?: (why: st
   };
   try {
     if (step('read-tree', 'HEAD') === null || step('add', '-A') === null) return null;
+    // Where the file system has no executable bit, the real index is what says it, so it is carried over.
+    const real = indexModes(worktree);
+    if (!real.FromDisk) {
+      const listed = step('ls-files', '-s', '-z');
+      if (listed === null) return null;
+      for (const line of listed.split('\0')) {
+        const file = line.slice(line.indexOf('\t') + 1), mode = line.slice(0, 6), wanted = real.Modes.get(file);
+        if (wanted && wanted !== mode && /^100/.test(mode) && /^100/.test(wanted)
+          && step('update-index', wanted === '100755' ? '--chmod=+x' : '--chmod=-x', '--', file) === null) return null;
+      }
+    }
     return step('write-tree');
   } finally { removePath(index, { Force: true }); }
 }
@@ -682,10 +695,11 @@ export function endAttempt(home: string, record: RunRecord, attempt: Attempt, ou
   let files: Record<string, string> | null = null;
   try {
     files = snapshotFiles(wt(record));
+    attempt.ChangedFiles = changedBetween(readStartFiles(home, record, attempt.Number), files).filter(f => !f.startsWith('ignored:'));
     attempt.ChangedFiles = changedBetween(readStartFiles(home, record, attempt.Number), { ...files, ...ignoredFiles(wt(record)) });
   } catch (error) {
     if (!(error instanceof Refusal) || error.Code !== 'SnapshotUnreadable') throw error;
-    detail = `${detail} No snapshot of its end state was recorded: ${error.message}`.trim();
+    detail = `${detail} ${files ? 'Its ignored files were not all read' : 'No snapshot of its end state was recorded'}: ${error.message}`.trim();
   }
   attempt.EndSnapshot = files && snapshotHash(attempt.Number, attempt.StartHead, files);
   attempt.EndTree = treeOf(wt(record), runner, why => { detail = `${detail} No tree of its end state was recorded: ${why}`.trim(); });
@@ -853,7 +867,7 @@ function takeAway(record: RunRecord, w: string, runner?: Runner): string | null 
   const overlooked = unwatched(w, runner);
   if (overlooked) return `git was told not to look at ${overlooked}, so it cannot be shown unchanged`;
   if (pathKey(commonDirOf(w, runner ?? run)) !== pathKey(commonDirOf(record.Repository, runner ?? run))) return 'it belongs to another repository';
-  const holding = answered(w, ['for-each-ref', '--contains', 'HEAD', '--format=%(refname)'], runner);
+  const holding = answered(w, ['for-each-ref', '--contains', 'HEAD', '--format=%(refname)', 'refs/heads', 'refs/tags', 'refs/remotes'], runner);
   if (holding.code !== 0 || !holding.stdout.trim()) return 'its HEAD holds commits no branch or tag has';
   const removed = gitIn(record.Repository, ['worktree', 'remove', w], runner); // without --force, so git checks it too
   return removed.code === 0 ? null : noUserinfo(removed.stderr.trim());
@@ -1122,8 +1136,10 @@ export function reviewRun(home: string, id: string, reviewer: string, snapshot: 
     const live = liveState(record, latest);
     if (live.Head !== latest.StartHead) throw new Refusal('ReviewStale', `The head of ${wt(record)} is no longer ${latest.StartHead}, where attempt ${latest.Number} started, so its diff is not the whole change; put the commits back as changes (git reset --soft) and review again.`);
     if (snapshot !== live.Snapshot) throw new Refusal('ReviewStale', `Snapshot ${snapshot} is not what the worktree holds now (${live.Snapshot}); read the diff as it is now and record that.`);
-    const tree = treeOf(wt(record));
-    if (!tree || liveState(record, latest).Snapshot !== snapshot) throw new Refusal('ReviewStale', `The worktree of run ${id} could not be read as one unchanged state while the review was recorded; try again.`);
+    let why = '';
+    const tree = treeOf(wt(record), run, said => { why = said; });
+    if (!tree) throw new Refusal('ReviewStale', `The tree of ${wt(record)} could not be written, so the review was not recorded: ${why}`);
+    if ( liveState(record, latest).Snapshot !== snapshot) throw new Refusal('ReviewStale', `The worktree of run ${id} could not be read as one unchanged state while the review was recorded; try again.`);
     record.DiffReviewedAt = now().toISOString(); record.ReviewedSnapshot = snapshot;
     record.ReviewedAttempt = latest.Number; record.ReviewedHead = live.Head; record.ReviewedTree = tree;
     record.Review = null;
@@ -1233,6 +1249,8 @@ export function recordDelivery(home: string, id: string, commit: string | null, 
       else if (same) return; // already recorded, on a reason or by an earlier version
       else throw new Refusal('DeliveryUnverified', `${field} ${value} could not be shown to be this run's delivery: ${checked.Why}. If you know it is, record it again with --attest "<how you know>".`);
       if (rewritten) evidence.Commit = { ...evidence.Commit!, Replaced: record.Commit! };
+      // A pull request was checked against the commit recorded then, so another commit needs it recorded again.
+      if (field === 'Commit' && !same && record.Commit !== null) { record.PullRequest = null; delete evidence.PullRequest; }
       record[field] = value;
     };
     if (commit !== null) {

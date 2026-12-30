@@ -1095,7 +1095,9 @@ the files the kit writes, this section wins.
   folder only when it is empty, holds only the `.git` file a killed `git worktree add` had begun,
   or is a clean checkout of the same repository with no ignored files whose head a branch or tag
   holds. A folder git cannot read, a first preparation that left changes, and a lock other than
-  git's own `initializing` are refused as `NotOwner`; `--remove <run> --discard` is how they are
+  git's own `initializing` are refused as `NotOwner`. Clean means git was also told to overlook
+  nothing: a file marked `assume-unchanged`, or `skip-worktree` and present, is not clean. The same
+  test guards `--remove` without `--discard` and a delivery commit's `SessionMayRun`. `--remove <run> --discard` is how they are
   thrown away. Only that worktree's git entry is ever dropped. Maintained by `lib/local-run.ts`.
 - **Nothing the local process wrote is run by the session before a reviewer has read the diff.**
   Maintained by the skills, which run code in the worktree only while `--show` gives
@@ -1226,7 +1228,9 @@ export function startStandIn(steps: StandInStep[]): Promise<{
 //       that cannot be checked, or a commit on the branch with another tree, needs --attest and is
 //       recorded Attested with the reason. A commit off the branch, or a pull request of another
 //       branch or head, is DeliveryMismatch whatever the reason. A Verified value is never
-//       replaced (DeliveryConflict), and repeating a recorded value changes nothing.
+//       replaced (DeliveryConflict), and repeating a recorded value changes nothing. The one
+//       exception is a commit a rebase or amend took off the branch: the new one replaces it, the
+//       old is kept as Replaced, and the pull request is recorded again.
 //   --show <run>                    → the engine record, with SessionMayRun, CurrentSnapshot and, for an accepted
 //       run, what the branch and the repository's pull requests already hold (Commit, PullRequest). A
 //       run holding Takes whose prepare.lock has a live holder is reported Preparing and nothing is
@@ -1290,7 +1294,7 @@ trial or a rejected run, `Pending` once accepted, `Delivered`), `Commit`, `PullR
 `Attempts`. Each attempt has `Number`, `StartedAt`, `Token` (random, put on the process's command
 line), `LauncherPid`, `LauncherStarted`, `ChildPid`, `ChildStarted`, `StartHead` (the branch's head
 when the attempt began), `StartSnapshot`, `EndSnapshot` (a hash of a format line, the attempt's `Number`, its `StartHead`, and each tracked or
-unignored path with what git would record there: content, executable bit, link target, or the head
+unignored path that is there, with what git would record there: content, executable bit, link target, or the head
 and content of a repository inside; null where the worktree could not be read, never read as a
 deletion), `KeyStamp` (the key file's time and size, never its content), `EndTree` (the git tree of that content), `InputBytes`, `InputSha256` (of the combined text the engine received), `TaskSha256`, `FindingsSha256`, `Seconds`, `Outcome` (`Running` until it
 ends), `ReportedModel`, `Turns`, `InputTokens`, `OutputTokens`, `ChangedFiles` (against its own

@@ -335,6 +335,42 @@ test('A06 a recorded commit that a rebase took off the branch can be replaced, w
   assert.equal(recordOf(r, id).DeliveryEvidence?.Commit?.Replaced, commit);
 }));
 
+test('A01 a detached commit only a per-worktree ref holds keeps the worktree', () => interrupted(
+  (w, r) => { git(r.Repo, 'worktree', 'add', '-q', '--detach', w, 'main'); git(w, 'commit', '-q', '--allow-empty', '-m', 'mine'); git(w, 'update-ref', 'refs/worktree/keep', 'HEAD'); },
+  async r => { await refused(() => open(r), 'NotOwner'); }));
+
+test('A02 staging the reviewed deletion keeps the permission', () => attempted((r, id, w) => {
+  removePath(join(w, 'a.txt'));
+  reviewRun(r.Home, id, 'm', show(r.Deps, id).CurrentSnapshot as string);
+  git(w, 'add', '-A');
+  assert.equal(show(r.Deps, id).SessionMayRun, true);
+}));
+
+test('A02 a review the tree cannot be written for names why', () => attempted(async (r, id, w) => {
+  git(w, 'init', '-q', 'empty-repo'); put(w, 'empty-repo/f', 'x');
+  const error = await refused(() => reviewRun(r.Home, id, 'm', show(r.Deps, id).CurrentSnapshot as string), 'ReviewStale');
+  assert.match(error.message, /git add -A failed/);
+}));
+
+test('A06 an executable bit held only in the index is part of the reviewed delivery', () => attempted((r, id, w) => {
+  git(w, 'config', 'core.filemode', 'false');
+  git(w, 'add', 'b.txt'); git(w, 'update-index', '--chmod=+x', 'b.txt');
+  reviewRun(r.Home, id, 'm', show(r.Deps, id).CurrentSnapshot as string);
+  closeRun(r.Home, id, 'accepted', 'm', '');
+  git(w, 'commit', '-qm', 'delivery');
+  assert.equal(show(r.Deps, id).SessionMayRun, true);
+  delivered({ ...r.Deps, Runner: prView(null) }, id, git(w, 'rev-parse', 'HEAD'), null);
+  assert.equal(recordOf(r, id).DeliveryEvidence?.Commit?.Kind, 'Verified');
+}));
+
+test('A06 a replaced commit needs its pull request recorded again', () => committed((r, id, commit, w) => {
+  const deps = { ...r.Deps, Runner: prView(view(commit)) };
+  delivered(deps, id, commit, '7');
+  git(w, 'commit', '-q', '--amend', '-m', 'reworded');
+  delivered(deps, id, git(w, 'rev-parse', 'HEAD'), null);
+  assert.deepEqual([recordOf(r, id).PullRequest, recordOf(r, id).Delivery], [null, 'Pending']);
+}));
+
 // ---- A07 ------------------------------------------------------------------------------------------------
 /** A crashed attempt after which a tag named with `marker` exists. */
 async function crashed(marker: string, key: string, before: (r: Rig) => void, body: (r: Rig, id: string) => void | Promise<void>) {
