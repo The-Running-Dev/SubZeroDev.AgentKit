@@ -622,6 +622,8 @@ const hosted = (r: Rig, name = 'origin', repository = 'o/r') => git(r.Repo, 'rem
 const ghAt = (by: Record<string, object>, seen: string[][] = []): Runner => (command, args, options) => {
   if (command !== 'gh') return run(command, args, options);
   seen.push(args);
+  // Every repository still goes by the name it is asked about.
+  if (args[0] === 'repo') return { code: 0, found: true, stderr: '', stdout: JSON.stringify({ url: `https://${args[2]}` }) };
   const at = args.includes('--repo') ? args[args.indexOf('--repo') + 1].replace(/^github\.com\//, '') : 'attacker/redirect';
   const pr = by[at];
   if (!pr && args.includes('list')) return { code: 0, found: true, stderr: '', stdout: '[]' };
@@ -796,9 +798,13 @@ test('A07 a refusal while a crashed attempt is settled quotes no rotated key', (
   absent((await refused(() => settleRun(r.Home, recordOf(r, id), { Api: procsOf([]), QuietMs: 0, Sleep: async () => undefined }), 'GitFailed')).message);
 }));
 
+/** gh as after a transfer: the repository asked about under its old name answers with the new one. */
+const renamedTo = (to: Record<string, string>, inner: Runner): Runner => (command, args, options) => command === 'gh' && args[0] === 'repo' && to[args[2]]
+  ? { code: 0, found: true, stderr: '', stdout: JSON.stringify({ url: `https://${to[args[2]]}` }) } : inner(command, args, options);
+
 test('A06 --show says a renamed repository is renamed, not that there is no pull request', () => committed(async (r, id, commit) => {
   for (const pr of [prIn('o/new', 'o/new', commit), prIn('o/r', 'o/renamed-fork', commit)]) {
-    const error = await refused(() => show({ ...r.Deps, Runner: ghAt({ 'o/r': pr }) }, id), 'GhFailed');
+    const error = await refused(() => show({ ...r.Deps, Runner: renamedTo({ 'github.com/o/r': 'github.com/o/renamed-fork' }, ghAt({ 'o/r': pr })) }, id), 'GhFailed');
     assert.match(error.message, /remote's URL/);
   }
 }));
@@ -820,3 +826,32 @@ for (const [url, hosts] of [
     assert.equal(recordOf(r, id).DeliveryEvidence?.PullRequest?.Kind, 'Verified');
   }));
 }
+
+test('A06 --show refuses when the pushed repository now belongs to another owner', () => committed(async (r, id, commit) => {
+  hosted(r, 'upstream', 'up/r');
+  const gh = renamedTo({ 'github.com/o/r': 'github.com/newowner/r' }, ghAt({ 'up/r': prIn('up/r', 'newowner/r', commit) }));
+  assert.match((await refused(() => show({ ...r.Deps, Runner: gh }, id), 'GhFailed')).message, /remote's URL/);
+}));
+
+test('A06 --show takes the good answer when another remote still has the old name', () => committed((r, id, commit) => {
+  hosted(r, 'upstream', 'o/old');
+  const pr = prIn('o/r', 'o/r', commit);
+  assert.equal(show({ ...r.Deps, Runner: ghAt({ 'o/r': pr, 'o/old': pr }) }, id).PullRequest, '7');
+}));
+
+test('A07 a process that cannot be ended is named without a rotated key', () => keyed(async (r, id) => {
+  fake(r, id); rotate(r, NEW);
+  running(r, id);
+  const stuck = { List: () => [{ Pid: 999, Ppid: 1, Started: 'x', Command: `curl -H ${OLD} tok2` }], Kill: () => undefined };
+  absent((await refused(() => settleRun(r.Home, recordOf(r, id), { Api: stuck, QuietMs: 0, Sleep: async () => undefined }), 'StopUnconfirmed')).message);
+}));
+
+test('A07 a ref folder that cannot be read does not print a rotated key', needsDenial, () => keyed(async (r, id) => {
+  fake(r, id); rotate(r, NEW);
+  running(r, id);
+  const folder = join(r.Repo, '.git', 'refs', 'heads', `x-${OLD}`);
+  mkdirSync(folder); chmodSync(folder, 0o000);
+  try {
+    await assert.rejects(settleRun(r.Home, recordOf(r, id), { Api: procsOf([]), QuietMs: 0, Sleep: async () => undefined }), (e: Error) => { absent(e.message); return true; });
+  } finally { chmodSync(folder, 0o755); }
+}));

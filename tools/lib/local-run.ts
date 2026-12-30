@@ -670,9 +670,12 @@ const WITHHELD = '[withheld]';
 export function quotingSafely<T>(home: string, record: RunRecord, act: () => T, held?: string | null): T {
   try { return act(); }
   catch (error) {
-    if (!(error instanceof Refusal) || !['SnapshotUnreadable', 'GitFailed'].includes(error.Code)) throw error;
+    // A refusal from reading the worktree, or a file system error on the way, which names the path it failed on.
+    if (error instanceof Refusal && !['SnapshotUnreadable', 'GitFailed'].includes(error.Code)) throw error;
     const keys = keysFor(home, record, held);
-    throw new Refusal(error.Code, keys ? scrubAll(error.message, keys) : 'The worktree could not be read. The details are withheld, since a key used in it can no longer be read; git status in the worktree shows why.');
+    const said = keys ? scrubAll((error as Error).message, keys) : 'The worktree could not be read. The details are withheld, since a key used in it can no longer be read; git status in the worktree shows why.';
+    if (said === (error as Error).message) throw error;
+    throw error instanceof Refusal ? new Refusal(error.Code, said) : new Error(said);
   }
 }
 /** How the launcher writes down what an attempt's process says: without any key of the worktree, or not at all. */
@@ -828,7 +831,7 @@ export async function settleRun(home: string, record: RunRecord, deps: SettleDep
   if (found.length) {
     procs = api.List();
     const left = found.filter(p => isAlive(procs, p.Pid, p.Started));
-    if (left.length) throw new Refusal('StopUnconfirmed', `Could not end ${left.map(p => `${p.Pid} (${p.Command.slice(0, 80)})`).join(', ')}; attempt ${attempt.Number} stays Running and the lane stays closed.`);
+    if (left.length) throw new Refusal('StopUnconfirmed', `Could not end ${left.map(p => `${p.Pid} (${sayable(home, record, p.Command).slice(0, 80)})`).join(', ')}; attempt ${attempt.Number} stays Running and the lane stays closed.`);
   }
   // Another repository in the worktree's place is not watched: nothing of it is read.
   const watched = () => quotingSafely(home, record, () => occupied(wt(record)) && ownership(record, wt(record)).Kind === 'Foreign' ? {} : fingerprint(wt(record)));
@@ -1441,6 +1444,14 @@ function placed(pr: PullView): { Base: string | null; Head: string | null } {
   return { Base, Head: Base && owner && name ? `${Base.split('/')[0]}/${owner}/${name}`.toLowerCase() : null };
 }
 
+/** The `host/owner/name` gh says a repository goes by now. */
+function currentName(record: RunRecord, repository: string, runner: Runner): string {
+  const asked = createGh(runner).json<{ url?: string }>(['repo', 'view', repository, '--json', 'url'], { Cwd: record.Repository, TimeoutMs: 120_000 });
+  const name = asked.Ok && typeof asked.Data?.url === 'string' ? repositoryOf(asked.Data.url) : null;
+  if (!name) throw new Refusal('GhFailed', `gh could not say what ${repository} is called now (${noUserinfo(asked.Detail) || 'no URL in its answer'}), so whether a pull request from another name is this delivery's is not known. Run --show again once gh works.`);
+  return name;
+}
+
 /** Whether the pull request is the run's branch in the intended repository and holds the delivery commit. */
 function checkPullRequest(record: RunRecord, number: string, commit: string | null, runner: Runner): Checked {
   const at = intended(record, runner);
@@ -1581,37 +1592,40 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: 
   let pullRequest = record.PullRequest;
   if (!pullRequest && commit) {
     const at = intended(record, runner);
-    let prs: { number: number; headRefOid: string; Unplaced?: boolean; Moved?: boolean }[] | null = at.Heads.length ? [] : null, said = 'no remote of the repository names where the branch is pushed.';
+    let prs: { number: number; headRefOid: string; Doubt: 'Moved' | 'Unplaced' | 'OtherHead' | null }[] | null = at.Heads.length ? [] : null, said = 'no remote of the repository names where the branch is pushed.';
     for (const base of at.Heads.length ? at.Bases : []) {
       const listed = createGh(runner).json<PullView[]>(['pr', 'list', '--repo', base, '--head', record.Branch, '--state', 'all', '--json', PULL_FIELDS, '--limit', '100'], { Cwd: record.Repository, TimeoutMs: 120_000 });
       if (!listed.Ok || !Array.isArray(listed.Data) || !listed.Data.every(pr => Number.isInteger(pr?.number) && typeof pr.headRefOid === 'string')) {
         prs = null; said = noUserinfo(listed.Detail) || 'its output is not a list of pull requests.';
         break;
       }
-      // A branch of the same name in anyone else's fork is not this run's.
-      // One gh does not place, or places under another name, is kept, so that it is never read as "no pull request".
+      // Nothing gh lists is dropped here unless another query lists it under its own name, so that a rename, a
+      // transfer or an answer without a repository is never read as "no pull request".
       for (const pr of listed.Data) {
         const found = placed(pr);
-        // Asked for `base` and answered from another name, or a head of the pushing owner under another name: renamed.
-        const moved = !!found.Base && found.Base !== base
-          || !!found.Head && !at.Heads.includes(found.Head) && at.Heads.some(head => dirname(head) === dirname(found.Head!));
-        if (!moved && found.Head && !at.Heads.includes(found.Head)) continue;
-        prs!.push({ number: pr.number!, headRefOid: pr.headRefOid!, Unplaced: !found.Base || !found.Head, Moved: moved });
+        const elsewhere = !!found.Base && found.Base !== base;
+        if (elsewhere && at.Bases.includes(found.Base!)) continue;
+        const Doubt = elsewhere ? 'Moved' : !found.Base || !found.Head ? 'Unplaced' : at.Heads.includes(found.Head) ? null : 'OtherHead';
+        prs!.push({ number: pr.number!, headRefOid: pr.headRefOid!, Doubt });
       }
     }
     // With no remote, and no GH_REPO naming one for gh, there is no pull request to find.
     if (!prs && (process.env.GH_REPO || ask(['remote']).stdout.trim())) {
       throw new Refusal('GhFailed', 'gh pr list gave no list, so whether commit ' + commit + ' already has a pull request is not known: ' + said + ' Run --show again once gh works; a pull request you know is this delivery\'s is recorded with --delivered ' + record.Run + ' --pull-request <n> --attest "<how you know>", and where none can be opened, record the commit with --commit ' + commit + ' and stop there: --show keeps refusing, and nothing more is needed.');
     }
-    for (const pr of (prs ?? []).sort((a, b) => a.number - b.number)) {
+    // Those gh places where this run delivers come first, so a doubtful one never hides a good one.
+    for (const pr of (prs ?? []).sort((a, b) => Number(!!a.Doubt) - Number(!!b.Doubt) || a.number - b.number)) {
+      // A branch of the same name in another repository is someone else's unless it holds this very commit and a
+      // pushed repository now goes by another name; its head is not fetched.
+      if (pr.Doubt === 'OtherHead' && (pr.headRefOid !== commit || at.Heads.every(head => currentName(record, head, runner) === head))) continue;
       if (pr.headRefOid !== commit && ask(['rev-parse', '--verify', '--quiet', `${pr.headRefOid}^{commit}`]).code !== 0) {
         // Pushed to from elsewhere, so not held here: fetch the objects only, since only they can answer.
         const got = fetchObjects(record, pr.headRefOid, runner);
         if (!got.Ok) throw new Refusal('GitFailed', `git ${got.Args.join(' ')} failed (${got.Code}), so pull request ${pr.number} cannot be compared with ${commit}: ${got.Said}. If that pull request is this delivery's, record it with --delivered ${record.Run} --pull-request ${pr.number} --attest "<how you know>"; if not, make git ${got.Args.join(' ')} work and run --show again.`);
       }
       if (pr.headRefOid === commit || ask(['merge-base', '--is-ancestor', commit, pr.headRefOid]).code === 0) {
-        if (pr.Moved) throw new Refusal('GhFailed', `gh answers for pull request ${pr.number} under another repository name than the remotes give, as after a rename or transfer. Set the remote's URL to the new name and run --show again.`);
-        if (pr.Unplaced) throw new Refusal('GhFailed', `gh did not say which repository pull request ${pr.number} and its branch are in, so whether it is this delivery's is not known. If it is, record it with --delivered ${record.Run} --pull-request ${pr.number} --attest "<how you know>".`);
+        if (pr.Doubt === 'Unplaced') throw new Refusal('GhFailed', `gh did not say which repository pull request ${pr.number} and its branch are in, so whether it is this delivery's is not known. If it is, record it with --delivered ${record.Run} --pull-request ${pr.number} --attest "<how you know>".`);
+        if (pr.Doubt) throw new Refusal('GhFailed', `gh answers for pull request ${pr.number} under another repository name than the remotes give, as after a rename or transfer. Set the remote's URL to the new name and run --show again.`);
         pullRequest = String(pr.number); break;
       }
     }
