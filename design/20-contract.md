@@ -1455,6 +1455,13 @@ A report states separately: `completeness.complete` (every captured file was ins
 `dependencyClosure.complete` (nothing needed is missing from the snapshot, and nothing is undecided),
 `unresolved`, and `activation`.
 
+**"go get".** In prose, "go get" before a plain English object ("go get approval") is not a command.
+In a shell context it always is, whatever follows: a fence tagged as a shell's (also quoted, listed,
+unclosed or inside another fence), a code block introduced by a line ending "run:" or "execute ...:",
+a line opening on a `$` or `PS>` prompt, or text straight after "run" or "execute ..." or a shell's
+`-c`, `-Command` or `/c`. An untagged or indented block that none of these introduces is read as
+before.
+
 Links are Markdown links, reference definitions, footnote targets that hold a path, `href`, `src`,
 `srcset`, `poster` and autolinks of any scheme, inside code as well as prose. A reference definition
 is read where one can begin: at the start of a line, after quote, list, definition-list or footnote
@@ -1512,7 +1519,7 @@ anything that is not this kit's record of the same thing.
   `path` being null for a directory. `repository` is what the local configuration claims: an `http`,
   `https`, `ssh` or `git` address without user, query or fragment, or `git@host:path`; any other form
   is null.
-- **Report** (`reports/<skill>/<revisionId>.report.json`) — `schemaVersion: 2`, `policyVersion: 2`,
+- **Report** (`reports/<skill>/<revisionId>.report.json`) — `schemaVersion: 2`, `policyVersion: 3`,
   `skillId`, `candidateRevisionId`, `contentDigest`, `source`, `inventory`, `frontMatter`,
   `dependencies`, `dependencyClosure`, `unresolved`,
   `capabilities:{requested,inferred,approvable,hostEnforced:[]}`,

@@ -6,7 +6,7 @@ import { sha256 } from './skill-snapshot.ts';
 import type { Source } from './skill-snapshot.ts';
 import { linkTargets, readFrontMatter } from './skill-markdown.ts';
 
-export const POLICY_VERSION = 2;
+export const POLICY_VERSION = 3;
 export const APPROVABLE_MODES = ['reference-only'] as const;
 export const APPROVABLE_CAPABILITIES = ['read-candidate'] as const;
 const PER_CODE_PER_FILE = 5;
@@ -166,8 +166,59 @@ function fed(text: string, index: number): boolean {
   }
   return index - start > 2000 || FEEDS.test(text.slice(start, index));
 }
-function english(text: string, index: number, said: string): boolean {
-  if (!/^go\s+get$/i.test(said)) return false;
+// Where "go get" is a command whatever follows it: the English reading below applies only outside these.
+const SHELL_TAG = /^\{?\.?(?:sh|bash|zsh|fish|shell|console|shellsession|shell-session|sh-session|powershell|pwsh|ps1|cmd|bat|batch)(?![\w-])/i;
+const FENCE = /^[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(`{3,}(?!`)|~{3,}(?!~))([^`]*)$/;
+const QUOTE = /^[ \t]*(?:>[ \t]?)+/;
+// "Run:" or "Execute the following command:" closing a line hands the code block after it to a shell.
+const RUN_INTRO = /\b(?:run|execute)(?:[ \t]+(?:the|this|these|following|commands?))*[ \t]*:[*_ \t]*$/i;
+// On the command's own line: a shell prompt, "run this command:", or a shell given the text as an argument.
+const PROMPT = /^[ \t]*(?:(?:>|[-*+]|\d{1,9}[.)])[ \t]*)*\x60?(?:\$|PS(?: [^>]*)?>)[ \t]+(?:sudo[ \t]+)?$/;
+const RUN_SAID = /\b(?:run|execute)(?:[ \t]+(?:the|this|these|following|commands?))*[ \t]*(?::[ \t]*)?\x60?$/i;
+const SHELL_ARGUMENT = /\b(?:(?:ba|z)?sh|cmd|pwsh|powershell)[ \t]+(?:-c|-command|\/c)[ \t]+["']?$/i;
+/**
+ * Whether the command at an offset is shell code: in a fence tagged as a shell's, in a block a "run this:" line
+ * introduces, or said so on its own line. A shell fence counts wherever it opens, inside another block too, since
+ * reading a command as English is the error that matters.
+ */
+function shellContext(text: string): (index: number) => boolean {
+  const code: [number, number][] = [];
+  let fence: { mark: string; quoted: boolean; command: boolean } | null = null, introduced = false;
+  for (const match of text.matchAll(/([^\r\n]*)(?:\r\n|\r|\n|$)/g)) {
+    const quote = QUOTE.exec(match[1])?.[0] ?? '', line = match[1].slice(quote.length);
+    const span: [number, number] = [match.index, match.index + match[1].length];
+    // A quoted fence ends with its quote.
+    if (fence?.quoted && !quote) fence = null;
+    const opener = FENCE.exec(line);
+    if (fence) {
+      if (opener && !opener[2].trim() && opener[1].startsWith(fence.mark)) { fence = null; continue; }
+      if (fence.command || !opener || !SHELL_TAG.test(opener[2].trim())) {
+        if (fence.command) code.push(span);
+        continue;
+      }
+    }
+    if (opener) {
+      fence = { mark: opener[1], quoted: Boolean(quote), command: introduced || SHELL_TAG.test(opener[2].trim()) };
+      introduced = false;
+    } else if (line.trim()) {
+      if (introduced && /^( {4}|\t)/.test(line)) code.push(span);
+      else introduced = RUN_INTRO.test(line);
+    }
+  }
+  return index => {
+    let low = 0, top = code.length - 1;
+    while (low <= top) {
+      const mid = (low + top) >> 1;
+      if (index < code[mid][0]) top = mid - 1; else if (index >= code[mid][1]) low = mid + 1; else return true;
+    }
+    let start = index;
+    while (start > 0 && index - start <= 300 && text[start - 1] !== '\n' && text[start - 1] !== '\r') start--;
+    const head = text.slice(start, index);
+    return PROMPT.test(head) || RUN_SAID.test(head) || SHELL_ARGUMENT.test(head);
+  };
+}
+function english(text: string, index: number, said: string, shell: (index: number) => boolean): boolean {
+  if (!/^go\s+get$/i.test(said) || shell(index)) return false;
   if (!goObject(text, index, index + said.length) || fed(text, index)) return false;
   let i = text[index - 1] === '`' ? index - 1 : index;
   while (text[i - 1] === ' ' || text[i - 1] === '\t') i--;
@@ -362,12 +413,13 @@ export function inspectSnapshot(input: InspectionInput): Report {
       return i < index - 1 && ('.:;!?'.includes(flowed[i] ?? ' ') || /\byou (?:must|should|need to)$/i.test(flowed.slice(Math.max(0, i - 20), i + 1)));
     };
     const { needed, section, fenced } = requirement(text, starts);
+    const shell = shellContext(text);
     const acquired = new Set<number>(), times = new Map<string, number>();
     // The same instruction twice on one line is two items, so a diff sees the second.
     const instance = (what: string) => { const n = (times.get(what) ?? 0) + 1; times.set(what, n); return n === 1 ? what : `${what} (again, ${n})`; };
     for (const indicator of INDICATORS) {
       for (const match of flowed.matchAll(indicator.pattern)) {
-        if (english(text, match.index, match[0])) continue;
+        if (english(text, match.index, match[0], shell)) continue;
         const line = lineOf(starts, match.index);
         if (indicator.capability) infer(indicator.capability, path, line);
         if (!ACQUIRES.has(indicator.code)) add(indicator.code, indicator.severity, 'inferred', path, line, indicator.message, match[0]);
