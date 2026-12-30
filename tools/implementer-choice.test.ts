@@ -4,7 +4,9 @@ import { mkdirSync, readFileSync, symlinkSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chooseImplementer, failedChoice } from './implementer-choice.ts';
+import { adoptChoice, chooseImplementer, clearChoice, failedChoice, readStored, setChoice } from './implementer-choice.ts';
+import { run } from './lib/process.ts';
+import type { ProcessResult, Runner } from './lib/process.ts';
 import { readLocalEngines } from './lib/local-engines.ts';
 import { put, removeTree, temp } from './lib/fixtures.ts';
 
@@ -429,4 +431,99 @@ test('an unexpected read error becomes an Unavailable answer with its reason', (
   assert.equal(fromError.Unavailable, 'The choice could not be read: boom');
   assert.equal(fromError.Choice, null); assert.equal(fromError.Held, false);
   assert.equal(failedChoice('plain text').Unavailable, 'The choice could not be read: plain text');
+});
+
+// ---- AK-A05: unreadable configuration is never read as nothing stored ----------------------------
+const corrupt = (at: string) => writeFileSync(join(at, '.git', 'config'), readFileSync(join(at, '.git', 'config'), 'utf8') + '[bad\n');
+const engines = () => readLocalEngines(homeWith(one));
+const seam = (when: (args: string[]) => boolean, result: Partial<ProcessResult> = {}): Runner => (command, args, options) =>
+  when(args) ? { code: 128, stdout: '', stderr: 'fatal: injected failure', found: true, ...result } : run(command, args, options);
+const listing = (args: string[]) => args.includes('--get-regexp');
+const config = (at: string) => readFileSync(join(at, '.git', 'config'), 'utf8');
+
+test('AK-A05 a corrupted git config refuses read, set, clear and adopt, and nothing is written', async () => {
+  const { main, home } = kept();
+  try {
+    const id = (await say(['--set', 'local:a'], home, main)).json.Assignment as string;
+    corrupt(main); const before = config(main);
+    for (const args of [[], ['--assignment', id], ['--set', 'session', '--assignment', id], ['--set', 'session', '--replace'], ['--clear', '--assignment', 'wrong'], ['--clear', '--assignment', id], ['--adopt']]) {
+      const refused = await say(args, home, main);
+      assert.equal(refused.code, 1, args.join(' ')); assert.equal(refused.json.Choice, null); assert.equal(refused.json.Assignment, null);
+      assert.match(String(refused.json.Unavailable), /git/, args.join(' '));
+      assert.doesNotMatch(refused.stderr + JSON.stringify(refused.json), new RegExp(id));
+      assert.equal(config(main), before);
+    }
+    const named = await say(['--request', 'session'], home, main);
+    assert.equal(named.code, 0, 'a request that needs no stored value is still answered');
+  } finally { removeTree(main); removeTree(home); }
+});
+
+test('AK-A05 a failed or terminated read, listing or lock lookup refuses the change', async () => {
+  const { main, home } = kept();
+  try {
+    const { Engines, Invalid } = engines();
+    const id = setChoice(main, Engines, Invalid, 'local:a', undefined, undefined, false).Assignment!;
+    const before = config(main);
+    for (const result of [{}, { code: 1, stderr: '', noStatus: true }, { code: 1, stderr: "warning: unable to access '.git/config': Permission denied" }]) {
+      let reads = 0;
+      // Fails once, as a transient fault does: the write that would follow must not happen.
+      const once = () => seam(args => listing(args) && reads++ === 0, result);
+      reads = 0; assert.throws(() => setChoice(main, Engines, Invalid, 'session', undefined, undefined, false, once()), /git config/);
+      reads = 0; assert.throws(() => clearChoice(main, 'wrong', once()), /git config/);
+      reads = 0; assert.throws(() => adoptChoice(main, once()), /git config/);
+      const lookup = seam(args => args.includes('--git-common-dir'), result);
+      assert.throws(() => setChoice(main, Engines, Invalid, 'session', undefined, id, false, lookup), /lock/);
+      assert.throws(() => clearChoice(main, id, lookup), /lock/);
+      assert.equal(config(main), before);
+    }
+  } finally { removeTree(main); removeTree(home); }
+});
+
+test('AK-A05 a kill at any write leaves nothing another choice can be read from', () => {
+  const { Engines, Invalid } = engines();
+  const writes = (args: string[]) => args.includes('config') && !listing(args);
+  const dieAt = (n: number): Runner => { let count = 0; return seam(args => writes(args) && count++ >= n); };
+  const rig = () => {
+    const main = repo();
+    const id = setChoice(main, Engines, Invalid, 'local:a', undefined, undefined, false).Assignment!;
+    setChoice(main, Engines, Invalid, 'local:a', 'S7', id, false);
+    return { main, id };
+  };
+  for (const [name, act, limit] of [
+    ['replace', (main: string, _id: string, runner: Runner) => setChoice(main, Engines, Invalid, 'session', undefined, undefined, true, runner), 8],
+    ['clear', (main: string, id: string, runner: Runner) => clearChoice(main, id, runner), 5],
+  ] as const) {
+    for (let n = 0; n < limit; n++) {
+      const { main, id } = rig();
+      try {
+        try { act(main, id, dieAt(n)); } catch { /* the kill */ }
+        const stored = readStored(main);
+        // Either the old assignment still stands whole, or nothing is active, or the new one stands whole.
+        if (stored.Assignment === id) assert.deepEqual([stored.Value, stored.Slices], ['local:a', { S7: 'local:a' }], `${name} at ${n}`);
+        else if (stored.Assignment !== null) assert.deepEqual([stored.Value, stored.Slices], ['session', {}], `${name} at ${n}`);
+        const fresh = setChoice(main, Engines, Invalid, 'session', undefined, stored.Assignment ?? undefined, false);
+        assert.equal(fresh.Held, false);
+        if (stored.Assignment === null) assert.deepEqual(readStored(main).Slices, {}, `${name} at ${n}: a stale slice writer became active`);
+      } finally { removeTree(main); }
+    }
+  }
+});
+
+test('AK-A05 stale keys with no assignment are inert, and a new assignment does not take them up', () => {
+  const main = repo(); const { Engines, Invalid } = engines();
+  try {
+    git(main, 'config', '--local', 'agentkit.implementer', 'local:a'); git(main, 'config', '--local', 'agentkit.S7.implementer', 'local:a');
+    assert.equal(readStored(main).Assignment, null);
+    setChoice(main, Engines, Invalid, 'session', undefined, 'stale-id', false);
+    const stored = readStored(main);
+    assert.equal(stored.Value, 'session'); assert.deepEqual(stored.Slices, {});
+  } finally { removeTree(main); }
+});
+
+test('AK-A05 a key stored twice is refused as unreadable state', () => {
+  const main = repo();
+  try {
+    git(main, 'config', '--local', 'agentkit.implementerAssignment', 'one'); git(main, 'config', '--local', '--add', 'agentkit.implementerAssignment', 'two');
+    assert.throws(() => readStored(main), /more than once/);
+  } finally { removeTree(main); }
 });
