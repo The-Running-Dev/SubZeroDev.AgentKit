@@ -269,3 +269,15 @@ test('cleanup keeps a new pointer branch that a checkout whose folder is gone is
   restoreHead({ Worktree: worktree, Branch: 'work/w1' } as RunRecord, { StartHead: start } as Attempt, before);
   assert.equal(git(main, 'symbolic-ref', '--no-recurse', 'refs/heads/late'), 'refs/heads/main');
 });
+
+test('cleanup removes a new branch that a bare repository\'s HEAD names', () => {
+  const { base, main } = repo();
+  const bare = join(base, 'bare'), worktree = join(base, 'bare-run');
+  git(base, 'clone', '-q', '--bare', main, bare);
+  git(bare, 'worktree', 'add', '-q', '-b', 'work/b1', worktree, 'main');
+  git(bare, 'symbolic-ref', 'HEAD', 'refs/heads/nothing');
+  const before = refsOf(worktree);
+  git(worktree, 'branch', 'nothing');
+  restoreHead({ Worktree: worktree, Branch: 'work/b1' } as RunRecord, { StartHead: git(worktree, 'rev-parse', 'HEAD') } as Attempt, before);
+  assert.ok(!('refs/heads/nothing' in refsOf(worktree)));
+});

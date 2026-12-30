@@ -928,6 +928,6 @@ was filed as [#291](../../issues/291) and is implemented, inverting S32.6's reco
 
 **Context.** `git worktree list` names the branch a checkout's HEAD resolves to, so a branch made after an attempt started that points at another ref, and is checked out, was removed from under that checkout (#719).
 
-**Decision.** It is kept, as any branch another checkout is on is, with the new pointers it goes through. Each other HEAD is asked for the ref it names. On Windows a git ended from outside has an exit status and can still read as a plain "no"; that is left as a known limit.
+**Decision.** It is kept, as any branch another checkout is on is, with the new pointers it goes through, and the attempt's detail names them. Each other HEAD is asked for the ref it names, but a bare repository's, which checks nothing out. On Windows a git ended from outside has an exit status and can still read as a plain "no"; that is left as a known limit.
 
 **Rejected.** Removing it and reporting it, which leaves the checkout on a branch with no commit. Guessing that an exit status of 1 was a kill, which is also git's ordinary "no".

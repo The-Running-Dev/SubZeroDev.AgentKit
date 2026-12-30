@@ -399,7 +399,9 @@ function newUnderCheckouts(worktree: string, before: Record<string, string>, run
   if (asked.code !== 0) throw gitFailed(worktree, `git rev-parse --git-dir failed (${asked.code}): ${noUserinfo(asked.stderr.trim())},`);
   const own = realPath(resolve(worktree, asked.stdout.trim())), linked = join(common, 'worktrees');
   const out = new Set<string>();
-  for (const folder of [common, ...(existsSync(linked) ? readdirSync(linked).map(name => join(linked, name)) : [])]) {
+  // Git lists a bare repository first and as one: its HEAD says where new branches go, and checks nothing out.
+  const bare = /^bare\r?$/m.test(listing(worktree, ['worktree', 'list', '--porcelain'], runner).split(/\r?\n\r?\n/)[0]);
+  for (const folder of [...(bare ? [] : [common]), ...(existsSync(linked) ? readdirSync(linked).map(name => join(linked, name)) : [])]) {
     if (!existsSync(join(folder, 'HEAD')) || realPath(folder) === own) continue;
     let name = oneStep(worktree, 'HEAD', runner, folder);
     for (let hop = 0; hop < 5 && name !== undefined && !(name in before); hop++) {
@@ -418,8 +420,11 @@ function follow(refs: Record<string, string>, value: string | undefined): string
 /** A ref that was a commit and is now a pointer to none: as good as gone. */
 const broken = (before: string, now: Record<string, string>, name: string) => !pointsElsewhere(before) && now[name] !== before && follow(now, now[name]) === undefined;
 
-/** What cleanup could not do, the branches and tags it made again, and those gone or moved since the start that it left so. */
-export interface Cleanup { Refused: string[]; Made: string[]; Gone: string[]; Moved: string[] }
+/**
+ * What cleanup could not do, the branches and tags it made again, those gone or moved since the start that it left so, and
+ * the new pointer branches it kept for the checkout on them.
+ */
+export interface Cleanup { Refused: string[]; Made: string[]; Gone: string[]; Moved: string[]; Kept: string[] }
 
 /**
  * Puts back the refs a check changed: one it made is removed, and one it made point at another ref, pointed elsewhere
@@ -428,7 +433,7 @@ export interface Cleanup { Refused: string[]; Made: string[]; Gone: string[]; Mo
  * left. Every ref is tried.
  */
 function restoreRefs(w: string, refsBefore: Record<string, string>, owned: Record<string, string>, moved: boolean, runBranch: string, runner: Runner): Cleanup {
-  const out: Cleanup = { Refused: [], Made: [], Gone: [], Moved: [] };
+  const out: Cleanup = { Refused: [], Made: [], Gone: [], Moved: [], Kept: [] };
   let changed = false;
   // Seen before the writes below can mend one through another ref: git then lists that checkout on the other.
   const stuck = new Set<string>();
@@ -443,7 +448,10 @@ function restoreRefs(w: string, refsBefore: Record<string, string>, owned: Recor
   };
   // --no-deref, and symbolic-ref for a pointer: a ref pointed at another must not have that other written over or deleted.
   const write = (name: string, value: string) => git(`${name} was not put back (it held ${noUserinfo(value)})`, pointsElsewhere(value) ? ['symbolic-ref', name, value.slice(5)] : ['update-ref', '--no-deref', name, value]);
-  for (const name of made) if (!held.has(name)) git(`${name} was not removed`, ['update-ref', '--no-deref', '-d', name]);
+  for (const name of made) {
+    if (held.has(name)) out.Kept.push(name);
+    else git(`${name} was not removed`, ['update-ref', '--no-deref', '-d', name]);
+  }
   for (const [name, value] of Object.entries(owned)) {
     const before = refsBefore[name];
     if (before === undefined || before === value || name === runBranch) continue;
@@ -470,7 +478,7 @@ function restoreRefs(w: string, refsBefore: Record<string, string>, owned: Recor
 export function restoreHead(run_: RunRecord, attempt: Attempt, refsBefore: Record<string, string>, runner: Runner = run): Cleanup {
   const w = wt(run_), branch = `refs/heads/${run_.Branch}`;
   const owned = ownedRefs(w, runner); // listed before anything is changed, so a listing git cannot give changes nothing
-  if (!existsSync(w)) return { Refused: [], Made: [], Gone: [], Moved: [] };
+  if (!existsSync(w)) return { Refused: [], Made: [], Gone: [], Moved: [], Kept: [] };
   const attached = gitIn(w, ['symbolic-ref', 'HEAD', branch], runner);
   const cleanup = restoreRefs(w, refsBefore, owned, true, branch, runner);
   const put = gitIn(w, ['update-ref', '--no-deref', branch, attempt.StartHead], runner);
@@ -531,6 +539,7 @@ export function endAttempt(home: string, record: RunRecord, attempt: Attempt, ou
     cleanup = restoreRefs(wt(record), refsBefore, after, false, `refs/heads/${record.Branch}`, runner);
     for (const [name, value] of Object.entries(after)) {
       if (result !== 'Finished') break;
+      if (cleanup.Kept.includes(name)) continue; // a checkout's: said below, and no more a move than its plain branch is
       const before = refsBefore[name];
       // Said as undone only where cleanup did not report the ref.
       const undone = (how: string) => cleanup.Refused.some(line => line.startsWith(`${name} `)) ? '.' : how;
@@ -546,6 +555,7 @@ export function endAttempt(home: string, record: RunRecord, attempt: Attempt, ou
   if (cleanup.Made.length) detail = `${detail} Made again: ${cleanup.Made.join(', ')}.`.trim();
   if (cleanup.Gone.length) detail = `${detail} Gone since the attempt started and left so: ${cleanup.Gone.join(', ')}.`.trim();
   if (cleanup.Moved.length) detail = `${detail} Moved since the attempt started and left so: ${cleanup.Moved.join(', ')}.`.trim();
+  if (cleanup.Kept.length) detail = `${detail} Made since the attempt started and kept, as another checkout is on them: ${cleanup.Kept.join(', ')}.`.trim();
   if (cleanup.Refused.length) detail = `${detail} Cleanup did not finish: ${cleanup.Refused.join('; ')}.`.trim();
   const end = snapshotFiles(wt(record));
   attempt.ChangedFiles = changedBetween(readStartFiles(home, record, attempt.Number), { ...end, ...ignoredFiles(wt(record)) });

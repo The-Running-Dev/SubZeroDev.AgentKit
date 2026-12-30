@@ -1496,3 +1496,21 @@ test('in a reftable repository cleanup finds dangling and looped symrefs, and pu
     if (format === undefined) delete process.env.GIT_DEFAULT_REF_FORMAT; else process.env.GIT_DEFAULT_REF_FORMAT = format;
   }
 });
+
+test('a new pointer branch kept for another checkout is said to be kept, not removed', () => cleaning(
+  () => {},
+  (r, record, w, before) => {
+    const other = join(r.Home, 'other-checkout');
+    git(w, 'worktree', 'add', '-q', '--detach', other);
+    git(w, 'symbolic-ref', 'refs/heads/late', 'refs/heads/main');
+    git(other, 'symbolic-ref', 'HEAD', 'refs/heads/late');
+    const kept = /Made since the attempt started and kept, as another checkout is on them: refs\/heads\/late\./;
+    const stayed = end(r, record, before);
+    assert.equal(stayed.Outcome, 'Finished', stayed.Detail); // no start files were saved, so every file reads as changed
+    assert.match(stayed.Detail, kept);
+    assert.doesNotMatch(stayed.Detail, /removed/);
+    git(w, 'checkout', '-q', '--detach');
+    const moved = end(r, record, before);
+    assert.equal(moved.Outcome, 'HeadMoved', moved.Detail);
+    assert.match(moved.Detail, kept);
+  }));
