@@ -70,7 +70,7 @@ test('S63.1 implement asks implementer-choice.ts first and makes no other call f
 test('S63.4 implement reports an unavailable engine and never falls back to the session', () => assert.match(implement, /\*\*`Unavailable` is set\*\* \(exit 1\): report it in full and stop\. Never fall back to the session\./));
 test('S63.5 implement runs the attempt in the background, has opus read the diff before anything runs, then checks itself and says the attempt\'s own checks ran earlier', () => {
   assert.match(implement, /Run `--attempt <run>` in the background/);
-  assert.match(implement, /Start a subagent on `opus`, read-only[^\n]*it runs nothing\. Then record it: `--reviewed <run> --reviewer opus --snapshot <EndSnapshot>`/);
+  assert.match(implement, /Start a subagent on `opus`, read-only[^\n]*it runs nothing\. Then record it: `--reviewed <run> --reviewer opus --snapshot <CurrentSnapshot>`/);
   assert.match(implement, /run the project's checks[^\n]*The checks the attempt ran inside the engine ran before the review and prove nothing about it; say so in the report/);
 });
 test('S63.5b the reviewer is shown the engine\'s new files as well as the diff, and a trial closes with the reviewer named', () => {

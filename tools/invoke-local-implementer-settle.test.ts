@@ -57,7 +57,8 @@ test('S62 entry point: --prepare, --show, --reviewed, --close, --delivered, --pr
     const closed = await out(['--close', p.Run, '--result', 'accepted', '--reviewer', 'opus', '--findings-file', findings]);
     assert.deepEqual([closed.State, closed.Delivery, closed.EngineLine], ['Closed', 'Pending', 'Engine: local1, model coding, 1 local attempt.']);
     assert.equal((await out(['--prepare', '--engine', 'local1', '--request-file', file, '--repo-root', r.Repo])).State, 'Undelivered');
-    assert.equal((await out(['--delivered', p.Run, '--pull-request', '5'])).State, 'Pending');
+    assert.equal((await out(['--delivered', p.Run, '--pull-request', '5'], 1)).Code, 'DeliveryUnverified');
+    assert.equal((await out(['--delivered', p.Run, '--pull-request', '5', '--attest', 'seen on the web'])).State, 'Pending');
     // A rejected second run is continued with --again, then removed.
     const q0 = recordOf(r, p.Run); void q0;
     const second = { ...r.Request, Work: 'w2', Branch: 'work/w2' };

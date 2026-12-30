@@ -4,7 +4,7 @@ import { execFile, spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { attempt, prepare } from './invoke-local-implementer.ts';
+import { attempt, prepare, remove } from './invoke-local-implementer.ts';
 import { claude, filesUnder, KEY, quiet, recordOf, rig } from './lib/local-rig.ts';
 import { removePath } from './lib/held-files.ts';
 import type { Rig } from './lib/local-rig.ts';
@@ -127,8 +127,12 @@ test('S61.1 a prepare that is still running is ended by its token before anythin
     assert.equal(JSON.parse(readFileSync(file, 'utf8')).State, 'Preparing');
     killed = []; let gone = false;
     const obliging: ProcessApi = { List: () => gone ? [] : [survivor], Kill: pid => { killed.push(pid); gone = true; } };
+    // With the process gone the folder still holds a file git cannot account for, so it takes the user's word.
+    await refused(() => prepare({ ...r.Deps, Api: obliging }, r.Repo, 'local1', r.Request, false), 'NotOwner');
+    assert.deepEqual(killed, [777001]); assert.ok(existsSync(join(rec.Worktree, 'keep.txt')));
+    remove({ ...r.Deps, Api: obliging }, rec.Run, true);
     const p = prepare({ ...r.Deps, Api: obliging }, r.Repo, 'local1', r.Request, false);
-    assert.deepEqual(killed, [777001]); assert.equal(recordOf(r, p.Run).State, 'Open');
+    assert.equal(recordOf(r, p.Run).State, 'Open');
   } finally { await r.Done(); }
 });
 

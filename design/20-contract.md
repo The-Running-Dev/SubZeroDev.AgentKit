@@ -107,7 +107,7 @@ surface is `git show v2026.09.24:design/20-contract.md`.
 | `memorykit.ts` | `--action`, `[--project --namespace --kind --content --reason --evidence --statement --accept --id --expected-revision --verification --text --limit --include-candidates --max-bytes --host --hook --filter-kind --cursor --preview-chars --select]` | Project memories through MemoryKit's CLI: `remember` / `recall` / `show` / `correct` / `accept` / `context`, plus an interactive browse flow: `capabilities` (installed version and whether `browse` is supported / unsupported / unknown, from `setup --help`), `browse` (one bounded page of summaries, each with a preview of at most 256 characters that is unfenced untrusted data, candidate previews only with `--include-candidates`) and `select` (`--select <id>@<revision>`, the only step that inserts text: each id is re-read and inserted only if still this project's, active, unsuperseded, accepted and at that revision, else listed in `Rejected`). Browse and select are never run by a hook; an authorization or provider failure is reported as it is with no fallback read, and only an unknown `browse` command is `BrowseUnsupported`. `State` Persisted / Replayed / Unchanged / Found / Context / Omitted / Empty / Capabilities / Browsed / Selected / Rejected / Failed / NotConfigured; exit 0 / 1 (Failed) / 2 (NotConfigured). With `--hook` it reads the host's event on stdin: `context` (SessionStart) prints only `hookSpecificOutput.additionalContext` JSON or nothing; `checkpoint` (PreCompact, hook only) records the transcript's last assistant message as a candidate `handoff` and prints nothing; a failure (including an unreadable transcript, `TranscriptUnavailable`) is stderr and exit 1, never exit 2; without a config it does nothing and writes nothing; otherwise every run appends one line to `memorykit.log` beside the config |
 | `model-profile.ts` | `[--profile --provider --model --effort --list --set-override --clear-override --verify-active]` | Resolves a task profile from `policy/model-profiles.json` and the user's overrides to a model and effort per provider, and checks it against what the host would use (Claude Code's user and managed model settings, the Codex model cache): `Validation` verified / unverified / refused; never substitutes a fallback. `--list`, `--set-override`, `--clear-override` and `--verify-active` (the executing transcript's active model against the request — the subagent's own when one is running it) are mutually exclusive; exit 1 when any provider is refused |
 | `local-engines.ts` | `[--check <name>]` | Lists the engines in `localEngines` of `~/.agent-kit-state/config.json` as `Engines` and `Invalid` (an entry with a fault is `Invalid`, never on); `--check` says whether one engine's key file is private (`KeyFile`: `Ok`, `None`, `KeyFileMissing`, `KeyFileUnsafe`) and whether its address answers (`Reachable`, a redirect is not). Read-only; never prints a key. Exit 0; 1 when `--check` finds a fault; 2 on a bad argument |
-| `invoke-local-implementer.ts` | `--prepare --engine <name> --request-file <path> [--trial] [--again] [--repo-root]`, `--attempt <run> [--findings-file <path>]`, `--reviewed <run> --reviewer <name> --snapshot <hash>`, `--close <run> --result <accepted or rejected> --reviewer <name> [--findings-file <path>]`, `--delivered <run> [--commit <sha>] [--pull-request <n>]`, `--show <run>` or `--remove <run> [--discard]` | `--prepare` writes the run record and makes its worktree (`Prepared`, with the `Run`), returns an open run (`Open`) or an accepted run not yet delivered (`Undelivered`), and with `--again` moves a spent or rejected run's worktree to a new run; `--attempt` runs the client once against the engine in that worktree, with a scrubbed environment, a scoped home and only the listed commands, adding the findings after the task, and prints `State` (`Finished` or `Failed`), `Outcome`, `AttemptsLeft`, `ChangedFiles`, `Refused` and `Detail`; `--reviewed`, `--close`, `--delivered`, `--show` and `--remove` record the review, close the run with the engine line, record the delivery, report the run and take away its worktree. A refusal is `{State:"Refused", Code}` and starts no process; it never prints a key. Exit 0; 1 for a `Failed` attempt or a refusal; 2 on a bad argument |
+| `invoke-local-implementer.ts` | `--prepare --engine <name> --request-file <path> [--trial] [--again] [--repo-root]`, `--attempt <run> [--findings-file <path>]`, `--reviewed <run> --reviewer <name> --snapshot <hash>`, `--close <run> --result <accepted or rejected> --reviewer <name> [--findings-file <path>]`, `--delivered <run> [--commit <sha>] [--pull-request <n>] [--attest <reason>]`, `--show <run>` or `--remove <run> [--discard]` | `--prepare` writes the run record and makes its worktree (`Prepared`, with the `Run`), returns an open run (`Open`) or an accepted run not yet delivered (`Undelivered`), and with `--again` moves a spent or rejected run's worktree to a new run; `--attempt` runs the client once against the engine in that worktree, with a scrubbed environment, a scoped home and only the listed commands, adding the findings after the task, and prints `State` (`Finished` or `Failed`), `Outcome`, `AttemptsLeft`, `ChangedFiles`, `Refused` and `Detail`; `--reviewed`, `--close`, `--delivered`, `--show` and `--remove` record the review, close the run with the engine line, record the delivery, report the run and take away its worktree. A refusal is `{State:"Refused", Code}` and starts no process; it never prints a key. Exit 0; 1 for a `Failed` attempt or a refusal; 2 on a bad argument |
 | `implementer-choice.ts` | `[--repo-root] [--slice S<n>] [--request local, session, <engine> or local:<engine>] [--assignment <id>] [--set session or local:<engine>] [--replace] [--clear] [--adopt]` | Decides who writes a change from the engines in `localEngines`, the request and the choice kept in the repository's git config: `Choice` (`session` or `local:<engine>`, null when the user must be asked), `Source` (`Request`, `Slice`, `Assignment`, `NoEngine` or `None`), `Ask` with `Options` (the engines switched on, then `session`, no default; never set when the caller's identifier matches a stored value), `Unavailable` (why a named or stored engine cannot be used; the caller reports it and never falls back to the session), `Assignment` (the identifier `--set` made, or `--adopt` returned, or the caller's own echoed on a read; null otherwise) and `Held` (a value is stored under another identifier, or the caller has none; `Options` then lists the engines on and `session`, and with no engine on a plain read answers `session` instead). With no engine on and none named the answer is `session`. A read starts nothing and writes nothing; `--set`, `--clear` and `--adopt` are one at a time and take no `--request`. A `--set` with `--slice` on a repository that stores no assignment is `Unavailable` and writes nothing. Stored keys are absent only when git says so with no error: a git config, or a lock directory, that cannot be read is `Unavailable` and nothing is changed; so is a key stored twice. A request that names the writer reads nothing stored. A new assignment's identifier is written last and a clear removes it first, so an interrupted write leaves no active part of one. Exit 0; 1 when `Unavailable` or `Held` is set; 2 on a bad argument |
 | `skill-intake.ts` | `stage`, `inspect`, `review`, `approve`, `activate`, `verify`, `read`, `revoke`, `list`, `diff` or `migrate`; `--skill`, `--revision`, `--digest`, `--from`, `--to`, `--git` with `--commit` and `--path`, or `--directory`, `--mode`, `--capabilities`, `--file`, `[--home]` | Captures a third-party skill into quarantine, reports on it, and approves and reads back text; runs nothing from it. The commands, states and errors are in § *Round 2026-12-25 — Skill Intake*; exit 0 / 1 (Refused) / 2 |
 | `conversation.ts` | `--archive-root`, `--request-file` | Fork / attach / return of a conversation branch in a private Notes archive: `State` Forked / Attached / Returned with `BranchId`, `Revision`, `Manifest`, `Note`, `Sources`, `Packet`, `Persistence` |
@@ -1070,8 +1070,16 @@ the files the kit writes, this section wins.
   task, and none is in a file the launcher writes from the process's output**, whatever the engine
   sent back. The key is read from its file by a helper Claude Code calls, and every text from the
   process is scrubbed of it, in each of its forms (literal, URL-encoded, base64 and JSON-escaped),
-  before it is written. Maintained by `lib/local-launch.ts` and
-  `lib/local-run.ts`.
+  before it is written. The same goes for what the launcher reads back afterwards: an attempt's
+  `Detail`, `ChangedFiles`, `Refused` and `ReportedModel` are redacted once, after the last text is
+  added, whether it finished or was settled after a crash, and everything the command prints is
+  redacted again. A text may quote any key used in the worktree, by this run or one it continued,
+  so each attempt records its key's identity (`KeyIdentity`) and text is kept only when every one
+  of those keys is still in a configured key file; otherwise it is withheld, in the record, the
+  attempt log, a refusal and `--reviewed` findings or `--attest` reasons alike. What an earlier
+  version wrote without an identity is withheld from what `--show` prints. The start-of-attempt
+  file and ref lists under the run folder hold names as they were, for comparison. Maintained by
+  `lib/local-launch.ts` and `lib/local-run.ts`.
 - **Work gets two local attempts, a trial one.** More needs the user's word, passed as `--again`.
   An attempt counts from the moment its record is written, so one that began always counts, even
   if the launcher died. Maintained by `lib/local-run.ts`, whatever the session remembers.
@@ -1092,10 +1100,30 @@ the files the kit writes, this section wins.
   to adopt.** Maintained by `implementer-choice.ts`.
 - **A worktree is removed only through the one run that owns it, and a run is accepted only on a
   diff that was read.** `Superseded` hands the worktree to the new run, and acceptance needs a
-  review of exactly the snapshot the last attempt ended on. Maintained by `lib/local-run.ts`.
+  review, after the last attempt, of exactly what the worktree holds now. Maintained by
+  `lib/local-run.ts`.
+- **A folder is replaced only when nothing can be lost with it.** Making a worktree again removes a
+  folder only when it is empty, holds only the `.git` file a killed `git worktree add` had begun,
+  or is a clean checkout of the same repository with no ignored files whose head a branch or tag
+  holds. **A run uses only its own worktree**: a linked worktree of the run's repository (by the
+  canonical git common directory), whose git folder is registered back to this path, and, where it
+  is run in or taken over, on the run's branch. That is asked before adoption, an attempt, a
+  review, a permission, settlement and removal; a matching branch name, path or `.git` file proves
+  nothing. A folder that is someone else's (another repository, clone, pointer or worktree) is
+  refused and never removed, `--discard` included, and settlement reads and writes nothing in it.
+  A folder git cannot read, a first preparation that left changes, and a lock other than
+  git's own `initializing` are refused as `NotOwner`. Clean means git was also told to overlook
+  nothing: a file marked `assume-unchanged`, or `skip-worktree` with anything at its path (a link
+  that leads nowhere included, and a path that cannot be looked at), is not clean. The same
+  test guards `--remove` without `--discard` and a delivery commit's `SessionMayRun`. `--remove <run> --discard` is how they are
+  thrown away. Only that worktree's git entry is ever dropped. Maintained by `lib/local-run.ts`.
 - **Nothing the local process wrote is run by the session before a reviewer has read the diff.**
   Maintained by the skills, which run code in the worktree only while `--show` gives
-  `SessionMayRun: true`. This does not cover the checks the local process itself runs during an
+  `SessionMayRun: true`, which is read from the worktree at that moment: it is false once the
+  branch, the head or any tracked or unignored file differs from what was reviewed, or cannot be
+  read. For an accepted run a head that commits exactly the reviewed tree, leaving nothing over,
+  keeps it. Ignored paths are outside this check, and a process of the same user can still change a
+  file after it. This does not cover the checks the local process itself runs during an
   attempt: those execute model-written code, under the user's account, before any review.
 - **Nothing in code, tests or skills names one engine product.**
 
@@ -1204,19 +1232,38 @@ export function startStandIn(steps: StandInStep[]): Promise<{
 //   --attempt <run> [--findings-file <path>]
 //       → { State: 'Finished' | 'Failed', Outcome, AttemptsLeft, ChangedFiles, Refused, Detail }
 //   --reviewed <run> --reviewer <model> --snapshot <hash>     → { State: 'Reviewed' }
-//       <hash> is the EndSnapshot the reviewer was shown. It covers the attempt's number and start
-//       head as well as its content, so a hash from another attempt never matches, whatever the
-//       files hold. A hash that is not the latest attempt's EndSnapshot is refused as ReviewStale.
+//       <hash> is the snapshot of what the worktree holds now: the latest attempt's EndSnapshot, or
+//       --show's CurrentSnapshot once something changed since. It covers the attempt's number and
+//       start head as well as its content, so a hash from another attempt never matches. Any other
+//       hash, a head moved off the start head or another branch is refused as ReviewStale.
 //   --close <run> --result accepted|rejected --reviewer <model> [--findings-file <path>]
 //       → { State: 'Closed', EngineLine }
-//   --delivered <run> [--commit <sha>] [--pull-request <n>]  → { State: 'Pending' | 'Delivered' }
-//       Records what exists, each as soon as it does; Delivered once both are recorded.
-//   --show <run>                    → the engine record, with SessionMayRun and, for an accepted
+//   --delivered <run> [--commit <sha>] [--pull-request <n>] [--attest <reason>]
+//       → { State: 'Pending' | 'Delivered', Evidence }
+//       Records what exists, each as soon as it does; Delivered once both are recorded. A commit is
+//       Verified when it is on the run's branch, follows the latest attempt's StartHead and has the
+//       reviewed tree; a pull request when gh shows it is for that branch and holds the commit. One
+//       that cannot be checked, or a commit on the branch with another tree, needs --attest and is
+//       recorded Attested with the reason. A commit off the branch or not after StartHead, or a
+//       pull request of another repository, branch or head, is DeliveryMismatch whatever the
+//       reason. A Verified value is never replaced (DeliveryConflict), and repeating a recorded
+//       value changes nothing. The one exception is a commit that can no longer be shown to be
+//       the delivery (the commit is pruned, a rebase or amend took it off the branch, or the
+//       branch is deleted and no branch or tag holds the commit): the new one is checked as any commit, so with the branch gone it needs
+//       --attest; the old one and both evidences are kept in ReplacedDeliveries, and the pull
+//       request is recorded again.
+//       Which repository: only the repository's own remotes say, never GH_REPO or gh's
+//       configuration, and gh is always given --repo. The head must be in the repository the
+//       branch is pushed to: branch.<b>.pushRemote or remote.pushDefault where set, else origin's
+//       or branch.<b>.remote's (which may only be what the branch started from). The pull request must be in that repository, origin's, or upstream's, which is
+//       the supported fork workflow. With no remote naming a hosted repository it cannot be
+//       verified, only attested.
+//   --show <run>                    → the engine record, with SessionMayRun, CurrentSnapshot and, for an accepted
 //       run, what the branch and the repository's pull requests already hold (Commit, PullRequest). A
 //       run holding Takes whose prepare.lock has a live holder is reported Preparing and nothing is
 //       written. Commit
 //       is the oldest commit reachable from the branch's head and not from the latest attempt's
-//       StartHead whose tree is that attempt's EndTree, else null, so neither a later commit nor a
+//       StartHead whose tree is the reviewed one (that attempt's EndTree where none was recorded), else null, so neither a later commit nor a
 //       later one that restores the tree replaces it; PullRequest only when it is for this branch and
 //       its head is that commit or descends from it (the lowest number if several)
 //   --remove <run> [--discard]      → { State: 'Removed' }; a Superseded run is refused as NotOwner
@@ -1269,12 +1316,15 @@ SYSTEM or Administrators can read it, or group or others can off Windows.
 `Address`, `Model`, `ClaudeVersion`, `Repository`, `Work`, `Branch`, `Base`, `Worktree` (null on a
 `Superseded` run, whose worktree its successor owns), `PreparePid`, `PrepareStarted` and `PrepareToken` (the launcher preparing it and the random token on its git commands' command lines, while `Preparing`), `Takes` (the earlier run whose worktree this one is taking over, set until the transfer is complete; while set, this run owns the path), `Previous` (the run this one continued, or null),
 `Variables` (names only), `DiffReviewedAt` and `ReviewedSnapshot` (the `EndSnapshot` the reviewer
-was shown; both cleared when an attempt starts), `Review` (`Result`, `Reviewer`, `Findings`, `ClosedAt`), `Delivery` (`None` for a
+was shown) with `ReviewedAttempt`, `ReviewedHead` and `ReviewedTree` (all cleared when an attempt starts), `DeliveryEvidence` (`Verified`, or `Attested` with its reason, for `Commit` and `PullRequest`), `Review` (`Result`, `Reviewer`, `Findings`, `ClosedAt`), `Delivery` (`None` for a
 trial or a rejected run, `Pending` once accepted, `Delivered`), `Commit`, `PullRequest` and
 `Attempts`. Each attempt has `Number`, `StartedAt`, `Token` (random, put on the process's command
 line), `LauncherPid`, `LauncherStarted`, `ChildPid`, `ChildStarted`, `StartHead` (the branch's head
-when the attempt began), `StartSnapshot`, `EndSnapshot` (a hash of the attempt's `Number`, its `StartHead`, and the worktree's tracked and
-untracked content), `EndTree` (the git tree of that content), `InputBytes`, `InputSha256` (of the combined text the engine received), `TaskSha256`, `FindingsSha256`, `Seconds`, `Outcome` (`Running` until it
+when the attempt began), `StartSnapshot`, `EndSnapshot` (a hash of a format line, the attempt's `Number`, its `StartHead`, and each tracked or
+unignored path that is there, with what git would record there: content, executable bit, link target (a file
+is taken as a link only where `core.symlinks` is false), or the head
+and content of a repository inside; null where the worktree could not be read, never read as a
+deletion), `KeyIdentity` (a salted scrypt digest of the key under a version name, never the key; null for none), `EndTree` (the git tree of that content), `InputBytes`, `InputSha256` (of the combined text the engine received), `TaskSha256`, `FindingsSha256`, `Seconds`, `Outcome` (`Running` until it
 ends), `ReportedModel`, `Turns`, `InputTokens`, `OutputTokens`, `ChangedFiles` (against its own
 `StartSnapshot`, and including each change under an ignored path as `ignored:<path>`), `Refused` (tool and input of each refused call, scrubbed) and `Detail` (scrubbed).
 The attempt is written, with the launcher's identity and token, before the process starts, and the
@@ -1318,14 +1368,17 @@ Refusals. None uses an attempt.
 | `CredentialsPresent` | The run's `config/` holds sign-in data, settings, plugins, hooks or MCP servers | Report; stop |
 | `LaneBusy` | Another attempt is running | Wait for it, then retry |
 | `PrepareBusy` | A prepare, a removal or a run record write by a live process holds `prepare.lock`, which every repository shares, or a handover cannot finish yet | Wait for it, then retry |
-| `NotOwner` | `--remove` on a `Superseded` run, or on a run whose worktree another run owns | Remove through the owning run |
-| `ReviewStale` | `--reviewed` names a snapshot that is not the latest attempt's `EndSnapshot` | Read the diff of the latest attempt |
+| `NotOwner` | `--remove` on a `Superseded` run or one whose worktree another run owns; or the folder at a run's worktree path is not its own worktree | Remove through the owning run; move a foreign folder away by hand |
+| `ReviewStale` | `--reviewed` names a snapshot that is not what the worktree holds now, or `--close accepted` finds it changed since the review | Read the diff as it is now and record `CurrentSnapshot` |
+| `SnapshotUnreadable` | A file or folder in the worktree cannot be read | Make it readable and run again |
+| `DeliveryUnverified` | `--delivered` cannot check the value against git or gh, or the commit's tree is not the reviewed one | Record it with `--attest` only if it is known to be the delivery |
+| `DeliveryMismatch`, `DeliveryConflict` | The commit or pull request is shown not to be the run's, or would replace a verified one | Find the right one |
 | `StopUnconfirmed` | A process of a recorded attempt that the launcher found could not be ended (names the process), or no process was found and the worktree's files were still changing after the five-second observation (says none was found and names the path that changed) | Report; stop. The attempt stays `Running`, the lane stays closed and no attempt is used; the next call settles it again |
 | `OpenRunMismatch` | The work has an open run for another engine or run mode (names the run) | Continue that run, or remove it, then retry |
 | `NotOpen` | `--attempt` on a run that is `Preparing`, `Accepted`, `Rejected` or `Superseded` | A defect; stop |
 | `InputTooLarge` | The task exceeds three quarters of the size limit for `contextTokens`, or the findings exceed the last quarter (gives both sizes) | Cut the findings to the failed criteria; a task is the user's to split, so a task that was admitted always leaves room for findings |
 | `Held` | The writer's value belongs to another assignment | Ask the user to adopt or replace it |
-| `ReviewMissing` | `--close accepted` with no `--reviewed` for the latest attempt's `EndSnapshot` | Review the diff first |
+| `ReviewMissing` | `--close accepted` with no `--reviewed` since the latest attempt | Review the diff first |
 | `AttemptsSpent` | Two attempts made, or one for a trial, without `--again` | Stop; the user decides |
 | `WorktreeDirty` | `--remove` without `--discard` and uncommitted changes exist | Ask before discarding |
 
