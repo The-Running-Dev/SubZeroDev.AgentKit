@@ -833,6 +833,16 @@ test('A06 --show refuses when the pushed repository now belongs to another owner
   assert.match((await refused(() => show({ ...r.Deps, Runner: gh }, id), 'GhFailed')).message, /remote's URL/);
 }));
 
+for (const to of ['o/renamed', 'newowner/r']) {
+  test(`A06 --show sees ${to} as the renamed repository when the pull request has a later commit`, () => committed(async (r, id, _commit, w) => {
+    hosted(r, 'upstream', 'up/r');
+    git(w, 'commit', '-q', '--allow-empty', '-m', 'review fix');
+    const later = git(w, 'rev-parse', 'HEAD');
+    const gh = renamedTo({ 'github.com/o/r': `github.com/${to}` }, ghAt({ 'up/r': prIn('up/r', to, later) }));
+    await refused(() => show({ ...r.Deps, Runner: gh }, id), 'GhFailed');
+  }));
+}
+
 test('A06 --show takes the good answer when another remote still has the old name', () => committed((r, id, commit) => {
   hosted(r, 'upstream', 'o/old');
   const pr = prIn('o/r', 'o/r', commit);

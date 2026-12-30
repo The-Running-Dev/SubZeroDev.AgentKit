@@ -1592,7 +1592,10 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: 
   let pullRequest = record.PullRequest;
   if (!pullRequest && commit) {
     const at = intended(record, runner);
-    let prs: { number: number; headRefOid: string; Doubt: 'Moved' | 'Unplaced' | 'OtherHead' | null }[] | null = at.Heads.length ? [] : null, said = 'no remote of the repository names where the branch is pushed.';
+    let prs: { number: number; headRefOid: string; Doubt: 'Moved' | 'Unplaced' | null }[] | null = at.Heads.length ? [] : null, said = 'no remote of the repository names where the branch is pushed.';
+    // Asked at most once each, and only when a pull request's head is somewhere the remotes do not name.
+    let renamed: string[] | null = null;
+    const nowCalled = () => renamed ??= at.Heads.map(head => ({ head, now: currentName(record, head, runner) })).filter(n => n.now !== n.head).map(n => n.now);
     for (const base of at.Heads.length ? at.Bases : []) {
       const listed = createGh(runner).json<PullView[]>(['pr', 'list', '--repo', base, '--head', record.Branch, '--state', 'all', '--json', PULL_FIELDS, '--limit', '100'], { Cwd: record.Repository, TimeoutMs: 120_000 });
       if (!listed.Ok || !Array.isArray(listed.Data) || !listed.Data.every(pr => Number.isInteger(pr?.number) && typeof pr.headRefOid === 'string')) {
@@ -1605,7 +1608,10 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: 
         const found = placed(pr);
         const elsewhere = !!found.Base && found.Base !== base;
         if (elsewhere && at.Bases.includes(found.Base!)) continue;
-        const Doubt = elsewhere ? 'Moved' : !found.Base || !found.Head ? 'Unplaced' : at.Heads.includes(found.Head) ? null : 'OtherHead';
+        const placedHere = !!found.Base && !!found.Head;
+        // A head elsewhere is someone else's branch of the same name, unless a pushed repository now goes by that name.
+        if (!elsewhere && placedHere && !at.Heads.includes(found.Head!) && !nowCalled().includes(found.Head!)) continue;
+        const Doubt = elsewhere || (placedHere && !at.Heads.includes(found.Head!)) ? 'Moved' : !placedHere ? 'Unplaced' : null;
         prs!.push({ number: pr.number!, headRefOid: pr.headRefOid!, Doubt });
       }
     }
@@ -1615,9 +1621,6 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: 
     }
     // Those gh places where this run delivers come first, so a doubtful one never hides a good one.
     for (const pr of (prs ?? []).sort((a, b) => Number(!!a.Doubt) - Number(!!b.Doubt) || a.number - b.number)) {
-      // A branch of the same name in another repository is someone else's unless it holds this very commit and a
-      // pushed repository now goes by another name; its head is not fetched.
-      if (pr.Doubt === 'OtherHead' && (pr.headRefOid !== commit || at.Heads.every(head => currentName(record, head, runner) === head))) continue;
       if (pr.headRefOid !== commit && ask(['rev-parse', '--verify', '--quiet', `${pr.headRefOid}^{commit}`]).code !== 0) {
         // Pushed to from elsewhere, so not held here: fetch the objects only, since only they can answer.
         const got = fetchObjects(record, pr.headRefOid, runner);
