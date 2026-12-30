@@ -792,13 +792,15 @@ test('a git call that fails while the end tree is recorded is named in the attem
     const p = first(r);
     running(r, p.Run);
     const record = recordOf(r, p.Run), w = wt(record);
-    const stderr = "error: could not write to 'http://FAKETOKEN123@127.0.0.1:1'";
+    const error = "error: could not write to 'http://FAKETOKEN123@127.0.0.1:1'";
+    const stderr = ['hint: first', ...Array(9).fill('hint: next'), error, ''].join('\n') + 'warning: LF will be replaced by CRLF\n'.repeat(400);
     for (const fails of ['read-tree', 'add', 'write-tree']) {
       const runner: Runner = (command, args, options) => args.includes(fails) ? { code: 128, found: true, stdout: '', stderr } : run(command, args, options);
       const attempt = { ...record.Attempts[0] };
       endAttempt(r.Home, record, attempt, 'Finished', '', refsOf(w), Date.now(), runner);
       assert.equal(attempt.EndTree, null);
-      assert.match(attempt.Detail, new RegExp(`No tree of its end state was recorded: git ${fails} .*failed \\(128\\): error: could not write to 'http://127`));
+      assert.match(attempt.Detail, new RegExp(`No tree of its end state was recorded: git ${fails} .*failed \\(128\\): (hint: next\\n){9}error: could not write to 'http://127`));
+      assert.doesNotMatch(attempt.Detail, /warning:|hint: first/);
       assert.doesNotMatch(attempt.Detail, /FAKETOKEN123/);
       record.Attempts[0] = attempt;
     }

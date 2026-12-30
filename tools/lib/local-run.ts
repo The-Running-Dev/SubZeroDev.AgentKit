@@ -268,7 +268,9 @@ export function treeOf(worktree: string, runner: Runner = run, failed?: (why: st
   const step = (...args: string[]) => {
     const r = gitIn(worktree, args, runner, { GIT_INDEX_FILE: index });
     if (r.code === 0) return r.stdout.trim();
-    failed?.(`git ${args.join(' ')} failed (${r.code}): ${noUserinfo(r.stderr.trim())}`);
+    // git can warn about every file it reads, so those lines go and the end of the rest is kept, in whole lines.
+    const said = noUserinfo(r.stderr).split(/\r?\n/).filter(line => line && !line.startsWith('warning:')).slice(-10).join('\n');
+    failed?.(`git ${args.join(' ')} failed (${r.code}): ${said}`);
     return null;
   };
   try {
