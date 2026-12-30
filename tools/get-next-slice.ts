@@ -62,40 +62,75 @@ export function getSlicePlan(text: string) {
   };
 }
 
-// The ownership record: the files that were already uncommitted when a slice started. `Version` is absent in
-// records written before it existed; they have the same two fields and are still read.
-interface Guard { Slice: string; Files: string[] }
+// The ownership record: for each slice, the files that were already uncommitted when it was started. They
+// belong to someone else for as long as the record says so, so a later Start of the slice only adds to them, and
+// a Start of another slice leaves them. Deleting the file is the one reset. A record written before `Version`
+// existed holds one slice, as `{Slice, Files}`, and is read as that slice's entry.
+type Guards = Record<string, string[]>;
 
-/** Undefined only where there is no record. One that cannot be read, or is not whole, throws. */
-function readGuard(path: string): Guard | undefined {
+const isFiles = (value: unknown) => Array.isArray(value) && value.every(f => typeof f === 'string');
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** Empty only where there is no record. One that cannot be read, or is not whole, throws. */
+function readGuards(path: string): Guards {
   let text: string;
   try { text = readFileSync(path, 'utf8'); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
-  const guard = JSON.parse(text.replace(/^\uFEFF/, ''));
-  if ((guard?.Version ?? 1) !== 1 || typeof guard?.Slice !== 'string' || !Array.isArray(guard.Files) || !guard.Files.every((f: unknown) => typeof f === 'string')) {
-    throw new Error('it is not a version 1 record with a Slice and a list of Files');
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}; throw error; }
+  const guard: unknown = JSON.parse(text.replace(/^\uFEFF/, ''));
+  if (isObject(guard)) {
+    if (guard.Version === undefined && typeof guard.Slice === 'string' && isFiles(guard.Files)) return { [guard.Slice]: guard.Files as string[] };
+    if (guard.Version === 1 && isObject(guard.Slices) && Object.values(guard.Slices).every(isFiles)) return guard.Slices as Guards;
   }
-  return guard;
+  throw new Error('it is not a version 1 record with a list of files for each slice');
+}
+
+const lockWaitMs = 5000;
+
+// Reading the record, adding to it and publishing it is one step for one run at a time. A lock left behind is
+// never taken over: it is named for the user.
+function withGuardLock<T>(path: string, action: () => T): T {
+  mkdirSync(dirname(path), { recursive: true });
+  const lock = `${path}.lock`;
+  for (const deadline = Date.now() + lockWaitMs; ;) {
+    try { writeFileSync(lock, `${process.pid}\n`, { flag: 'wx' }); break; }
+    catch (error) {
+      // Windows answers EPERM or EACCES for a lock that is still being deleted.
+      const code = (error as NodeJS.ErrnoException).code ?? '';
+      if (!['EEXIST', 'EPERM', 'EACCES', 'EBUSY'].includes(code)) throw error;
+      if (Date.now() >= deadline) throw new Error(`${lock} is held (${code}). Delete it only when no other selector is running.`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+  }
+  try { return action(); } finally { removePath(lock, { Force: true }); }
 }
 
 /** Writes beside the record and renames over it, so a reader sees the old record or the new one. */
-function writeGuard(path: string, guard: Guard) {
-  mkdirSync(dirname(path), { recursive: true });
+function writeGuards(path: string, guards: Guards) {
   const staged = `${path}.${randomUUID()}.tmp`;
   try {
     const file = openSync(staged, 'wx');
-    try { writeFileSync(file, JSON.stringify({ Version: 1, ...guard }) + '\n'); fsyncSync(file); } finally { closeSync(file); }
+    try { writeFileSync(file, JSON.stringify({ Version: 1, Slices: guards }) + '\n'); fsyncSync(file); } finally { closeSync(file); }
     renamePath(staged, path);
   } finally { removePath(staged, { Force: true }); }
 }
 
-/** The paths in `git status --porcelain=v1 -z`: each entry's, and for a rename the one it came from too. */
-function statusPaths(output: string): string[] {
-  const paths: string[] = []; const entries = output.split('\0');
+/**
+ * The paths in `git status --porcelain=v1 -z`: each entry's, and for a rename the one it came from too. Output
+ * that is not whole entries of that form is undefined, so a partial listing is never taken for the tree's state.
+ */
+function statusPaths(output: string): string[] | undefined {
+  if (!output) return [];
+  if (!output.endsWith('\0')) return undefined;
+  const paths: string[] = []; const entries = output.slice(0, -1).split('\0');
   for (let i = 0; i < entries.length; i++) {
-    if (!entries[i]) continue;
-    const [index, tree] = entries[i]; paths.push(entries[i].slice(3));
-    if ('RC'.includes(index) || 'RC'.includes(tree)) { const from = entries[++i]; if (index === 'R' || tree === 'R') paths.push(from); }
+    const entry = /^(?!  )([ MTADRCU?!])([ MTADRCU?!]) ([\s\S]+)$/.exec(entries[i]);
+    if (!entry) return undefined;
+    const [, index, tree, path] = entry; paths.push(path);
+    if ('RC'.includes(index) || 'RC'.includes(tree)) {
+      const from = entries[++i];
+      if (!from) return undefined;
+      if (index === 'R' || tree === 'R') paths.push(from);
+    }
   }
   return paths;
 }
@@ -135,20 +170,29 @@ export function getNextSlice(input: NextInput = {}, runner: Runner = run) {
     result.GuardedFiles = result.DirtyFiles;
     if (state !== 'Start' && state !== 'Resume') return result;
     // Read before a Start too, so a record that cannot be read is reported and never written over.
-    let guard: Guard | undefined;
     const refuse = (reason: string, detail: string) => { result.State = 'Blocked'; result.Reason = reason; result.Detail = detail; return result; };
-    try { guard = readGuard(guardPath); }
-    catch (error) {
-      return refuse('GuardUnreadable', `The ownership record ${guardPath} cannot be read: ${(error as Error).message}. It was left as it is. Delete it only if every uncommitted file may be treated as someone else's.`);
-    }
+    const unreadable = (error: unknown) => refuse('GuardUnreadable', `The ownership record ${guardPath} cannot be read: ${(error as Error).message}. It was left as it is. Delete it only if every uncommitted file may be treated as someone else's.`);
+    const slice = result.Slice!;
     if (state === 'Start') {
-      try { writeGuard(guardPath, { Slice: result.Slice!, Files: result.DirtyFiles }); }
-      catch (error) { return refuse('GuardUnwritable', `The ownership record ${guardPath} could not be written: ${(error as Error).message}`); }
-    } else if (guard && guard.Slice === result.Slice) {
+      let corrupt: unknown;
+      try {
+        withGuardLock(guardPath, () => {
+          let guards: Guards;
+          try { guards = readGuards(guardPath); } catch (error) { corrupt = error; return; }
+          result.GuardedFiles = [...new Set([...guards[slice] ?? [], ...result.DirtyFiles])];
+          writeGuards(guardPath, { ...guards, [slice]: result.GuardedFiles });
+        });
+      } catch (error) { return refuse('GuardUnwritable', `The ownership record ${guardPath} could not be written: ${(error as Error).message}`); }
+      if (corrupt) return unreadable(corrupt);
+      return result;
+    }
+    let recorded: string[] | undefined;
+    try { recorded = readGuards(guardPath)[slice]; } catch (error) { return unreadable(error); }
+    if (recorded) {
       // git records whether this file system tells names apart by case; unset (exit 1) means it does.
       const fold = read(['config', '--type=bool', '--get', 'core.ignorecase'], [1]).stdout.trim() === 'true';
       const key = (file: string) => fold ? file.toLowerCase() : file;
-      const guarded = new Set(guard.Files.map(key));
+      const guarded = new Set(recorded.map(key));
       result.GuardedFiles = result.DirtyFiles.filter(f => guarded.has(key(f)));
       result.OwnFiles = result.DirtyFiles.filter(f => !guarded.has(key(f)));
     }
@@ -156,7 +200,9 @@ export function getNextSlice(input: NextInput = {}, runner: Runner = run) {
   };
   const select = () => {
     guardPath = resolve(root, read(['rev-parse', '--git-path', 'agentkit/next-guard.json']).stdout.replace(/\r?\n$/, ''));
-    result.DirtyFiles = statusPaths(read(['status', '--porcelain=v1', '-z', '--untracked-files=all'], [], /could not open directory/).stdout);
+    const dirty = statusPaths(read(['status', '--porcelain=v1', '-z', '--untracked-files=all'], [], /could not open directory/).stdout);
+    if (!dirty) throw new GitFailed('git status printed output that is not whole porcelain entries, so what is uncommitted is unknown.');
+    result.DirtyFiles = dirty;
     let branch = input.defaultBranch;
     if (!branch) {
       // Exit 1 with -q: origin/HEAD is not set, so ask the remote.
