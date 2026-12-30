@@ -1258,6 +1258,31 @@ test('--show refuses GitFailed for commits on the branch of a run that recorded 
   } finally { await r.Done(); }
 });
 
+test('a git call that fails while the end tree is recorded is named in the attempt detail and in the --show refusal, without a token', async () => {
+  const r = await rig();
+  try {
+    const p = first(r);
+    running(r, p.Run);
+    const record = recordOf(r, p.Run), w = wt(record);
+    const stderr = "error: could not write to 'http://FAKETOKEN123@127.0.0.1:1'";
+    for (const fails of ['read-tree', 'add', 'write-tree']) {
+      const runner: Runner = (command, args, options) => args.includes(fails) ? { code: 128, found: true, stdout: '', stderr } : run(command, args, options);
+      const attempt = { ...record.Attempts[0] };
+      endAttempt(r.Home, record, attempt, 'Finished', '', refsOf(w), Date.now(), runner);
+      assert.equal(attempt.EndTree, null);
+      assert.match(attempt.Detail, new RegExp(`No tree of its end state was recorded: git ${fails} .*failed \\(128\\): error: could not write to 'http://127`));
+      assert.doesNotMatch(attempt.Detail, /FAKETOKEN123/);
+      record.Attempts[0] = attempt;
+    }
+    saveRun(r.Home, record);
+    reviewRun(r.Home, p.Run, 'm', record.Attempts[0].EndSnapshot as string);
+    closeRun(r.Home, p.Run, 'accepted', 'm', '');
+    commitIn(p.Worktree, 'b.txt', 'edit\n', 'delivery');
+    const { message } = await refused(() => show({ ...r.Deps, Runner: ghRunner([]) }, p.Run), 'GitFailed');
+    assert.match(message, /recorded no tree.*That attempt's detail: .*git write-tree failed/);
+  } finally { await r.Done(); }
+});
+
 test('--show keeps a token in the remote URL out of its GitFailed refusals', async () => {
   const r = await rig();
   try {

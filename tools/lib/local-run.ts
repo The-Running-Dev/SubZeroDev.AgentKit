@@ -262,15 +262,18 @@ export function snapshotHash(number: number, startHead: string, files: Record<st
 export const changedBetween = (before: Record<string, string>, after: Record<string, string>): string[] =>
   [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(f => (before[f] ?? 'deleted') !== (after[f] ?? 'deleted')).sort();
 
-/** The tree of HEAD plus every change in the worktree, through a throwaway index. */
-export function treeOf(worktree: string): string | null {
+/** The tree of HEAD plus every change in the worktree, through a throwaway index; null when a git call fails, which `failed` is told of. */
+export function treeOf(worktree: string, runner: Runner = run, failed?: (why: string) => void): string | null {
   const index = join(tmpdir(), `agentkit-index-${process.pid}-${randomBytes(4).toString('hex')}`);
+  const step = (...args: string[]) => {
+    const r = gitIn(worktree, args, runner, { GIT_INDEX_FILE: index });
+    if (r.code === 0) return r.stdout.trim();
+    failed?.(`git ${args.join(' ')} failed (${r.code}): ${noUserinfo(r.stderr.trim())}`);
+    return null;
+  };
   try {
-    const env = { GIT_INDEX_FILE: index };
-    if (gitIn(worktree, ['read-tree', 'HEAD'], run, env).code !== 0) return null;
-    if (gitIn(worktree, ['add', '-A'], run, env).code !== 0) return null;
-    const r = gitIn(worktree, ['write-tree'], run, env);
-    return r.code === 0 ? r.stdout.trim() : null;
+    if (step('read-tree', 'HEAD') === null || step('add', '-A') === null) return null;
+    return step('write-tree');
   } finally { removePath(index, { Force: true }); }
 }
 
@@ -560,7 +563,7 @@ export function endAttempt(home: string, record: RunRecord, attempt: Attempt, ou
   const end = snapshotFiles(wt(record));
   attempt.ChangedFiles = changedBetween(readStartFiles(home, record, attempt.Number), { ...end, ...ignoredFiles(wt(record)) });
   attempt.EndSnapshot = snapshotHash(attempt.Number, attempt.StartHead, end);
-  attempt.EndTree = treeOf(wt(record));
+  attempt.EndTree = treeOf(wt(record), runner, why => { detail = `${detail} No tree of its end state was recorded: ${why}`.trim(); });
   if (result === 'Finished' && !attempt.ChangedFiles.length) result = 'NoChange';
   attempt.Outcome = result; attempt.Detail = detail;
   attempt.Seconds = Math.round((Date.now() - startedMs) / 100) / 10;
@@ -983,7 +986,7 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run): { Commi
       const ids = ask(['rev-list', '--reverse', branch, `^${latest.StartHead}`]).stdout.split('\n').map(l => l.trim()).filter(Boolean);
       // With no tree to compare, a commit on the branch cannot be told apart from the delivery.
       if (ids.length && !latest.EndTree) {
-        throw new Refusal('GitFailed', `Attempt ${latest.Number} of run ${record.Run} recorded no tree, since git failed when it ended, so none of the ${ids.length} commit(s) on ${record.Branch} since it started can be told apart as its delivery; find the commit and record it with --delivered ${record.Run} --commit <sha>; if none of them is the delivery, commit the reviewed edits and record that commit.`);
+        throw new Refusal('GitFailed', `Attempt ${latest.Number} of run ${record.Run} recorded no tree, since git failed when it ended, so none of the ${ids.length} commit(s) on ${record.Branch} since it started can be told apart as its delivery; find the commit and record it with --delivered ${record.Run} --commit <sha>; if none of them is the delivery, commit the reviewed edits and record that commit.${latest.Detail ? ` That attempt's detail: ${latest.Detail}` : ''}`);
       }
       for (const id of ids) {
         if (ask(['rev-parse', `${id}^{tree}`]).stdout.trim() === latest.EndTree) { commit = id; break; }
