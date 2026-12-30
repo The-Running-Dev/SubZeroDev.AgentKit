@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { isMain, requireNode, writeJson } from './lib/runtime.ts';
 import { parseOptions } from './lib/options.ts';
 import { run } from './lib/process.ts';
+import type { ProcessResult, Runner } from './lib/process.ts';
 import { removePath } from './lib/held-files.ts';
 import { defaultHome, readLocalEngines } from './lib/local-engines.ts';
 import type { InvalidEngine, LocalEngine } from './lib/local-engines.ts';
@@ -103,38 +104,67 @@ const keyValue = 'agentkit.implementer';
 const keySetAt = 'agentkit.implementersetat';
 const sliceKey = (slice: string) => `agentkit.${slice}.implementer`;
 
-function gitConfig(root: string, args: string[]) { return run('git', ['-C', root, 'config', '--local', ...args]); }
+function gitConfig(runner: Runner, root: string, args: string[]) { return runner('git', ['-C', root, 'config', '--local', ...args]); }
 
-/** An unreadable repository holds nothing; a write into one fails on its own. */
-export function readStored(root: string): Stored {
-  const stored = emptyStored();
-  const listed = gitConfig(root, ['-z', '--get-regexp', '^agentkit\\.']);
-  if (listed.code !== 0) return stored;
-  for (const entry of listed.stdout.split('\0')) {
-    const at = entry.indexOf('\n');
-    const key = at < 0 ? entry : entry.slice(0, at); const value = at < 0 ? '' : entry.slice(at + 1);
+const why = (r: ProcessResult) => r.noStatus ? r.stderr.trim() || 'git gave no exit status' : r.stderr.trim() || `git exited ${r.code}`;
+
+// True only when git says there is no repository here and nothing above the folder looks like one. A repository
+// git cannot read (a bad config, a damaged HEAD, a broken gitdir pointer) is not this.
+function noRepository(runner: Runner, root: string): boolean {
+  const found = runner('git', ['-C', root, 'rev-parse', '--git-dir'], { env: { ...process.env, LC_ALL: 'C' } });
+  if (found.noStatus || found.code === 0 || !/not a git repository/i.test(found.stderr)) return false;
+  for (let at = realpathSync(root); ; at = dirname(at)) {
+    if (existsSync(join(at, '.git'))) return false;
+    if (dirname(at) === at) return true;
+  }
+}
+
+/** The `agentkit.` entries. Empty only when git confirms there are none; anything else it cannot say throws. */
+function listKeys(runner: Runner, root: string): [string, string][] {
+  const listed = gitConfig(runner, root, ['-z', '--get-regexp', '^agentkit\\.']);
+  if (!listed.noStatus) {
+    if (listed.code === 0) return listed.stdout.split('\0').filter(Boolean).map(entry => {
+      const at = entry.indexOf('\n');
+      return at < 0 ? [entry, ''] : [entry.slice(0, at), entry.slice(at + 1)];
+    });
+    if (listed.code === 1 && !listed.stderr.trim()) return [];
+    if (noRepository(runner, root)) return [];
+  }
+  // Only stderr: stdout may hold the stored identifier.
+  throw new Error(`Could not read the repository's git config: ${why(listed)}`);
+}
+
+const managed = (key: string) => key === keyAssignment || key === keyValue || key === keySetAt || /^agentkit\.S\d+\.implementer$/i.test(key);
+
+export function readStored(root: string, runner: Runner = run): Stored {
+  const stored = emptyStored(); const seen = new Set<string>();
+  for (const [key, value] of listKeys(runner, root)) {
+    if (!managed(key)) continue;
+    if (seen.has(key.toLowerCase())) throw new Error(`The repository's git config holds ${key} more than once; remove the extra line.`);
+    seen.add(key.toLowerCase());
     if (key === keyAssignment) stored.Assignment = value;
     else if (key === keyValue) stored.Value = value;
-    else { const slice = /^agentkit\.(S\d+)\.implementer$/i.exec(key); if (slice) stored.Slices[slice[1].toUpperCase()] = value; }
+    else if (key !== keySetAt) stored.Slices[key.split('.')[1].toUpperCase()] = value;
   }
+  // Without an identifier nothing is active: what is left is from a write or a clear that did not finish.
   return stored.Assignment === null ? emptyStored() : stored;
 }
 
-function writeKey(root: string, key: string, value: string) {
-  const written = gitConfig(root, [key, value]);
-  if (written.code !== 0) throw new Error(`Could not write ${key} in the repository's git config: ${written.stderr.trim() || `git exited ${written.code}`}`);
+function writeKey(runner: Runner, root: string, key: string, value: string) {
+  const written = gitConfig(runner, root, [key, value]);
+  if (written.noStatus || written.code !== 0) throw new Error(`Could not write ${key} in the repository's git config: ${why(written)}`);
 }
 
-/** Removes every key this script writes: the assignment's, the identifier's, the time and each slice's. */
-function clearAll(root: string) {
-  const listed = gitConfig(root, ['-z', '--name-only', '--get-regexp', '^agentkit\\.']);
-  if (listed.code !== 0) return;
-  for (const key of listed.stdout.split('\0').filter(Boolean)) {
-    if (key === keyAssignment || key === keyValue || key === keySetAt || /^agentkit\.S\d+\.implementer$/i.test(key)) {
-      const removed = gitConfig(root, ['--unset-all', key]);
-      if (removed.code !== 0 && removed.code !== 5) throw new Error(`Could not remove ${key} from the repository's git config: ${removed.stderr.trim() || `git exited ${removed.code}`}`);
-    }
+/** Removes every key this script writes. The identifier goes first, so a run that stops part way leaves nothing active. */
+function clearAll(runner: Runner, root: string) {
+  const keys = [...new Set(listKeys(runner, root).map(([key]) => key).filter(managed))];
+  if (!keys.length) return;
+  for (const key of keys.sort((a, b) => Number(b === keyAssignment) - Number(a === keyAssignment))) {
+    const removed = gitConfig(runner, root, ['--unset-all', key]);
+    if (removed.noStatus || (removed.code !== 0 && removed.code !== 5)) throw new Error(`Could not remove ${key} from the repository's git config: ${why(removed)}`);
   }
+  const left = listKeys(runner, root).map(([key]) => key).filter(managed);
+  if (left.length) throw new Error(`The repository's git config still holds ${left.join(', ')} after the clear.`);
 }
 
 export const lockName = 'agentkit-implementer.lock';
@@ -142,11 +172,14 @@ const lockWaitMs = 5000;
 
 // The checks and the writes below are separate git config calls, so one writer at a time does both. The lock is in the
 // common git directory, which every worktree shares. It is never taken over: one left behind is named for the user.
-function withChoiceLock<T>(root: string, action: () => T): T {
+function withChoiceLock<T>(runner: Runner, root: string, action: () => T): T {
   // Absolute, from git: a relative answer counts from the real directory, not from a linked --repo-root.
-  const directory = run('git', ['-C', root, 'rev-parse', '--path-format=absolute', '--git-common-dir']);
-  // Outside a repository there is nothing to share: a write fails on its own and a clear finds nothing.
-  if (directory.code !== 0) return action();
+  const directory = runner('git', ['-C', root, 'rev-parse', '--path-format=absolute', '--git-common-dir']);
+  if (directory.noStatus || directory.code !== 0 || !directory.stdout.trim()) {
+    // Outside a repository there is nothing to share: a write fails on its own and a clear finds nothing.
+    if (noRepository(runner, root)) return action();
+    throw new Error(`The writer choice was not changed: its lock needs the repository's common git directory, and git did not give it: ${why(directory)}`);
+  }
   const path = join(directory.stdout.trim(), lockName);
   for (const deadline = Date.now() + lockWaitMs; ;) {
     try { writeFileSync(path, `${process.pid}\n`, { flag: 'wx' }); break; }
@@ -163,42 +196,46 @@ function withChoiceLock<T>(root: string, action: () => T): T {
   try { return action(); } finally { removePath(path, { Force: true }); }
 }
 
-export function setChoice(root: string, engines: LocalEngine[], invalid: InvalidEngine[], value: string, slice: string | undefined, caller: string | undefined, replace: boolean): ImplementerChoice {
+export function setChoice(root: string, engines: LocalEngine[], invalid: InvalidEngine[], value: string, slice: string | undefined, caller: string | undefined, replace: boolean, runner: Runner = run): ImplementerChoice {
   const source = slice === undefined ? 'Assignment' : 'Slice';
   const check = resolve(value, source, engines, invalid, null);
   if (check.Unavailable !== null) return check;
-  return withChoiceLock(root, () => storeChoice(root, value, slice, caller, replace));
+  return withChoiceLock(runner, root, () => storeChoice(runner, root, value, slice, caller, replace));
 }
 
-function storeChoice(root: string, value: string, slice: string | undefined, caller: string | undefined, replace: boolean): ImplementerChoice {
+function storeChoice(runner: Runner, root: string, value: string, slice: string | undefined, caller: string | undefined, replace: boolean): ImplementerChoice {
   const source = slice === undefined ? 'Assignment' : 'Slice';
-  const stored = readStored(root);
+  const stored = readStored(root, runner);
   if (slice !== undefined && stored.Assignment === null) return answer({ Source: source, Unavailable: 'A slice has no writer until the assignment has one: --set the assignment first, then --set the slice.' });
   let assignment = stored.Assignment;
   if (assignment !== null && caller !== assignment) {
     if (!replace) return answer({ Held: true });
-    clearAll(root); assignment = null;
+    assignment = null;
   }
+  const creating = assignment === null;
+  // Whatever an earlier assignment left goes first, so none of it becomes the new one's.
+  if (creating) clearAll(runner, root);
+  writeKey(runner, root, slice === undefined ? keyValue : sliceKey(slice), value);
+  writeKey(runner, root, keySetAt, new Date().toISOString());
+  // Written last: until it is there, a new assignment's other keys are not read.
   if (assignment === null) {
     assignment = randomUUID();
-    writeKey(root, keyAssignment, assignment);
+    writeKey(runner, root, keyAssignment, assignment);
   }
-  writeKey(root, slice === undefined ? keyValue : sliceKey(slice), value);
-  writeKey(root, keySetAt, new Date().toISOString());
   return answer({ Choice: value, Source: source, Assignment: assignment });
 }
 
-export function clearChoice(root: string, caller: string | undefined): ImplementerChoice {
-  return withChoiceLock(root, () => {
-    const stored = readStored(root);
+export function clearChoice(root: string, caller: string | undefined, runner: Runner = run): ImplementerChoice {
+  return withChoiceLock(runner, root, () => {
+    const stored = readStored(root, runner);
     if (stored.Assignment !== null && caller !== stored.Assignment) return answer({ Held: true });
-    clearAll(root);
+    clearAll(runner, root);
     return answer({});
   });
 }
 
 /** The one call that hands the stored identifier to a caller that lost its own, on the user's word. */
-export function adoptChoice(root: string): ImplementerChoice { return answer({ Assignment: readStored(root).Assignment }); }
+export function adoptChoice(root: string, runner: Runner = run): ImplementerChoice { return answer({ Assignment: readStored(root, runner).Assignment }); }
 
 /** When an unexpected error occurs, return an Unavailable choice with the error message */
 export function failedChoice(error: unknown): ImplementerChoice {
@@ -227,7 +264,8 @@ if (isMain(import.meta.url)) {
     const result = v.set !== undefined ? setChoice(root, Engines, Invalid, v.set, v.slice, caller, v.replace === true)
       : v.clear ? clearChoice(root, caller)
       : v.adopt ? adoptChoice(root)
-      : chooseImplementer(Engines, Invalid, v.request, { Stored: readStored(root), Caller: caller, Slice: v.slice });
+      // A request names the writer, so it is answered without reading what is stored.
+      : chooseImplementer(Engines, Invalid, v.request, v.request === undefined ? { Stored: readStored(root), Caller: caller, Slice: v.slice } : undefined);
     writeJson(result);
     if (result.Unavailable !== null || result.Held) process.exitCode = 1;
   } catch (error) { writeJson(failedChoice(error)); process.exitCode = 1; }

@@ -1,10 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import { getNextSlice } from './get-next-slice.ts';
 import type { NextInput } from './get-next-slice.ts';
 import { temp, put, git } from './lib/fixtures.ts';
+import { removePath, renamePath } from './lib/held-files.ts';
+import { run } from './lib/process.ts';
+import type { ProcessResult, Runner } from './lib/process.ts';
 const plan = '# Slices\n\n## S1 - First\nStatus: todo\nDepends on: none\n\n## S2 - Second\nStatus: todo\nDepends on: S1\n\n## S3 - Third\nStatus: todo\nDepends on: none\n\n## Landed\n| S0 | retired |\n';
 function writePlan(root: string, text: string) { put(root, 'design/30-slices.md', text); git(root, 'add', 'design/30-slices.md'); git(root, 'commit', '-qm', 'plan'); }
 function fixture(text = plan) {
@@ -112,4 +116,164 @@ test('a Landed section ends at the next level-2 heading that is not a slice', ()
   const f = fixture('## Landed\n\n| S1 | old |\n\n## S2 — retired, kept as history\n\nDepends on: S1\n\n## Outstanding\n\n## S3 - C\nStatus: todo\nDepends on: S2\n');
   const r = next(f); assert.equal(r.State, 'Start'); assert.equal(r.Slice, 'S3');
   assert.equal(next(f, [], { slice: 'S2' }).Reason, 'UnknownSlice');
+});
+
+// ---- AK-A04: a failed or unreadable git read blocks, and never writes the ownership record ------
+const guardFile = (work: string) => join(work, '.git', 'agentkit', 'next-guard.json');
+const failing = (subcommand: string, result: Partial<ProcessResult> = {}): Runner => (command, args, options) =>
+  command === 'git' && args.includes(subcommand)
+    ? { code: 128, stdout: '', stderr: `fatal: injected ${subcommand} failure`, found: true, ...result }
+    : run(command, args, options);
+const record = (work: string) => JSON.parse(readFileSync(guardFile(work), 'utf8'));
+const through = (f: ReturnType<typeof fixture>, runner: Runner) => getNextSlice({ repoRoot: f.work, pullRequestsJson: '[]' }, runner);
+const terminated = { code: 1, stderr: '', noStatus: true };
+
+test('AK-A04 a failed or terminated git read blocks and writes no ownership record', () => {
+  for (const subcommand of ['status', 'rev-parse', 'symbolic-ref', 'for-each-ref', 'merge-base']) {
+    for (const result of [{}, terminated]) {
+      const f = fixture(); put(f.work, 'notes/user.txt', 'user');
+      git(f.work, 'branch', 'slice/S3-other', 'origin/main');
+      const r = through(f, failing(subcommand, result));
+      assert.equal(r.State, 'Blocked', subcommand); assert.equal(r.Reason, 'GitFailed', subcommand);
+      assert.equal(existsSync(guardFile(f.work)), false, subcommand);
+    }
+  }
+});
+
+test('AK-A04 a failed read leaves an existing ownership record as it was', () => {
+  const f = fixture(); put(f.work, 'notes/user.txt', 'user'); next(f);
+  const before = readFileSync(guardFile(f.work), 'utf8');
+  for (const subcommand of ['status', 'for-each-ref']) {
+    assert.equal(through(f, failing(subcommand)).Reason, 'GitFailed', subcommand);
+    assert.equal(readFileSync(guardFile(f.work), 'utf8'), before, subcommand);
+  }
+});
+
+test('AK-A04 a warning that means git left something out blocks', () => {
+  for (const [subcommand, stderr] of [['status', "warning: could not open directory 'notes/': Permission denied"], ['for-each-ref', 'warning: ignoring broken ref refs/heads/slice/S1-first']]) {
+    const f = fixture();
+    assert.equal(through(f, failing(subcommand, { code: 0, stderr })).Reason, 'GitFailed', subcommand);
+    assert.equal(existsSync(guardFile(f.work)), false);
+  }
+  const f = fixture(); git(f.work, 'branch', 'slice/S1-first', 'origin/main');
+  writeFileSync(join(f.work, '.git', 'refs', 'heads', 'slice', 'S1-broken'), 'junk\n');
+  // A real unreadable ref: whichever git command meets it first, nothing is started.
+  assert.equal(next(f).State, 'Blocked'); assert.equal(existsSync(guardFile(f.work)), false);
+});
+
+test('AK-A04 renamed and unusually named files are all guarded, and stderr is never read as data', () => {
+  const f = fixture(); put(f.work, 'src/old.txt', 'x\n'); git(f.work, 'add', 'src/old.txt'); git(f.work, 'commit', '-qm', 'old');
+  git(f.work, 'mv', 'src/old.txt', 'src/new name.txt');
+  const odd = ['a -> b.txt', 'unicode-é.txt', ' lead.txt'];
+  if (process.platform !== 'win32') odd.push('quo"te.txt', 'back\\slash.txt', 'new\nline.txt');
+  for (const file of odd.filter(name => process.platform !== 'win32' || !name.includes('>'))) put(f.work, file, 'u');
+  const noisy: Runner = (command, args, options) => { const r = run(command, args, options); return command === 'git' && args.includes('rev-parse') ? { ...r, stderr: 'warning: noise' } : r; };
+  const r = through(f, noisy);
+  assert.equal(r.State, 'Start', r.Detail!);
+  const expected = [...odd.filter(name => process.platform !== 'win32' || !name.includes('>')), 'src/new name.txt', 'src/old.txt'].sort();
+  assert.deepEqual([...r.GuardedFiles].sort(), expected);
+  assert.deepEqual(record(f.work).Slices.S1.sort(), expected);
+});
+
+test('AK-A04 a corrupt or incomplete ownership record blocks a start and a resume, and is kept', () => {
+  for (const text of ['', '{"Slice":"S1","Files":[', '[]', '{"Slice":"S1"}', '{"Slice":"S1","Files":[1]}', '{"Version":99,"Slices":{}}', '{"Version":1}', '{"Version":1,"Slices":[]}', '{"Version":1,"Slices":{"S1":"a"}}', '{"Version":1,"Slices":{"S1":[null]}}']) {
+    for (const resume of [false, true]) {
+      const f = fixture(); put(f.work, 'notes/user.txt', 'user'); next(f);
+      if (resume) git(f.work, 'switch', '-qc', 'slice/S1-first');
+      writeFileSync(guardFile(f.work), text);
+      const r = next(f);
+      assert.equal(r.State, 'Blocked', text); assert.equal(r.Reason, 'GuardUnreadable', text);
+      assert.equal(readFileSync(guardFile(f.work), 'utf8'), text);
+    }
+  }
+});
+
+test('AK-A04 the record is versioned and published whole, an unversioned one is still read, and two resumes agree', () => {
+  const f = fixture(); put(f.work, 'notes/user.txt', 'user'); next(f);
+  assert.deepEqual(record(f.work), { Version: 1, Slices: { S1: ['notes/user.txt'] } });
+  assert.deepEqual(readdirSync(join(f.work, '.git', 'agentkit')), ['next-guard.json']);
+  git(f.work, 'switch', '-qc', 'slice/S1-first'); put(f.work, 'src/impl.txt', 'own');
+  writeFileSync(guardFile(f.work), '{"Slice":"S1","Files":["notes/user.txt"]}\n');
+  for (const r of [next(f), next(f)]) { assert.deepEqual(r.GuardedFiles, ['notes/user.txt']); assert.deepEqual(r.OwnFiles, ['src/impl.txt']); }
+});
+
+test('AK-A04 a pull request list in an unexpected shape blocks rather than starting over it', () => {
+  for (const bad of [[{ number: 1, headRefName: 'slice/S1-first', baseRefName: 'main' }], [null], ['x'], {}]) {
+    const f = fixture();
+    const r = getNextSlice({ repoRoot: f.work, pullRequestsJson: JSON.stringify(bad) });
+    assert.equal(r.Reason, 'PullRequestsUnavailable', JSON.stringify(bad));
+  }
+});
+
+// ---- repeated Start: protection once recorded for a slice is never dropped -----------------------
+const away = (f: ReturnType<typeof fixture>) => join(f.work, '..', 'away.txt');
+
+test('a repeated Start keeps protecting a file that was away, through to Resume', () => {
+  const f = fixture(); put(f.work, 'valuable.txt', 'mine'); assert.deepEqual(next(f).GuardedFiles, ['valuable.txt']);
+  assert.deepEqual(next(f).GuardedFiles, ['valuable.txt'], 'unchanged');
+  renamePath(join(f.work, 'valuable.txt'), away(f));
+  put(f.work, 'notes/new.txt', 'also mine');
+  const again = next(f);
+  assert.equal(again.State, 'Start'); assert.deepEqual(again.GuardedFiles.sort(), ['notes/new.txt', 'valuable.txt']); assert.deepEqual(again.DirtyFiles, ['notes/new.txt']);
+  renamePath(away(f), join(f.work, 'valuable.txt'));
+  git(f.work, 'switch', '-qc', 'slice/S1-first'); put(f.work, 'src/impl.txt', 'own');
+  const resumed = next(f);
+  assert.deepEqual(resumed.GuardedFiles.sort(), ['notes/new.txt', 'valuable.txt']); assert.deepEqual(resumed.OwnFiles, ['src/impl.txt']);
+});
+
+test('a Start of another slice does not drop what the first one protects', () => {
+  const f = fixture(); put(f.work, 'valuable.txt', 'mine'); next(f);
+  renamePath(join(f.work, 'valuable.txt'), away(f));
+  next(f, [], { slice: 'S3' }); next(f);
+  renamePath(away(f), join(f.work, 'valuable.txt'));
+  git(f.work, 'switch', '-qc', 'slice/S1-first');
+  assert.deepEqual(next(f).GuardedFiles, ['valuable.txt']);
+});
+
+test('a repeated Start adds to an unversioned record, and deleting the record is what resets it', () => {
+  const f = fixture(); next(f);
+  writeFileSync(guardFile(f.work), '{"Slice":"S1","Files":["old.txt"]}\n');
+  put(f.work, 'new.txt', 'u'); next(f);
+  assert.deepEqual(record(f.work), { Version: 1, Slices: { S1: ['old.txt', 'new.txt'] } });
+  removePath(guardFile(f.work)); next(f);
+  assert.deepEqual(record(f.work).Slices.S1, ['new.txt']);
+});
+
+test('a failed repeated Start leaves the record as it was', () => {
+  const f = fixture(); put(f.work, 'valuable.txt', 'mine'); next(f); removePath(join(f.work, 'valuable.txt'));
+  const before = readFileSync(guardFile(f.work), 'utf8');
+  for (const subcommand of ['status', 'rev-parse', 'for-each-ref']) {
+    assert.equal(through(f, failing(subcommand)).State, 'Blocked');
+    assert.equal(readFileSync(guardFile(f.work), 'utf8'), before, subcommand);
+  }
+});
+
+test('status output that is not whole porcelain blocks rather than being recorded', () => {
+  for (const stdout of ['?? a.txt', '?? a.txt\0?? b', 'junk\0', ' M\0', 'M  \0', '   a.txt\0', 'ZZ a.txt\0', 'R  new.txt\0', 'R  new.txt\0\0', '?? a.txt\0\0']) {
+    const f = fixture();
+    const r = through(f, failing('status', { code: 0, stdout, stderr: '' }));
+    assert.equal(r.State, 'Blocked', JSON.stringify(stdout)); assert.equal(r.Reason, 'GitFailed', JSON.stringify(stdout));
+    assert.equal(existsSync(guardFile(f.work)), false);
+  }
+});
+
+test('a record held by another run blocks a Start without writing, and the lock is not taken over', () => {
+  const f = fixture(); next(f); put(f.work, 'valuable.txt', 'mine');
+  const before = readFileSync(guardFile(f.work), 'utf8'), lock = `${guardFile(f.work)}.lock`;
+  writeFileSync(lock, 'another run');
+  const r = next(f);
+  assert.equal(r.Reason, 'GuardUnwritable'); assert.match(r.Detail!, /next-guard\.json\.lock/);
+  assert.equal(readFileSync(guardFile(f.work), 'utf8'), before); assert.equal(readFileSync(lock, 'utf8'), 'another run');
+});
+
+test('overlapping selector runs each add to the record', async () => {
+  const f = fixture(); next(f);
+  // Each run sees a different dirty file: a stand-in for runs that read status at different moments.
+  const code = (n: number) => `import { getNextSlice } from ${JSON.stringify(new URL('./get-next-slice.ts', import.meta.url).href)};
+import { run } from ${JSON.stringify(new URL('./lib/process.ts', import.meta.url).href)};
+getNextSlice({ repoRoot: ${JSON.stringify(f.work)}, pullRequestsJson: '[]', defaultBranch: 'main' }, (c, a, o) =>
+  a.includes('status') ? { code: 0, stdout: '?? f${n}.txt\\0', stderr: '', found: true } : a.includes('fetch') ? { code: 0, stdout: '', stderr: '', found: true } : run(c, a, o));`;
+  await Promise.all([0, 1, 2, 3, 4, 5].map(n => new Promise<void>((done, failed) =>
+    execFile(process.execPath, ['--input-type=module', '-e', code(n)], error => error ? failed(error) : done()))));
+  assert.deepEqual(record(f.work).Slices.S1.sort(), [0, 1, 2, 3, 4, 5].map(n => `f${n}.txt`));
 });
