@@ -285,6 +285,56 @@ test('A06 with gh unavailable or no tree recorded, a reason records the delivery
   assert.equal(delivered(deps, id, commit, '7').State, 'Delivered');
 }));
 
+// ---- From the independent review ------------------------------------------------------------------------
+for (const flag of ['--assume-unchanged', '--skip-worktree']) {
+  test(`A01 an edit hidden with ${flag} keeps the worktree from being replaced or removed`, () => interrupted(
+    (w, r) => { git(r.Repo, 'worktree', 'add', '-q', '--detach', w, 'main'); git(w, 'update-index', flag, 'a.txt'); put(w, 'a.txt', 'mine\n'); },
+    async (r, id, w) => {
+      await refused(() => open(r), 'NotOwner');
+      await refused(() => remove(r.Deps, id, false), 'WorktreeDirty');
+      assert.equal(readFileSync(join(w, 'a.txt'), 'utf8'), 'mine\n');
+    }));
+
+  test(`A02 a change hidden with ${flag} after the delivery commit withdraws the permission`, () => committed((r, id, _commit, w) => {
+    assert.equal(show(r.Deps, id).SessionMayRun, true);
+    git(w, 'update-index', flag, 'a.txt'); put(w, 'a.txt', 'unreviewed\n');
+    assert.equal(show(r.Deps, id).SessionMayRun, false);
+  }));
+}
+
+test('A03 an unreadable folder is refused whatever language git speaks', needsDenial, () => worktree(async w => {
+  put(w, 'sub/f', 'x');
+  chmodSync(join(w, 'sub'), 0o300);
+  const before = { LANG: process.env.LANG, LC_ALL: process.env.LC_ALL };
+  process.env.LANG = process.env.LC_ALL = 'de_DE.UTF-8';
+  try { await refused(() => snapshotFiles(w), 'SnapshotUnreadable'); }
+  finally {
+    for (const [name, value] of Object.entries(before)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+    chmodSync(join(w, 'sub'), 0o755);
+  }
+}));
+
+test('A07 with the key file changed, findings and an attested reason are withheld, not saved as written', () => attempted(async (r, id, w, snapshot) => {
+  reviewRun(r.Home, id, 'm', snapshot);
+  const record = recordOf(r, id);
+  record.Attempts[0].KeyStamp = 'another time and size';
+  saveRun(r.Home, record);
+  closeRun(r.Home, id, 'accepted', 'm', 'quotes sk-synthetic-old');
+  git(w, 'add', 'b.txt'); git(w, 'commit', '-qm', 'delivery');
+  delivered({ ...r.Deps, Runner: prView(null) }, id, git(w, 'rev-parse', 'HEAD'), '7', 'quotes sk-synthetic-old');
+  assert.equal(bytesOf(r, id).includes('sk-synthetic-old'), false);
+  assert.match(recordOf(r, id).Review!.Findings, /withheld/);
+}));
+
+test('A06 a recorded commit that a rebase took off the branch can be replaced, with a reason', () => committed((r, id, commit, w) => {
+  const deps = { ...r.Deps, Runner: prView(null) };
+  delivered(deps, id, commit, null);
+  git(w, 'commit', '-q', '--amend', '-m', 'reworded');
+  const amended = git(w, 'rev-parse', 'HEAD');
+  assert.equal(delivered(deps, id, amended, null).Commit, amended);
+  assert.equal(recordOf(r, id).DeliveryEvidence?.Commit?.Replaced, commit);
+}));
+
 // ---- A07 ------------------------------------------------------------------------------------------------
 /** A crashed attempt after which a tag named with `marker` exists. */
 async function crashed(marker: string, key: string, before: (r: Rig) => void, body: (r: Rig, id: string) => void | Promise<void>) {

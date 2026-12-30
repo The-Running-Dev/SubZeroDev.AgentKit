@@ -23,7 +23,7 @@ export interface Attempt {
   KeyStamp?: string | null;
 }
 /** How a delivery field was recorded: checked against git or gh, or taken on the operator's stated reason. */
-export interface Evidence { Kind: 'Verified' | 'Attested'; Reason?: string }
+export interface Evidence { Kind: 'Verified' | 'Attested'; Reason?: string; Replaced?: string }
 export interface RunRecord {
   Run: string; State: 'Preparing' | 'Open' | 'Accepted' | 'Rejected' | 'Superseded'; Trial: boolean; Engine: string;
   Address: string; Model: string; ClaudeVersion: string | null; Repository: string; Work: string; Branch: string; Base: string;
@@ -219,7 +219,22 @@ const gitFailed = (worktree: string, what: string) => new Refusal('GitFailed', `
 /** `git status` of the worktree itself; a folder git cannot answer for reads as a failed call. */
 function statusOf(worktree: string, runner?: Runner, more: string[] = []) {
   const stray = notItsOwn(worktree, runner);
-  return stray ? { code: 128, stdout: '', stderr: stray } : gitIn(worktree, ['status', '--porcelain', '--untracked-files=all', ...more], runner);
+  return stray ? { code: 128, stdout: '', stderr: stray } : gitIn(worktree, ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none', ...more], runner);
+}
+/**
+ * A file on disk that `git status` was told not to look at (assume-unchanged, or skip-worktree with the file there),
+ * or null. A worktree with one cannot be shown clean.
+ */
+function unwatched(worktree: string, runner?: Runner): string | null {
+  const r = gitIn(worktree, ['ls-files', '-v', '-z'], runner);
+  if (r.code !== 0) throw gitFailed(worktree, `git ls-files -v failed (${r.code}): ${noUserinfo(r.stderr.trim())},`);
+  const found = r.stdout.split('\0').filter(Boolean).find(line => (line[0] === 'S' || line[0] !== line[0].toUpperCase()) && existsSync(join(worktree, line.slice(2))));
+  return found ? found.slice(2) : null;
+}
+/** Status says nothing is changed or untracked, and was not told to overlook anything. */
+function isClean(worktree: string, runner?: Runner): boolean {
+  const status = statusOf(worktree, runner);
+  return status.code === 0 && !status.stdout.trim() && unwatched(worktree, runner) === null;
 }
 
 /**
@@ -231,7 +246,8 @@ function listing(worktree: string, args: string[], runner: Runner, silent = fals
   if (!existsSync(worktree)) return '';
   const stray = notItsOwn(worktree);
   if (stray) throw gitFailed(worktree, `git ${args.join(' ')} was not run, because ${stray},`);
-  const r = gitIn(worktree, args, runner);
+  // In English whatever the machine's language: what a warning says is read below.
+  const r = gitIn(worktree, args, runner, { LC_ALL: 'C' });
   // for-each-ref leaves out a ref it cannot read, warns, and exits 0, so for it a warning is a failure too.
   // All but one: a file whose name no ref can have (a sync tool's conflict copy) is never listed, before or after.
   const warnings = r.stderr.split('\n').filter(line => line.trim() && !line.startsWith('warning: ignoring ref with broken name '));
@@ -589,6 +605,12 @@ function keyOf(home: string, record: RunRecord, attempt: Attempt | null): string
 }
 
 const WITHHELD = '[withheld]';
+/** Text someone wrote about an attempt, redacted before it is saved; withheld when the attempt's key cannot be read. */
+function redactNote(home: string, record: RunRecord, text: string): string {
+  if (!text) return text;
+  const key = keyOf(home, record, latestAttempt(record));
+  return key === undefined ? `${WITHHELD}: the key this run used can no longer be read, so this text cannot be redacted` : scrub(text, key);
+}
 /** The last thing done to an attempt's texts before they are saved: everything the process could have put there loses the key. */
 function redact(attempt: Attempt, key: string | null | undefined): void {
   if (key === undefined) {
@@ -828,6 +850,8 @@ function takeAway(record: RunRecord, w: string, runner?: Runner): string | null 
     return `git cannot read it (${noUserinfo(status.stderr.trim()).split('\n')[0]}), so what it holds is not known`;
   }
   if (status.stdout.trim()) return `it is not on branch '${record.Branch}' and holds changes or ignored files (${status.stdout.trim().split('\n')[0].trim()})`;
+  const overlooked = unwatched(w, runner);
+  if (overlooked) return `git was told not to look at ${overlooked}, so it cannot be shown unchanged`;
   if (pathKey(commonDirOf(w, runner ?? run)) !== pathKey(commonDirOf(record.Repository, runner ?? run))) return 'it belongs to another repository';
   const holding = answered(w, ['for-each-ref', '--contains', 'HEAD', '--format=%(refname)'], runner);
   if (holding.code !== 0 || !holding.stdout.trim()) return 'its HEAD holds commits no branch or tag has';
@@ -860,8 +884,7 @@ function ensureWorktree(record: RunRecord, runner?: Runner): void {
       if (worktreeMatches(record, runner)) {
         // A first preparation has no edits to keep, so changes there are files git had not finished writing.
         if (record.State !== 'Preparing' || record.Takes !== null) return;
-        const status = statusOf(w, runner);
-        if (status.code === 0 && !status.stdout.trim()) return;
+        if (isClean(w, runner)) return;
         throw refuseReplace(w, 'its first preparation did not finish and it does not hold the branch cleanly');
       }
       const why = takeAway(record, w, runner);
@@ -1068,8 +1091,8 @@ function committedExactly(record: RunRecord, latest: Attempt): boolean {
   const w = wt(record);
   if (!record.ReviewedTree) return false;
   if (gitIn(w, ['merge-base', '--is-ancestor', latest.StartHead, 'HEAD']).code !== 0) return false;
-  const tree = gitIn(w, ['rev-parse', 'HEAD^{tree}']), status = statusOf(w);
-  return tree.code === 0 && tree.stdout.trim() === record.ReviewedTree && status.code === 0 && !status.stdout.trim();
+  const tree = gitIn(w, ['rev-parse', 'HEAD^{tree}']);
+  return tree.code === 0 && tree.stdout.trim() === record.ReviewedTree && isClean(w);
 }
 
 /** Why the recorded review no longer covers what is in the worktree, or null while it does. */
@@ -1130,8 +1153,7 @@ export function closeRun(home: string, id: string, result: 'accepted' | 'rejecte
     }
     record.State = result === 'accepted' ? 'Accepted' : 'Rejected';
     record.Delivery = result === 'accepted' && !record.Trial ? 'Pending' : 'None';
-    const key = keyOf(home, record, latest); // the findings quote what the engine wrote
-    record.Review = { Result: result, Reviewer: reviewer, Findings: scrub(findings, key ?? null), ClosedAt: now().toISOString() };
+    record.Review = { Result: result, Reviewer: reviewer, Findings: redactNote(home, record, findings), ClosedAt: now().toISOString() }; // findings quote what the engine wrote
     saveRun(home, record);
     return { Run: record, EngineLine: engineLineOf(home, record) };
   });
@@ -1148,6 +1170,12 @@ function asks(record: RunRecord, args: string[], runner: Runner): boolean {
   if (r.code === 0) return true;
   if (r.code === 1) return false;
   throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${r.code}): ${noUserinfo(r.stderr.trim())}`);
+}
+
+/** Whether a rebase or an amend took `commit` off the run's branch, which is still there. */
+function leftTheBranch(record: RunRecord, commit: string, runner: Runner): boolean {
+  const branch = `refs/heads/${record.Branch}`;
+  return asks(record, ['show-ref', '--verify', '--quiet', branch], runner) && !asks(record, ['merge-base', '--is-ancestor', commit, branch], runner);
 }
 
 /** Whether `commit` is the reviewed delivery: on the run's branch, after the attempt's start, with the reviewed tree. */
@@ -1194,15 +1222,17 @@ export function recordDelivery(home: string, id: string, commit: string | null, 
     const take = (field: 'Commit' | 'PullRequest', value: string, check: () => Checked) => {
       const same = record[field] === value;
       if (same && evidence[field]?.Kind === 'Verified') return;
-      if (!same && record[field] !== null && evidence[field]?.Kind === 'Verified') {
+      const rewritten = field === 'Commit' && !same && record.Commit !== null && leftTheBranch(record, record.Commit, runner);
+      if (!same && record[field] !== null && evidence[field]?.Kind === 'Verified' && !rewritten) {
         throw new Refusal('DeliveryConflict', `Run ${id} already records the verified ${field} ${record[field]}; ${value} does not replace it.`);
       }
       const checked = check();
       if (checked.Ok) evidence[field] = { Kind: 'Verified' };
       else if (!checked.Attestable) throw new Refusal('DeliveryMismatch', `${field} ${value} is not this run's delivery: ${checked.Why}.`);
-      else if (attest) evidence[field] = { Kind: 'Attested', Reason: scrub(attest, keyOf(home, record, latestAttempt(record)) ?? null) };
+      else if (attest) evidence[field] = { Kind: 'Attested', Reason: redactNote(home, record, attest) };
       else if (same) return; // already recorded, on a reason or by an earlier version
       else throw new Refusal('DeliveryUnverified', `${field} ${value} could not be shown to be this run's delivery: ${checked.Why}. If you know it is, record it again with --attest "<how you know>".`);
+      if (rewritten) evidence.Commit = { ...evidence.Commit!, Replaced: record.Commit! };
       record[field] = value;
     };
     if (commit !== null) {
@@ -1347,6 +1377,8 @@ export function removeRun(home: string, id: string, discard: boolean, deps: Open
       if (status.code === 0 && status.stdout.trim() && !discard) {
         throw new Refusal('WorktreeDirty', `The worktree ${w} has uncommitted changes (${status.stdout.trim().split('\n')[0].trim()}); --discard throws them away.`);
       }
+      const overlooked = status.code === 0 && !discard ? unwatched(w) : null;
+      if (overlooked) throw new Refusal('WorktreeDirty', `git was told not to look at ${overlooked} in ${w}, so it cannot be shown clean; --discard throws it away.`);
       const gone = gitIn(record.Repository, ['worktree', 'remove', '--force', w], deps.Runner, { LC_ALL: 'C' });
       if (gone.code !== 0 && !discard && /locked working tree/.test(gone.stderr)) throw new Refusal('WorktreeDirty', `The worktree ${w} is locked, so it was not removed: ${noUserinfo(gone.stderr.trim())}`);
       removePath(w, { Recursive: true, Force: true });
