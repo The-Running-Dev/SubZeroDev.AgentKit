@@ -1,13 +1,13 @@
-import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
+import { createHash, randomBytes, scryptSync } from 'node:crypto';
+import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { run } from './process.ts';
 import { removePath, renamePath, retryHeld } from './held-files.ts';
 import type { Runner } from './process.ts';
 import { createGh } from './github.ts';
-import { Refusal } from './local-launch.ts';
-import { stateDir } from './local-engines.ts';
+import { Refusal, scrub } from './local-launch.ts';
+import { readLocalEngines, stateDir } from './local-engines.ts';
 import type { LocalEngine } from './local-engines.ts';
 
 // The run record, the lane, the processes an attempt leaves, and the snapshots that say what an
@@ -19,7 +19,13 @@ export interface Attempt {
   EndSnapshot: string | null; EndTree: string | null; InputBytes: number; InputSha256: string; TaskSha256: string; FindingsSha256: string | null;
   Seconds: number | null; Outcome: Outcome; ReportedModel: string | null; Turns: number | null;
   InputTokens: number | null; OutputTokens: number | null; ChangedFiles: string[]; Refused: string[]; Detail: string;
+  /** Which key the attempt used, as a salted scrypt digest (`keyIdentity`), never the key; null for none. */
+  KeyIdentity?: string | null;
+  /** Written by an earlier version: the key file's time and size, which do not identify a key. Only null (no key) is relied on. */
+  KeyStamp?: string | null;
 }
+/** How a delivery field was recorded: checked against git or gh, or taken on the operator's stated reason. */
+export interface Evidence { Kind: 'Verified' | 'Attested'; Reason?: string; Replaced?: string }
 export interface RunRecord {
   Run: string; State: 'Preparing' | 'Open' | 'Accepted' | 'Rejected' | 'Superseded'; Trial: boolean; Engine: string;
   Address: string; Model: string; ClaudeVersion: string | null; Repository: string; Work: string; Branch: string; Base: string;
@@ -28,6 +34,11 @@ export interface RunRecord {
   Review: { Result: string; Reviewer: string; Findings: string; ClosedAt: string } | null;
   Delivery: 'None' | 'Pending' | 'Delivered'; Commit: string | null; PullRequest: string | null;
   Checks: string[]; Attempts: Attempt[];
+  /** What the review saw, beside ReviewedSnapshot: the attempt, the head and the tree. */
+  ReviewedAttempt?: number | null; ReviewedHead?: string | null; ReviewedTree?: string | null;
+  DeliveryEvidence?: { Commit?: Evidence; PullRequest?: Evidence };
+  /** What a rewritten delivery commit replaced, oldest first, with the evidence each was recorded on. */
+  ReplacedDeliveries?: { Commit: string; CommitEvidence: Evidence | null; PullRequest: string | null; PullRequestEvidence: Evidence | null }[];
 }
 /** The run's worktree; a Superseded run has none. */
 export const wt = (r: RunRecord): string => {
@@ -193,7 +204,11 @@ export function releaseLane(home: string, holder: LaneHolder): void {
 
 // ---- Git helpers ------------------------------------------------------------------------------
 export function gitIn(root: string, args: string[], runner: Runner = run, env?: NodeJS.ProcessEnv) {
-  const done = runner('git', ['-C', root, ...args], env ? { env: { ...process.env, ...env } } : {});
+  // Inherited, these would have git answer for another repository than `root`'s, whoever asks.
+  const inherited = { ...process.env };
+  const redirects = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'].filter(name => inherited[name] !== undefined);
+  for (const name of redirects) delete inherited[name];
+  const done = runner('git', ['-C', root, ...args], env || redirects.length ? { env: { ...inherited, ...env } } : {});
   // A git that did not finish has said nothing: run() gives it 1, which several commands use for a plain no.
   return done.noStatus ? { ...done, code: 128, stderr: done.stderr || 'git gave no exit status' } : done;
 }
@@ -210,9 +225,31 @@ function notItsOwn(worktree: string, runner?: Runner): string | null {
 }
 const gitFailed = (worktree: string, what: string) => new Refusal('GitFailed', `${what} in ${worktree}. Nothing was taken as empty or changed on it; make git work there and run again. If the worktree is beyond repair, deleting its folder, edits and all, lets its run be settled.`);
 /** `git status` of the worktree itself; a folder git cannot answer for reads as a failed call. */
-function statusOf(worktree: string, runner?: Runner) {
+function statusOf(worktree: string, runner?: Runner, more: string[] = []) {
   const stray = notItsOwn(worktree, runner);
-  return stray ? { code: 128, stdout: '', stderr: stray } : gitIn(worktree, ['status', '--porcelain', '--untracked-files=all'], runner);
+  return stray ? { code: 128, stdout: '', stderr: stray } : gitIn(worktree, ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none', ...more], runner);
+}
+/** Whether anything is, or may be, at a path: a link is, whatever it names, and only "no such file" says nothing is. */
+function mayBeThere(worktree: string, file: string): boolean {
+  // A name that is not UTF-8 reads back as a different name, so its absence says nothing.
+  if (file.includes('\uFFFD') || underLink(worktree, file)) return true;
+  try { lstatSync(join(worktree, file)); return true; }
+  catch (error) { const code = (error as NodeJS.ErrnoException).code; return code !== 'ENOENT' && code !== 'ENOTDIR'; }
+}
+/**
+ * A file on disk that `git status` was told not to look at (assume-unchanged, or skip-worktree with the file there),
+ * or null. A worktree with one cannot be shown clean.
+ */
+function unwatched(worktree: string, runner?: Runner): string | null {
+  const r = gitIn(worktree, ['ls-files', '-v', '-z'], runner);
+  if (r.code !== 0) throw gitFailed(worktree, `git ls-files -v failed (${r.code}): ${noUserinfo(r.stderr.trim())},`);
+  const found = r.stdout.split('\0').filter(Boolean).find(line => (line[0] === 'S' || line[0] !== line[0].toUpperCase()) && mayBeThere(worktree, line.slice(2)));
+  return found ? found.slice(2) : null;
+}
+/** Status says nothing is changed or untracked, and was not told to overlook anything. */
+function isClean(worktree: string, runner?: Runner): boolean {
+  const status = statusOf(worktree, runner);
+  return status.code === 0 && !status.stdout.trim() && unwatched(worktree, runner) === null;
 }
 
 /**
@@ -220,47 +257,107 @@ function statusOf(worktree: string, runner?: Runner) {
  * attempt have its cleanup delete every branch and tag, and a worktree looks quiet. A folder that is gone holds
  * nothing, so it is empty, and its run can still be settled.
  */
-function listing(worktree: string, args: string[], runner: Runner, silent = false): string {
+function listing(worktree: string, args: string[], runner: Runner, silent = false, fatal?: RegExp): string {
   if (!existsSync(worktree)) return '';
   const stray = notItsOwn(worktree);
   if (stray) throw gitFailed(worktree, `git ${args.join(' ')} was not run, because ${stray},`);
-  const r = gitIn(worktree, args, runner);
+  // In English whatever the machine's language: what a warning says is read below.
+  const r = gitIn(worktree, args, runner, { LC_ALL: 'C' });
   // for-each-ref leaves out a ref it cannot read, warns, and exits 0, so for it a warning is a failure too.
   // All but one: a file whose name no ref can have (a sync tool's conflict copy) is never listed, before or after.
   const warnings = r.stderr.split('\n').filter(line => line.trim() && !line.startsWith('warning: ignoring ref with broken name '));
+  if (fatal?.test(r.stderr)) throw new Refusal('SnapshotUnreadable', `git ${args.join(' ')} could not read all of ${worktree}: ${noUserinfo(r.stderr.trim())}. Make it readable and run again.`);
   if (r.code === 0 && !(silent && warnings.length)) return r.stdout;
   throw gitFailed(worktree, `git ${args.join(' ')} failed (${r.code}): ${noUserinfo(r.stderr.trim())},`);
 }
-const listedFiles = (worktree: string, ignored: boolean): string[] =>
-  listing(worktree, ['ls-files', '-z', '--cached', '--others', ...(ignored ? [] : ['--exclude-standard'])], run).split('\0').filter(Boolean);
-/** Path → content hash of every tracked or unignored file; a tracked file that is gone is 'deleted'. */
-export function snapshotFiles(worktree: string): Record<string, string> {
-  const map: Record<string, string> = {};
-  for (const file of listedFiles(worktree, false).sort()) {
+const listedFiles = (worktree: string, ignored: boolean, runner: Runner = run): string[] => {
+  // git leaves out a folder it cannot open, warns, and exits 0; that list is not the worktree's.
+  const out = listing(worktree, ['ls-files', '-z', '--cached', '--others', ...(ignored ? [] : ['--exclude-standard'])], runner, false, /could not open directory/);
+  return [...new Set(out.split('\0').filter(Boolean))];
+};
+// File names are whatever the worktree holds, `__proto__` and `constructor` among them: a map is collected as a
+// Map and turned into an object by fromEntries, which makes each an own property, and is read with hasOwn.
+const byName = (map: Map<string, string>): Record<string, string> => Object.fromEntries(map);
+const unreadable = (worktree: string, file: string, why: string) =>
+  new Refusal('SnapshotUnreadable', `${file} in ${worktree} could not be read (${why}), so what the worktree holds is not known. Make it readable and run again.`);
+
+/** The index's mode for each tracked path, whether the file system's executable bit counts, and whether links are checked out as files. */
+function indexModes(worktree: string, runner: Runner = run): { Modes: Map<string, string>; FromDisk: boolean; LinksAsFiles: boolean } {
+  const Modes = new Map<string, string>();
+  for (const line of listing(worktree, ['ls-files', '-s', '-z'], runner).split('\0')) {
+    const tab = line.indexOf('\t');
+    if (tab > 0) Modes.set(line.slice(tab + 1), line.slice(0, 6));
+  }
+  if (!existsSync(worktree)) return { Modes, FromDisk: false, LinksAsFiles: false };
+  const setting = (name: string) => {
+    const asked = gitIn(worktree, ['config', '--bool', name], runner);
+    if (asked.code !== 0 && asked.code !== 1) throw gitFailed(worktree, `git config --bool ${name} failed (${asked.code}): ${noUserinfo(asked.stderr.trim())},`);
+    return asked.stdout.trim();
+  };
+  return { Modes, FromDisk: process.platform !== 'win32' && setting('core.filemode') !== 'false', LinksAsFiles: setting('core.symlinks') === 'false' };
+}
+
+/** Whether a folder above `file`, inside the worktree, is a link; git takes such a tracked path as gone. */
+function underLink(worktree: string, file: string): boolean {
+  for (let up = dirname(file); up !== '.' && up !== dirname(up); up = dirname(up)) {
+    try { if (lstatSync(join(worktree, up)).isSymbolicLink()) return true; } catch { return false; } // the file's own read says why
+  }
+  return false;
+}
+
+/**
+ * Path → what git would record there, for every tracked or unignored file: the content's hash, `:x` added when it is
+ * executable; `link:` and the target's hash; `repo:`, its head and its own content, for a repository inside; 'deleted'
+ * for a tracked file that is gone. A path that cannot be read is refused, never taken as gone.
+ */
+export function snapshotFiles(worktree: string, runner: Runner = run): Record<string, string> {
+  const map = new Map<string, string>();
+  const files = listedFiles(worktree, false, runner).sort();
+  if (!files.length) return byName(map);
+  const { Modes, FromDisk, LinksAsFiles } = indexModes(worktree, runner);
+  for (const file of files) {
     const path = join(worktree, file);
     try {
+      if (underLink(worktree, file)) { map.set(file, 'deleted'); continue; }
       const stats = lstatSync(path);
-      map[file] = stats.isDirectory() ? 'directory' : stats.isSymbolicLink() ? `link:${readFileSync(path).length}` : sha(readFileSync(path));
-    } catch { map[file] = 'deleted'; }
+      const indexed = Modes.get(file);
+      if (stats.isSymbolicLink()) map.set(file, `link:${sha(readlinkSync(path, { encoding: 'buffer' }))}`);
+      else if (stats.isDirectory()) {
+        map.set(file, !existsSync(join(path, '.git')) ? 'directory'
+          : `repo:${headOf(path)}:${sha(JSON.stringify(Object.entries(snapshotFiles(path, runner))))}`);
+      } else if (!stats.isFile()) throw unreadable(worktree, file, 'it is not a file, a folder or a link');
+      // Where links are not made (core.symlinks false) a link is checked out as a file holding its target.
+      else if (indexed === '120000' && LinksAsFiles) map.set(file, `link:${sha(readFileSync(path))}`);
+      else map.set(file, `${sha(readFileSync(path))}${(FromDisk ? stats.mode & 0o100 : indexed === '100755') ? ':x' : ''}`);
+    } catch (error) {
+      if (error instanceof Refusal) throw error;
+      const code = (error as NodeJS.ErrnoException).code;
+      // A name that is not UTF-8 reaches here as a different name, which is not there.
+      if ((code !== 'ENOENT' && code !== 'ENOTDIR') || file.includes('\uFFFD')) throw unreadable(worktree, file, code ?? (error as Error).message);
+      map.set(file, 'deleted');
+    }
   }
-  return map;
+  return byName(map);
 }
 /** Size and time of every ignored path (node_modules, caches), keyed `ignored:<path>`, so a change there shows in ChangedFiles though the snapshot skips ignored paths. */
 export function ignoredFiles(worktree: string): Record<string, string> {
   const shown = new Set(listedFiles(worktree, false));
-  const map: Record<string, string> = {};
+  const map = new Map<string, string>();
   for (const file of listedFiles(worktree, true)) {
     if (shown.has(file)) continue;
-    try { const s = statSync(join(worktree, file)); map[`ignored:${file}`] = `${s.size}:${s.mtimeMs}`; } catch { map[`ignored:${file}`] = 'deleted'; }
+    try { const s = statSync(join(worktree, file)); map.set(`ignored:${file}`, `${s.size}:${s.mtimeMs}`); } catch { map.set(`ignored:${file}`, 'deleted'); }
   }
-  return map;
+  return byName(map);
 }
+/** The identity of a worktree's content as attempt `number` left it. The first line names the format, so a review recorded under another never matches. */
 export function snapshotHash(number: number, startHead: string, files: Record<string, string>): string {
-  const body = Object.keys(files).sort().map(f => `${f}\0${files[f]}`).join('\n');
-  return sha(`${number}\n${startHead}\n${body}`);
+  // A deleted file is left out, so that staging the deletion, which unlists the path, changes nothing.
+  const there = Object.keys(files).filter(f => files[f] !== 'deleted').sort();
+  return sha(`snapshot 2\n${number}\n${startHead}\n${JSON.stringify(there.map(f => [f, files[f]]))}`);
 }
+const held = (files: Record<string, string>, name: string) => Object.hasOwn(files, name) ? files[name] : 'deleted';
 export const changedBetween = (before: Record<string, string>, after: Record<string, string>): string[] =>
-  [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(f => (before[f] ?? 'deleted') !== (after[f] ?? 'deleted')).sort();
+  [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(f => held(before, f) !== held(after, f)).sort();
 
 /** The tree of HEAD plus every change in the worktree, through a throwaway index; null when a git call fails, which `failed` is told of. */
 export function treeOf(worktree: string, runner: Runner = run, failed?: (why: string) => void): string | null {
@@ -275,17 +372,28 @@ export function treeOf(worktree: string, runner: Runner = run, failed?: (why: st
   };
   try {
     if (step('read-tree', 'HEAD') === null || step('add', '-A') === null) return null;
+    // Where the file system has no executable bit, the real index is what says it, so it is carried over.
+    const real = indexModes(worktree);
+    if (!real.FromDisk) {
+      const listed = step('ls-files', '-s', '-z');
+      if (listed === null) return null;
+      for (const line of listed.split('\0')) {
+        const file = line.slice(line.indexOf('\t') + 1), mode = line.slice(0, 6), wanted = real.Modes.get(file);
+        if (wanted && wanted !== mode && /^100/.test(mode) && /^100/.test(wanted)
+          && step('update-index', wanted === '100755' ? '--chmod=+x' : '--chmod=-x', '--', file) === null) return null;
+      }
+    }
     return step('write-tree');
   } finally { removePath(index, { Force: true }); }
 }
 
 /** Size and time of every file but .git's, as the worktree is right now. */
 export function fingerprint(worktree: string): Record<string, string> {
-  const map: Record<string, string> = {};
+  const map = new Map<string, string>();
   for (const file of listedFiles(worktree, true)) {
-    try { const s = statSync(join(worktree, file)); map[file] = `${s.size}:${s.mtimeMs}`; } catch { map[file] = 'gone'; }
+    try { const s = statSync(join(worktree, file)); map.set(file, `${s.size}:${s.mtimeMs}`); } catch { map.set(file, 'gone'); }
   }
-  return map;
+  return byName(map);
 }
 
 /** Every ref, each with the commit it holds or, for one that points at another, `ref: <that ref>`. */
@@ -511,6 +619,108 @@ export function headMoved(run_: RunRecord, attempt: Attempt, runner: Runner = ru
   throw gitFailed(w, `git rev-parse HEAD failed (${head.code}): ${noUserinfo(head.stderr.trim())},`);
 }
 
+// ---- Redaction ----------------------------------------------------------------------------------
+/** A key's identity: a salted scrypt digest under a version name, so a record can say which key it was without holding it. */
+export function keyIdentity(key: string, salt: string = randomBytes(16).toString('hex')): string {
+  return `scrypt1:${salt}:${scryptSync(key, salt, 32).toString('hex')}`;
+}
+const isKey = (identity: string, key: string) => {
+  const [version, salt] = identity.split(':');
+  return version === 'scrypt1' && !!salt && keyIdentity(key, salt) === identity;
+};
+/** Every key the configured engines' key files hold now. */
+export function configuredKeys(home: string): string[] {
+  const keys: string[] = [];
+  for (const engine of readLocalEngines(home).Engines) {
+    if (engine.KeyFile === null) continue;
+    try { keys.push(readFileSync(join(stateDir(home), engine.KeyFile), 'utf8').trim()); } catch { /* not readable, so not known */ }
+  }
+  return keys.filter(Boolean);
+}
+/** The run and every run it continued in its worktree; undefined when one of them cannot be read. */
+function chainOf(home: string, record: RunRecord): RunRecord[] | undefined {
+  const chain = [record], seen = new Set([record.Run]);
+  for (let id = record.Previous; id && !seen.has(id);) {
+    let before: RunRecord | null;
+    try { before = readRun(home, id); } catch { return undefined; }
+    if (!before) return undefined;
+    chain.push(before); seen.add(id); id = before.Previous;
+  }
+  return chain;
+}
+/**
+ * The keys to take out of a text about this run, which may quote any key an attempt in its worktree used; undefined
+ * when one of those cannot be had, and then the text is not safe to keep. `held` is one the caller has read.
+ */
+function keysFor(home: string, record: RunRecord, held?: string | null): string[] | undefined {
+  const chain = chainOf(home, record);
+  if (!chain) return undefined;
+  const keys = [...new Set([...(held ? [held] : []), ...configuredKeys(home)])];
+  for (const attempt of chain.flatMap(r => r.Attempts)) {
+    if (attempt.KeyIdentity === null || (attempt.KeyIdentity === undefined && attempt.KeyStamp === null)) continue;
+    const identity = attempt.KeyIdentity;
+    if (identity === undefined || !keys.some(key => isKey(identity, key))) return undefined;
+  }
+  return keys.sort((a, b) => b.length - a.length);
+}
+const scrubAll = (text: string, keys: string[]) => keys.reduce((out, key) => scrub(out, key), text);
+
+const WITHHELD = '[withheld]';
+/** Runs `act`, taking the keys out of what a refusal from reading the worktree quotes, or the quote when they cannot be had. */
+export function quotingSafely<T>(home: string, record: RunRecord, act: () => T): T {
+  try { return act(); }
+  catch (error) {
+    if (!(error instanceof Refusal) || !['SnapshotUnreadable', 'GitFailed'].includes(error.Code)) throw error;
+    const keys = keysFor(home, record);
+    throw new Refusal(error.Code, keys ? scrubAll(error.message, keys) : 'The worktree could not be read. The details are withheld, since a key used in it can no longer be read; git status in the worktree shows why.');
+  }
+}
+/** How the launcher writes down what an attempt's process says: without any key of the worktree, or not at all. */
+export function cleanerFor(home: string, record: RunRecord, held: string | null): (text: string) => string {
+  const keys = keysFor(home, record, held);
+  return keys ? text => scrubAll(text, keys) : () => WITHHELD;
+}
+/** A name or line from the worktree, as a refusal may quote it. */
+function sayable(home: string, record: RunRecord, text: string): string {
+  const keys = keysFor(home, record);
+  return keys ? scrubAll(text, keys) : WITHHELD;
+}
+/** Text someone wrote about a run, redacted before it is saved; withheld when a key it may quote cannot be had. */
+function redactNote(home: string, record: RunRecord, text: string): string {
+  if (!text) return text;
+  const keys = keysFor(home, record);
+  return keys ? scrubAll(text, keys) : `${WITHHELD}: a key used in this worktree can no longer be read, so this text cannot be redacted`;
+}
+/** The last thing done to an attempt's texts before they are saved: everything the process could have put there loses the keys. */
+function redact(attempt: Attempt, keys: string[] | undefined): void {
+  if (keys === undefined) {
+    attempt.Detail = `The attempt ended ${attempt.Outcome}. Its details are withheld: a key used in this worktree can no longer be read, so they cannot be redacted. git status and git for-each-ref in the worktree show what changed.`;
+    attempt.ChangedFiles = attempt.ChangedFiles.map(() => WITHHELD);
+    attempt.Refused = attempt.Refused.map(() => WITHHELD);
+    if (attempt.ReportedModel !== null) attempt.ReportedModel = WITHHELD;
+    return;
+  }
+  const clean = (text: string) => scrubAll(text, keys);
+  attempt.Detail = clean(attempt.Detail);
+  attempt.ChangedFiles = attempt.ChangedFiles.map(clean);
+  attempt.Refused = attempt.Refused.map(clean);
+  if (attempt.ReportedModel !== null) attempt.ReportedModel = clean(attempt.ReportedModel);
+}
+/**
+ * The record as it may be shown. An earlier version wrote text it had redacted with whatever key the file then held,
+ * so where an attempt does not identify its key, the free text is withheld from what is printed.
+ */
+export function presented(home: string, record: RunRecord): RunRecord {
+  const unsure = (chainOf(home, record) ?? [record]).flatMap(r => r.Attempts).some(a => a.KeyIdentity === undefined && a.KeyStamp !== null);
+  if (!unsure || keysFor(home, record)) return record;
+  const copy = structuredClone(record);
+  for (const attempt of copy.Attempts) redact(attempt, undefined);
+  if (copy.Review?.Findings) copy.Review.Findings = WITHHELD;
+  for (const evidence of [copy.DeliveryEvidence?.Commit, copy.DeliveryEvidence?.PullRequest]) if (evidence?.Reason) evidence.Reason = WITHHELD;
+  for (const replaced of copy.ReplacedDeliveries ?? []) for (const evidence of [replaced.CommitEvidence, replaced.PullRequestEvidence]) if (evidence?.Reason) evidence.Reason = WITHHELD;
+  return copy;
+}
+
 // ---- Ending an attempt --------------------------------------------------------------------------
 const startFile = (home: string, record: RunRecord, n: number) => join(runFolderOf(home, record.Run), `attempt-${n}.files.json`);
 export const logFile = (home: string, record: RunRecord, n: number) => join(runFolderOf(home, record.Run), `attempt-${n}.jsonl`);
@@ -533,7 +743,18 @@ function changedSinceStart(home: string, record: RunRecord, n: number): string[]
 }
 
 /** Measures an attempt against what it found, undoes any move of the head, and records how it ended. */
-export function endAttempt(home: string, record: RunRecord, attempt: Attempt, outcome: Outcome, detail: string, refsBefore: Record<string, string>, startedMs: number, runner: Runner = run): void {
+export function endAttempt(home: string, record: RunRecord, attempt: Attempt, outcome: Outcome, detail: string, refsBefore: Record<string, string>, startedMs: number, runner: Runner = run, key?: string | null): void {
+  // A repository that took the worktree's place is not measured, and above all not put back to anything.
+  const owned = occupied(wt(record)) ? ownership(record, wt(record), runner) : null;
+  if (owned?.Kind === 'Unknown') throw gitFailed(wt(record), `The attempt was not ended, because ${owned.Why},`);
+  if (owned?.Kind === 'Foreign') {
+    attempt.Outcome = outcome === 'Finished' || outcome === 'NoChange' ? 'EngineError' : outcome;
+    attempt.Detail = `${detail} The worktree is not this run's (${owned.Why}), so nothing in it was read or changed.`.trim();
+    attempt.Seconds = Math.round((Date.now() - startedMs) / 100) / 10;
+    attempt.EndSnapshot = null; attempt.EndTree = null;
+    redact(attempt, keysFor(home, record, key));
+    return;
+  }
   let result = outcome, cleanup: Cleanup;
   if (headMoved(record, attempt, runner)) {
     cleanup = restoreHead(record, attempt, refsBefore, runner);
@@ -562,14 +783,23 @@ export function endAttempt(home: string, record: RunRecord, attempt: Attempt, ou
   if (cleanup.Moved.length) detail = `${detail} Moved since the attempt started and left so: ${cleanup.Moved.join(', ')}.`.trim();
   if (cleanup.Kept.length) detail = `${detail} Made since the attempt started and kept, as another checkout is on them: ${cleanup.Kept.join(', ')}.`.trim();
   if (cleanup.Refused.length) detail = `${detail} Cleanup did not finish: ${cleanup.Refused.join('; ')}.`.trim();
-  const end = snapshotFiles(wt(record));
-  attempt.ChangedFiles = changedBetween(readStartFiles(home, record, attempt.Number), { ...end, ...ignoredFiles(wt(record)) });
-  attempt.EndSnapshot = snapshotHash(attempt.Number, attempt.StartHead, end);
+  // A worktree that cannot be read gets no snapshot, so there is nothing to review until it can be.
+  let files: Record<string, string> | null = null;
+  try {
+    files = snapshotFiles(wt(record));
+    attempt.ChangedFiles = changedBetween(readStartFiles(home, record, attempt.Number), files).filter(f => !f.startsWith('ignored:'));
+    attempt.ChangedFiles = changedBetween(readStartFiles(home, record, attempt.Number), { ...files, ...ignoredFiles(wt(record)) });
+  } catch (error) {
+    if (!(error instanceof Refusal) || error.Code !== 'SnapshotUnreadable') throw error;
+    detail = `${detail} ${files ? 'Its ignored files were not all read' : 'No snapshot of its end state was recorded'}: ${error.message}`.trim();
+  }
+  attempt.EndSnapshot = files && snapshotHash(attempt.Number, attempt.StartHead, files);
   attempt.EndTree = treeOf(wt(record), runner, why => { detail = `${detail} No tree of its end state was recorded: ${why}`.trim(); });
-  if (result === 'Finished' && !attempt.ChangedFiles.length) result = 'NoChange';
+  if (result === 'Finished' && files && !attempt.ChangedFiles.length) result = 'NoChange';
   attempt.Outcome = result; attempt.Detail = detail;
   attempt.Seconds = Math.round((Date.now() - startedMs) / 100) / 10;
   if (result === 'HeadMoved') record.State = 'Rejected';
+  redact(attempt, keysFor(home, record, key));
 }
 
 // ---- Settling a run whose launcher died -------------------------------------------------------------
@@ -597,12 +827,14 @@ export async function settleRun(home: string, record: RunRecord, deps: SettleDep
     const left = found.filter(p => isAlive(procs, p.Pid, p.Started));
     if (left.length) throw new Refusal('StopUnconfirmed', `Could not end ${left.map(p => `${p.Pid} (${p.Command.slice(0, 80)})`).join(', ')}; attempt ${attempt.Number} stays Running and the lane stays closed.`);
   }
-  const before = fingerprint(wt(record));
+  // Another repository in the worktree's place is not watched: nothing of it is read.
+  const watched = () => occupied(wt(record)) && ownership(record, wt(record)).Kind === 'Foreign' ? {} : fingerprint(wt(record));
+  const before = watched();
   await sleep(quiet);
-  const after = fingerprint(wt(record));
+  const after = watched();
   const changed = changedBetween(before, after);
   if (changed.length) {
-    throw new Refusal('StopUnconfirmed', `${found.length ? 'The processes were ended' : 'No process of attempt ' + attempt.Number + ' was found'}, but ${changed[0]} changed while the worktree was watched for ${Math.round(quiet / 1000)} seconds; attempt ${attempt.Number} stays Running and the lane stays closed.`);
+    throw new Refusal('StopUnconfirmed', `${found.length ? 'The processes were ended' : 'No process of attempt ' + attempt.Number + ' was found'}, but ${sayable(home, record, changed[0])} changed while the worktree was watched for ${Math.round(quiet / 1000)} seconds; attempt ${attempt.Number} stays Running and the lane stays closed.`);
   }
   // The wait above is long enough for another launcher to settle this attempt and hand the worktree on, so what is
   // written is the record as it is now, under the lock every transfer holds.
@@ -610,9 +842,13 @@ export async function settleRun(home: string, record: RunRecord, deps: SettleDep
     const running = fresh.Attempts.find(a => a.Number === attempt.Number && a.Outcome === 'Running');
     if (running) {
       // Named, never undone: the launcher may have died long ago, and these may be the user's own.
-      const changed = changedSinceStart(home, fresh, running.Number);
-      endAttempt(home, fresh, running, 'Crashed', 'The launcher ended before it recorded how the attempt finished.', refsOf(wt(fresh)), Date.parse(running.StartedAt));
-      if (changed.length) running.Detail += ` Since it started these were added, moved or removed, and none was touched: ${changed.join(', ')}.`;
+      const found = occupied(wt(fresh)) ? ownership(fresh, wt(fresh)) : null;
+      const theirs = found?.Kind === 'Foreign' || found?.Kind === 'Unknown';
+      const changed = theirs ? [] : changedSinceStart(home, fresh, running.Number);
+      endAttempt(home, fresh, running, 'Crashed', 'The launcher ended before it recorded how the attempt finished.', theirs ? {} : refsOf(wt(fresh)), Date.parse(running.StartedAt), run);
+      const keys = keysFor(home, fresh);
+      if (changed.length && keys) running.Detail += ` Since it started these were added, moved or removed, and none was touched: ${changed.join(', ')}.`;
+      redact(running, keys);
       dropLane(home, fresh.Run, running.Number, api);
       saveRun(home, fresh);
     }
@@ -675,8 +911,9 @@ function answered(root: string, args: string[], runner?: Runner) {
   if (r.noStatus) throw gitFailed(root, `git ${args.join(' ')} failed (${r.code}): ${noUserinfo(r.stderr.trim())},`);
   return r;
 }
+/** Whether the run's own checkout at `record.Worktree` has the run's branch out. */
 function worktreeMatches(record: RunRecord, runner?: Runner): boolean {
-  if (record.Worktree === null || !existsSync(join(record.Worktree, '.git'))) return false;
+  if (record.Worktree === null || ownership(record, record.Worktree, runner).Kind !== 'Own') return false;
   const on = answered(record.Worktree, ['symbolic-ref', '-q', 'HEAD'], runner);
   return on.code === 0 && on.stdout.trim() === `refs/heads/${record.Branch}`;
 }
@@ -685,10 +922,64 @@ const realKey = (p: string) => { try { return realpathSync.native(p); } catch { 
 const pathKey = (p: string) => process.platform === 'win32' ? realKey(p).toLowerCase() : realKey(p);
 export const sameRepository = (a: string, b: string) => pathKey(a) === pathKey(b);
 
+/**
+ * What the folder at a run's worktree path is. `Own`: a linked worktree of the run's repository, registered at this
+ * path. `Incomplete`: no checkout git can read, as a killed or broken preparation leaves. `Foreign`: someone else's.
+ * `Unknown`: that could not be established. Only `Own` is used, and only `Own` and `Incomplete` are ever removed.
+ */
+export type Ownership = { Kind: 'Own' } | { Kind: 'Incomplete' | 'Foreign' | 'Unknown'; Why: string };
+export function ownership(record: RunRecord, w: string, runner: Runner = run): Ownership {
+  const foreign = (Why: string): Ownership => ({ Kind: 'Foreign', Why }), incomplete = (Why: string): Ownership => ({ Kind: 'Incomplete', Why });
+  const stat = (path: string) => {
+    try { return lstatSync(path); }
+    catch (error) { const code = (error as NodeJS.ErrnoException).code; if (code === 'ENOENT' || code === 'ENOTDIR') return null; throw error; }
+  };
+  try {
+    const folder = stat(w);
+    if (!folder) return incomplete('it is not there');
+    if (!folder.isDirectory()) return foreign('it is not a folder');
+    const dotGit = stat(join(w, '.git'));
+    if (!dotGit) return stat(join(w, 'HEAD')) && stat(join(w, 'objects')) ? foreign('it is a bare repository') : incomplete('it has no .git');
+    if (!dotGit.isFile()) return foreign('it holds a repository of its own');
+    const target = /^gitdir: (.+)$/.exec(readFileSync(join(w, '.git'), 'utf8').trim())?.[1];
+    if (!target) return incomplete('its .git names nothing');
+    const admin = resolve(w, target);
+    if (!stat(join(admin, 'HEAD'))) {
+      // A pruned entry of another repository that is still there is theirs all the same.
+      for (let up = dirname(admin); up !== dirname(up); up = dirname(up)) {
+        if (!stat(join(up, 'HEAD')) || !stat(join(up, 'objects'))) continue;
+        if (pathKey(up) !== pathKey(commonDirOf(record.Repository, runner))) return foreign('it belongs to another repository');
+        break;
+      }
+      return incomplete('its .git names a git folder that is not there');
+    }
+    const common = pathKey(commonDirOf(record.Repository, runner));
+    if (pathKey(dirname(admin)) !== pathKey(join(common, 'worktrees'))) return foreign('it belongs to another repository');
+    if (!stat(join(admin, 'gitdir'))) return incomplete('the repository has not registered it');
+    const registered = dirname(resolve(admin, readFileSync(join(admin, 'gitdir'), 'utf8').trim()));
+    if (pathKey(registered) !== pathKey(w)) return foreign(`its .git is that of the worktree at ${registered}`);
+    const top = answered(w, ['rev-parse', '--show-toplevel'], runner), shared = answered(w, ['rev-parse', '--git-common-dir'], runner);
+    if (top.code !== 0 || shared.code !== 0) return incomplete('git cannot read it');
+    if (pathKey(top.stdout.trim()) !== pathKey(w) || pathKey(resolve(w, shared.stdout.trim())) !== common) return foreign('git answers there for another repository');
+    return { Kind: 'Own' };
+  } catch (error) {
+    if (error instanceof Refusal) throw error; // a git that failed or did not finish is said as one
+    return { Kind: 'Unknown', Why: `whose it is could not be established (${(error as NodeJS.ErrnoException).code ?? (error as Error).message})` };
+  }
+}
+/** Refuses unless the folder is the run's own worktree on its branch: asked before anything in it is run or written. */
+export function assertOwnWorktree(record: RunRecord, runner?: Runner): void {
+  const w = wt(record), found = ownership(record, w, runner);
+  if (found.Kind !== 'Own') throw new Refusal('NotOwner', `The worktree ${w} is not used: ${found.Why}. Nothing was changed.`);
+  if (!worktreeMatches(record, runner)) throw new Refusal('NotOwner', `The worktree ${w} is not on branch '${record.Branch}'. Nothing was changed.`);
+}
+/** Whether anything at all is at the path, a link that leads nowhere included. */
+const occupied = (path: string) => { try { lstatSync(path); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== 'ENOENT'; } };
+
 /** The path of the checkout that has the branch checked out, if any. */
 function branchOwner(repository: string, branch: string, runner?: Runner): string | null {
   const r = answered(repository, ['worktree', 'list', '--porcelain'], runner);
-  if (r.code !== 0) return null;
+  if (r.code !== 0) throw gitFailed(repository, `git worktree list failed (${r.code}): ${noUserinfo(r.stderr.trim())},`);
   for (const block of r.stdout.split(/\r?\n\r?\n/)) {
     const path = /^worktree (.+)$/m.exec(block)?.[1], ref = /^branch (.+)$/m.exec(block)?.[1];
     if (path && ref?.trim() === `refs/heads/${branch}`) return path.trim();
@@ -696,27 +987,85 @@ function branchOwner(repository: string, branch: string, runner?: Runner): strin
   return null;
 }
 
-/** Makes the worktree for a run that has none or a half-made one. */
-function ensureWorktree(record: RunRecord, runner?: Runner): void {
-  if (worktreeMatches(record, runner)) return;
+const refuseReplace = (w: string, why: string) =>
+  new Refusal('NotOwner', `The worktree ${w} was not replaced: ${why}. Nothing was changed. Keep what you need from it, then --remove <run> --discard throws it away.`);
+const errorCode = (error: unknown) => (error as NodeJS.ErrnoException).code ?? (error as Error).message;
+
+/** Whether a folder git cannot answer for holds only the `.git` file a killed `git worktree add` had begun. */
+function onlyBegunGitFile(repository: string, w: string, entries: string[], runner?: Runner): boolean {
+  if (entries.length !== 1 || entries[0] !== '.git') return false;
+  const file = join(w, '.git');
+  if (!lstatSync(file).isFile()) return false;
+  const text = readFileSync(file, 'utf8').trim();
+  if (!text) return true;
+  const target = /^gitdir: (.+)$/.exec(text)?.[1];
+  if (!target) return false;
+  const own = join(commonDirOf(repository, runner ?? run), 'worktrees');
+  return pathKey(dirname(resolve(w, target))) === pathKey(own) && !existsSync(target);
+}
+
+/** Why the existing folder may not be replaced, or null once it has been removed with nothing lost. */
+function takeAway(record: RunRecord, w: string, say: (text: string) => string, runner?: Runner): string | null {
+  const found = ownership(record, w, runner);
+  if (found.Kind === 'Foreign' || found.Kind === 'Unknown') return found.Why;
+  const entries = readdirSync(w);
+  if (!entries.length) { removePath(w); return null; }
+  const status = statusOf(w, runner, ['--ignored']);
+  if ('noStatus' in status) throw gitFailed(w, `git status failed (${status.code}): ${noUserinfo(status.stderr.trim())},`);
+  if (status.code !== 0) {
+    if (onlyBegunGitFile(record.Repository, w, entries, runner)) { removePath(join(w, '.git'), { Force: true }); removePath(w); return null; }
+    return `git cannot read it (${noUserinfo(status.stderr.trim()).split('\n')[0]}), so what it holds is not known`;
+  }
+  if (status.stdout.trim()) return `it is not on branch '${record.Branch}' and holds changes or ignored files (${say(status.stdout.trim().split('\n')[0].trim())})`;
+  const overlooked = unwatched(w, runner);
+  if (overlooked) return `git was told not to look at ${say(overlooked)}, so it cannot be shown unchanged`;
+  if (pathKey(commonDirOf(w, runner ?? run)) !== pathKey(commonDirOf(record.Repository, runner ?? run))) return 'it belongs to another repository';
+  const holding = answered(w, ['for-each-ref', '--contains', 'HEAD', '--format=%(refname)', 'refs/heads', 'refs/tags', 'refs/remotes'], runner);
+  if (holding.code !== 0 || !holding.stdout.trim()) return 'its HEAD holds commits no branch or tag has';
+  const removed = gitIn(record.Repository, ['worktree', 'remove', w], runner); // without --force, so git checks it too
+  return removed.code === 0 ? null : noUserinfo(removed.stderr.trim());
+}
+
+/** Drops git's entry for a worktree whose folder is gone, and only that one: `prune` would drop every missing checkout's. */
+function forgetWorktree(repository: string, w: string, runner?: Runner): void {
+  const remove = () => gitIn(repository, ['worktree', 'remove', '--force', w], runner, { LC_ALL: 'C' });
+  const first = remove();
+  if (first.code === 0 || /is not a working tree/.test(first.stderr)) return;
+  // The lock `git worktree add` holds while it works, left by one that was killed. Any other lock is the user's.
+  if (/lock reason: initializing\b/.test(first.stderr) && gitIn(repository, ['worktree', 'unlock', w], runner).code === 0 && remove().code === 0) return;
+  throw refuseReplace(w, `git would not drop its entry: ${noUserinfo(first.stderr.trim())}`);
+}
+
+/** Makes the worktree for a run that has none or a half-made one. Content that cannot be shown disposable stays. */
+function ensureWorktree(home: string, record: RunRecord, runner?: Runner): void {
   const w = wt(record);
-  if (existsSync(w)) {
-    // Edits are never thrown away to make a worktree again: a populated one is refused, and so is one whose state cannot be read
-    // when a transfer is carrying the earlier run's edits.
-    const status = statusOf(w, runner);
-    if ('noStatus' in status) throw gitFailed(w, `git status failed (${status.code}): ${noUserinfo(status.stderr.trim())},`);
-    if ((status.code === 0 && status.stdout.trim()) || (status.code !== 0 && record.Takes !== null)) {
-      throw new Refusal('NotOwner', `The worktree ${w} is not on branch '${record.Branch}' and holds ${status.code === 0 ? 'uncommitted changes' : 'a state git cannot read'}; it was not replaced.`);
+  let there = true;
+  try { if (!lstatSync(w).isDirectory()) throw refuseReplace(w, 'it is not a folder'); }
+  catch (error) {
+    if (error instanceof Refusal) throw error;
+    if (errorCode(error) !== 'ENOENT') throw refuseReplace(w, `it cannot be read (${errorCode(error)})`);
+    there = false;
+  }
+  if (there) {
+    try {
+      if (worktreeMatches(record, runner)) {
+        // A first preparation has no edits to keep, so changes there are files git had not finished writing.
+        if (record.State !== 'Preparing' || record.Takes !== null) return;
+        if (isClean(w, runner)) return;
+        throw refuseReplace(w, 'its first preparation did not finish and it does not hold the branch cleanly');
+      }
+      const why = takeAway(record, w, text => sayable(home, record, text), runner);
+      if (why) throw refuseReplace(w, why);
+    } catch (error) {
+      if (error instanceof Refusal) throw error;
+      throw refuseReplace(w, `it cannot be read (${errorCode(error)})`);
     }
   }
-  gitIn(record.Repository, ['worktree', 'remove', '--force', w], runner);
-  removePath(w, { Recursive: true, Force: true });
-  gitIn(record.Repository, ['worktree', 'prune'], runner);
-  const hasBranch = gitIn(record.Repository, ['show-ref', '--verify', '--quiet', `refs/heads/${record.Branch}`], runner).code === 0;
+  forgetWorktree(record.Repository, w, runner);
+  const known = answered(record.Repository, ['show-ref', '--verify', '--quiet', `refs/heads/${record.Branch}`], runner);
+  if (known.code !== 0 && known.code !== 1) throw gitFailed(record.Repository, `git show-ref refs/heads/${record.Branch} failed (${known.code}): ${noUserinfo(known.stderr.trim())},`);
   const prefix = ['-c', `agentkit.prepare=${record.PrepareToken}`, 'worktree', 'add'];
-  const add = hasBranch
-    ? gitIn(record.Repository, [...prefix, w, record.Branch], runner)
-    : gitIn(record.Repository, [...prefix, '-b', record.Branch, w, record.Base], runner);
+  const add = gitIn(record.Repository, known.code === 0 ? [...prefix, w, record.Branch] : [...prefix, '-b', record.Branch, w, record.Base], runner, { LC_ALL: 'C' });
   if (add.code !== 0 && /already (?:used by|checked out at)/.test(add.stderr)) {
     throw new Refusal('NotOwner', `The branch '${record.Branch}' is checked out in another worktree; remove that one (--remove) or finish with it first. ${add.stderr.trim()}`);
   }
@@ -770,7 +1119,7 @@ function finishTransfer(home: string, taker: RunRecord, deps: OpenDeps, api: Pro
     const self = selfIdentity(api);
     fresh.PreparePid = self.Pid; fresh.PrepareStarted = self.Started; fresh.PrepareToken = token('prep');
     saveRun(home, fresh);
-    ensureWorktree(fresh, deps.Runner);
+    ensureWorktree(home, fresh, deps.Runner);
     if (openTaken(home, taker.Run, earlier)) deps.OnStep?.('Open');
   }
 }
@@ -811,7 +1160,11 @@ export function openRun(home: string, repoRoot: string, request: Request, engine
     if (open && (attemptsLeft(open) > 0 || !deps.Again)) {
       if (attemptsLeft(open) === 0) throw new Refusal('AttemptsSpent', `Run ${open.Run} for '${request.Work}' has used its ${open.Trial ? 'one attempt' : 'two attempts'}; --again continues it in its worktree.`);
       // A worktree that --remove took away is made again, on the branch, so the work starts from where the branch is.
-      if (open.Worktree !== null && !existsSync(open.Worktree)) ensureWorktree(open, deps.Runner);
+      if (open.Worktree !== null && !occupied(open.Worktree)) ensureWorktree(home, open, deps.Runner);
+      else if (open.Worktree !== null) {
+        const found = ownership(open, open.Worktree, deps.Runner);
+        if (found.Kind !== 'Own') throw new Refusal('NotOwner', `The worktree ${open.Worktree} of run ${open.Run} is not used: ${found.Why}. Nothing was changed.`);
+      }
       return { State: 'Open', Run: open };
     }
     if (!open && pending[0]) return { State: 'Undelivered', Run: pending[0] };
@@ -826,8 +1179,9 @@ export function openRun(home: string, repoRoot: string, request: Request, engine
     if (deps.Again && earlier && !stuck) {
       // Write 1: the new run, naming the path and holding Takes.
       const w = earlier.Worktree;
-      if (w !== null && existsSync(w) && !worktreeMatches(earlier, deps.Runner)) {
-        throw new Refusal('NotOwner', `The worktree ${w} is not on branch '${earlier.Branch}'; it was not taken over.`);
+      if (w !== null && occupied(w) && !worktreeMatches(earlier, deps.Runner)) {
+        const found = ownership(earlier, w, deps.Runner);
+        throw new Refusal('NotOwner', `The worktree ${w} ${found.Kind === 'Own' ? `is not on branch '${earlier.Branch}'` : `is not this run's: ${found.Why}`}; it was not taken over.`);
       }
       if (request.Branch !== earlier.Branch) {
         throw new Refusal('OpenRunMismatch', `Run ${earlier.Run} is on branch '${earlier.Branch}' and --again continues it there; this request names '${request.Branch}'.`);
@@ -856,7 +1210,7 @@ export function openRun(home: string, repoRoot: string, request: Request, engine
     record.PreparePid = self.Pid; record.PrepareStarted = self.Started; record.PrepareToken = token('prep');
     saveRun(home, record);
     writeFileSync(join(folder, 'task.md'), request.Task);
-    ensureWorktree(record, deps.Runner);
+    ensureWorktree(home, record, deps.Runner);
     record.State = 'Open';
     saveRun(home, record);
     return { State: 'Prepared', Run: record };
@@ -891,15 +1245,65 @@ export function underPrepareLock<T>(home: string, id: string, api: ProcessApi, a
   try { return act(runOf(home, id)); } finally { release(); }
 }
 
-/** The reviewer read the diff the latest attempt ended on. */
+/** What the worktree holds now, identified as attempt `latest` would have left it, with the head and branch it is on. */
+function liveState(record: RunRecord, latest: Attempt): { Snapshot: string; Head: string } {
+  const w = wt(record);
+  if (!existsSync(w)) throw new Refusal('ReviewStale', `The worktree ${w} is gone.`);
+  const owned = ownership(record, w);
+  if (owned.Kind === 'Foreign') throw new Refusal('NotOwner', `The worktree ${w} is not used: ${owned.Why}. Nothing was changed.`);
+  if (owned.Kind === 'Unknown') throw gitFailed(w, `The worktree was not read, because ${owned.Why},`);
+  const stray = notItsOwn(w);
+  if (stray) throw gitFailed(w, `The worktree was not read, because ${stray},`);
+  if (owned.Kind !== 'Own') throw new Refusal('NotOwner', `The worktree ${w} is not used: ${owned.Why}. Nothing was changed.`);
+  const on = gitIn(w, ['symbolic-ref', '-q', 'HEAD']);
+  if (on.code !== 0 || on.stdout.trim() !== `refs/heads/${record.Branch}`) throw new Refusal('ReviewStale', `The worktree ${w} is not on branch '${record.Branch}'.`);
+  const Head = headOf(w);
+  if (!Head) throw gitFailed(w, 'git rev-parse HEAD failed');
+  return { Snapshot: snapshotHash(latest.Number, latest.StartHead, snapshotFiles(w)), Head };
+}
+
+/** Whether the head is past the reviewed one only by committing exactly what was reviewed, leaving nothing over. */
+function committedExactly(record: RunRecord, latest: Attempt): boolean {
+  const w = wt(record);
+  if (!record.ReviewedTree) return false;
+  if (gitIn(w, ['merge-base', '--is-ancestor', latest.StartHead, 'HEAD']).code !== 0) return false;
+  const tree = gitIn(w, ['rev-parse', 'HEAD^{tree}']);
+  return tree.code === 0 && tree.stdout.trim() === record.ReviewedTree && isClean(w);
+}
+
+/** Why the recorded review no longer covers what is in the worktree, or null while it does. */
+function reviewProblem(record: RunRecord): { Code: 'ReviewMissing' | 'ReviewStale'; Why: string; Quotes?: boolean } | null {
+  const latest = latestAttempt(record);
+  if (!latest || !record.ReviewedSnapshot || record.ReviewedAttempt !== latest.Number) {
+    return { Code: 'ReviewMissing', Why: `Run ${record.Run} has no review of what attempt ${latest?.Number ?? 0} left; read its diff and record it with --reviewed first.` };
+  }
+  try {
+    const now = liveState(record, latest);
+    if (now.Head === record.ReviewedHead && now.Snapshot === record.ReviewedSnapshot) return null;
+    if (record.State === 'Accepted' && now.Head !== record.ReviewedHead && committedExactly(record, latest)) return null;
+    return { Code: 'ReviewStale', Why: `The worktree of run ${record.Run} changed since it was reviewed; read the diff again and record the CurrentSnapshot --show gives with --reviewed.` };
+  } catch (error) {
+    if (!(error instanceof Refusal)) throw error;
+    return { Code: 'ReviewStale', Why: error.message, Quotes: true };
+  }
+}
+
+/** The reviewer read the diff of what the worktree holds now, after the latest attempt. */
 export function reviewRun(home: string, id: string, reviewer: string, snapshot: string, now: () => Date = () => new Date(), api: ProcessApi = systemProcesses): RunRecord {
   return underPrepareLock(home, id, api, record => {
     if (record.State !== 'Open') throw new Refusal('NotOpen', `Run ${id} is ${record.State}, not Open; there is nothing to review.`);
     noRunning(record);
     const latest = latestAttempt(record);
-    if (!latest || latest.EndSnapshot === null) throw new Refusal('ReviewStale', `Run ${id} has no finished attempt to review.`);
-    if (snapshot !== latest.EndSnapshot) throw new Refusal('ReviewStale', `Snapshot ${snapshot} is not where attempt ${latest.Number} ended (${latest.EndSnapshot}); read the diff of the latest attempt.`);
+    if (!latest) throw new Refusal('ReviewStale', `Run ${id} has no finished attempt to review.`);
+    const live = quotingSafely(home, record, () => liveState(record, latest));
+    if (live.Head !== latest.StartHead) throw new Refusal('ReviewStale', `The head of ${wt(record)} is no longer ${latest.StartHead}, where attempt ${latest.Number} started, so its diff is not the whole change; put the commits back as changes (git reset --soft) and review again.`);
+    if (snapshot !== live.Snapshot) throw new Refusal('ReviewStale', `Snapshot ${snapshot} is not what the worktree holds now (${live.Snapshot}); read the diff as it is now and record that.`);
+    let why = '';
+    const tree = treeOf(wt(record), run, said => { why = said; });
+    if (!tree) throw new Refusal('ReviewStale', `The tree of ${wt(record)} could not be written, so the review was not recorded: ${sayable(home, record, why)}`);
+    if (quotingSafely(home, record, () => liveState(record, latest)).Snapshot !== snapshot) throw new Refusal('ReviewStale', `The worktree of run ${id} could not be read as one unchanged state while the review was recorded; try again.`);
     record.DiffReviewedAt = now().toISOString(); record.ReviewedSnapshot = snapshot;
+    record.ReviewedAttempt = latest.Number; record.ReviewedHead = live.Head; record.ReviewedTree = tree;
     record.Review = null;
     saveRun(home, record);
     void reviewer;
@@ -922,55 +1326,216 @@ export function closeRun(home: string, id: string, result: 'accepted' | 'rejecte
     noRunning(record);
     const latest = latestAttempt(record);
     if (result === 'accepted') {
-      if (!latest || latest.EndSnapshot === null || record.ReviewedSnapshot !== latest.EndSnapshot) {
-        throw new Refusal('ReviewMissing', `Run ${id} has no review of the snapshot attempt ${latest?.Number ?? 0} ended on; read its diff and record it with --reviewed first.`);
-      }
+      const problem = reviewProblem(record);
+      if (problem) throw new Refusal(problem.Code, problem.Quotes ? sayable(home, record, problem.Why) : problem.Why);
     }
     record.State = result === 'accepted' ? 'Accepted' : 'Rejected';
     record.Delivery = result === 'accepted' && !record.Trial ? 'Pending' : 'None';
-    record.Review = { Result: result, Reviewer: reviewer, Findings: findings, ClosedAt: now().toISOString() };
+    record.Review = { Result: result, Reviewer: reviewer, Findings: redactNote(home, record, findings), ClosedAt: now().toISOString() }; // findings quote what the engine wrote
     saveRun(home, record);
     return { Run: record, EngineLine: engineLineOf(home, record) };
   });
 }
 
-/** Records the commit and the pull request an accepted run has, each as soon as it exists. */
-export function recordDelivery(home: string, id: string, commit: string | null, pullRequest: string | null, api: ProcessApi = systemProcesses): RunRecord {
+type Checked = { Ok: true } | { Ok: false; Why: string; Attestable: boolean };
+const agrees: Checked = { Ok: true };
+const unknown = (Why: string): Checked => ({ Ok: false, Why, Attestable: true });
+const contradicted = (Why: string): Checked => ({ Ok: false, Why, Attestable: false });
+
+/** git's yes or no (exit 0 or 1) in the run's repository; anything else is refused. */
+function asks(record: RunRecord, args: string[], runner: Runner): boolean {
+  const r = gitIn(record.Repository, args, runner);
+  if (r.code === 0) return true;
+  if (r.code === 1) return false;
+  throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${r.code}): ${noUserinfo(r.stderr.trim())}`);
+}
+
+/**
+ * Whether a recorded commit can no longer be shown to be the run's delivery: its branch is gone, it is no longer
+ * here, or a rebase or an amend took it off the branch. Only then may another commit be recorded in its place.
+ */
+function noLongerShown(record: RunRecord, commit: string, runner: Runner): boolean {
+  const branch = `refs/heads/${record.Branch}`;
+  if (!asks(record, ['rev-parse', '--verify', '--quiet', `${commit}^{commit}`], runner)) return true;
+  if (!asks(record, ['show-ref', '--verify', '--quiet', branch], runner)) {
+    // With the branch gone, a commit a branch or tag still holds (merged, say) is still shown.
+    const holding = gitIn(record.Repository, ['for-each-ref', '--contains', commit, '--format=%(refname)', 'refs/heads', 'refs/tags', 'refs/remotes'], runner);
+    if (holding.code !== 0) throw new Refusal('GitFailed', `git for-each-ref --contains ${commit} failed (${holding.code}): ${noUserinfo(holding.stderr.trim())}`);
+    return !holding.stdout.trim();
+  }
+  return !asks(record, ['merge-base', '--is-ancestor', commit, branch], runner);
+}
+
+/** Whether `commit` is the reviewed delivery: on the run's branch, after the attempt's start, with the reviewed tree. */
+function checkCommit(record: RunRecord, commit: string, runner: Runner): Checked {
+  const latest = latestAttempt(record);
+  if (!latest) return unknown('the run has no attempt to compare it with');
+  const branch = `refs/heads/${record.Branch}`;
+  const there = asks(record, ['show-ref', '--verify', '--quiet', branch], runner);
+  if (there && !asks(record, ['merge-base', '--is-ancestor', commit, branch], runner)) return contradicted(`it is not on branch '${record.Branch}'`);
+  // A commit the attempt started on, or one before it, is no delivery of it, branch or no branch.
+  if (asks(record, ['merge-base', '--is-ancestor', commit, latest.StartHead], runner)) return contradicted(`it does not follow ${latest.StartHead}, where the reviewed attempt started`);
+  if (!asks(record, ['merge-base', '--is-ancestor', latest.StartHead, commit], runner)) {
+    return (there ? contradicted : unknown)(`it does not follow ${latest.StartHead}, where the reviewed attempt started`);
+  }
+  if (!there) return unknown(`branch '${record.Branch}' is gone`);
+  const expected = record.ReviewedTree ?? latest.EndTree;
+  if (!expected) return unknown('no tree of the reviewed content was recorded');
+  const tree = gitIn(record.Repository, ['rev-parse', `${commit}^{tree}`], runner);
+  if (tree.code !== 0) throw new Refusal('GitFailed', `git rev-parse ${commit}^{tree} failed (${tree.code}): ${noUserinfo(tree.stderr.trim())}`);
+  return tree.stdout.trim() === expected ? agrees : unknown(`its tree is not the reviewed one (${expected})`);
+}
+
+// ---- Which repository a pull request is in ------------------------------------------------------
+/** `host/owner/name` of a hosted repository's URL, in lower case; null for a path or a URL that names none. */
+export function repositoryOf(url: string): string | null {
+  const found = /^(?:https?|ssh|git):\/\/(?:[^\/]*@)?([^\/:]+)(?::\d+)?\/([^\/]+)\/([^\/]+?)(?:\.git)?\/?$/i.exec(url)
+    ?? /^(?:[^\/\\@:]+@)?([^\/\\:]{2,}):([^\/]+)\/([^\/]+?)(?:\.git)?\/?$/.exec(url);
+  return found ? `${found[1]}/${found[2]}/${found[3]}`.toLowerCase() : null;
+}
+/**
+ * Where this run's pull request can be. `Head` is the repository its branch is pushed to. `Bases` are the ones it may
+ * target: the `upstream` remote's (a fork delivering into it), `origin`'s, and the pushed one itself. Only the
+ * repository's own remotes say so: not GH_REPO, not gh's configuration.
+ */
+function intended(record: RunRecord, runner: Runner): { Heads: string[]; Bases: string[] } {
+  const said = (args: string[]) => {
+    const r = gitIn(record.Repository, args, runner);
+    if (r.noStatus) throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${r.code}): ${noUserinfo(r.stderr.trim())}`);
+    return r.code === 0 ? r.stdout.trim().split(/\r?\n/)[0] : '';
+  };
+  const configured = (name: string) => said(['config', '--get', name]);
+  const url = (remote: string, ...more: string[]) => repositoryOf(said(['remote', 'get-url', ...more, remote]));
+  // branch.<b>.remote may only be what the branch was started from (`upstream/main`), so unless a push remote is
+  // configured, both it and origin are places the branch can have gone.
+  const chosen = configured(`branch.${record.Branch}.pushRemote`) || configured('remote.pushDefault');
+  const tracked = configured(`branch.${record.Branch}.remote`);
+  const pushes = chosen ? [chosen] : ['origin', ...(tracked && tracked !== '.' ? [tracked] : [])];
+  const some = (repos: (string | null)[]) => [...new Set(repos.filter((repo): repo is string => !!repo))];
+  const Heads = some(pushes.map(remote => url(remote, '--push')));
+  return { Heads, Bases: some([url('upstream'), url('origin'), ...pushes.map(remote => url(remote)), ...Heads]) };
+}
+interface PullView { number?: number; url?: string; headRefName?: string; headRefOid?: string; headRepository?: { name?: string } | null; headRepositoryOwner?: { login?: string } | null }
+const PULL_FIELDS = 'number,url,headRefName,headRefOid,headRepository,headRepositoryOwner';
+/** The repositories a gh answer names: the one the pull request is in, and the one its head branch is in. */
+function placed(pr: PullView): { Base: string | null; Head: string | null } {
+  const Base = pr.url ? repositoryOf(pr.url.replace(/\/pull\/\d+\/?$/, '')) : null;
+  const owner = pr.headRepositoryOwner?.login, name = pr.headRepository?.name;
+  return { Base, Head: Base && owner && name ? `${Base.split('/')[0]}/${owner}/${name}`.toLowerCase() : null };
+}
+
+/** Whether the pull request is the run's branch in the intended repository and holds the delivery commit. */
+function checkPullRequest(record: RunRecord, number: string, commit: string | null, runner: Runner): Checked {
+  const at = intended(record, runner);
+  if (!at.Heads.length) return unknown('no remote of the repository names where the branch is pushed, so which repository the pull request is in is not known');
+  let worst: Checked | null = null;
+  for (const base of at.Bases) {
+    const checked = checkPullRequestIn(record, base, at.Heads, number, commit, runner);
+    if (checked.Ok) return checked;
+    if (!worst || (worst.Ok === false && worst.Attestable && !checked.Attestable)) worst = checked;
+  }
+  return worst!;
+}
+function checkPullRequestIn(record: RunRecord, base: string, heads: string[], number: string, commit: string | null, runner: Runner): Checked {
+  const asked = createGh(runner).json<PullView>(['pr', 'view', number, '--repo', base, '--json', PULL_FIELDS], { Cwd: record.Repository, TimeoutMs: 120_000 });
+  const pr = asked.Ok ? asked.Data : null;
+  if (!pr || typeof pr.headRefName !== 'string' || typeof pr.headRefOid !== 'string') return unknown(`gh could not show it (${noUserinfo(asked.Detail) || 'its output is not a pull request'})`);
+  const found = placed(pr);
+  if (!found.Base) return unknown('gh did not say which repository it is in');
+  if (found.Base !== base) return contradicted(`it is in ${found.Base}, not ${base}; if the repository was renamed, set the remote's URL to its new name`);
+  if (!found.Head) return unknown('gh did not say which repository its branch is in');
+  if (!heads.includes(found.Head)) return contradicted(`its branch is in ${found.Head}, not ${heads.join(' or ')}, where this run's branch is pushed`);
+  if (pr.headRefName !== record.Branch) return contradicted(`its branch is '${pr.headRefName}', not '${record.Branch}'`);
+  if (!commit) return unknown('no delivery commit is recorded to compare its head with');
+  if (pr.headRefOid === commit) return agrees;
+  if (gitIn(record.Repository, ['rev-parse', '--verify', '--quiet', `${pr.headRefOid}^{commit}`], runner).code !== 0 && !fetchObjects(record, pr.headRefOid, runner).Ok) {
+    return unknown(`its head ${pr.headRefOid} is not here and could not be fetched`);
+  }
+  return asks(record, ['merge-base', '--is-ancestor', commit, pr.headRefOid], runner) ? agrees : contradicted(`its head ${pr.headRefOid} does not hold ${commit}`);
+}
+
+/**
+ * Records the commit and the pull request an accepted run has, each as soon as it exists. Each is checked against git
+ * or gh; one that cannot be checked is recorded only with the operator's reason, and marked Attested. What a check
+ * shows to be wrong is refused whatever the reason, and a verified value is never replaced.
+ */
+export function recordDelivery(home: string, id: string, commit: string | null, pullRequest: string | null, api: ProcessApi = systemProcesses, attest: string | null = null, runner: Runner = run): RunRecord {
   return underPrepareLock(home, id, api, record => {
     if (record.State !== 'Accepted' || record.Trial) throw new Refusal('NotOpen', `Run ${id} is ${record.Trial ? 'a trial' : record.State}; only an accepted run is delivered.`);
+    const evidence = { ...record.DeliveryEvidence };
+    const take = (field: 'Commit' | 'PullRequest', value: string, check: () => Checked) => {
+      const same = record[field] === value;
+      if (same && evidence[field]?.Kind === 'Verified') return;
+      const rewritten = field === 'Commit' && !same && record.Commit !== null && noLongerShown(record, record.Commit, runner);
+      if (!same && record[field] !== null && evidence[field]?.Kind === 'Verified' && !rewritten) {
+        throw new Refusal('DeliveryConflict', `Run ${id} already records the verified ${field} ${record[field]}; ${value} does not replace it.`);
+      }
+      const checked = check();
+      if (checked.Ok) evidence[field] = { Kind: 'Verified' };
+      else if (!checked.Attestable) throw new Refusal('DeliveryMismatch', `${field} ${value} is not this run's delivery: ${checked.Why}.`);
+      else if (attest) evidence[field] = { Kind: 'Attested', Reason: redactNote(home, record, attest) };
+      else if (same) return; // already recorded, on a reason or by an earlier version
+      else throw new Refusal('DeliveryUnverified', `${field} ${value} could not be shown to be this run's delivery: ${checked.Why}. If you know it is, record it again with --attest "<how you know>".`);
+      if (field === 'Commit' && !same && record.Commit !== null) {
+        (record.ReplacedDeliveries ??= []).push({ Commit: record.Commit, CommitEvidence: record.DeliveryEvidence?.Commit ?? null, PullRequest: record.PullRequest, PullRequestEvidence: record.DeliveryEvidence?.PullRequest ?? null });
+        evidence.Commit = { ...evidence.Commit!, Replaced: record.Commit };
+      }
+      // A pull request was checked against the commit recorded then, so another commit needs it recorded again.
+      if (field === 'Commit' && !same && record.Commit !== null) { record.PullRequest = null; delete evidence.PullRequest; }
+      record[field] = value;
+    };
     if (commit !== null) {
-      const r = gitIn(record.Repository, ['rev-parse', '--verify', '--quiet', `${commit}^{commit}`]);
+      const r = gitIn(record.Repository, ['rev-parse', '--verify', '--quiet', `${commit}^{commit}`], runner);
       if (r.code !== 0) throw new Refusal('NotOpen', `'${commit}' is not a commit in ${record.Repository}.`);
-      record.Commit = r.stdout.trim();
+      const full = r.stdout.trim();
+      take('Commit', full, () => checkCommit(record, full, runner));
     }
     if (pullRequest !== null) {
       if (!/^[1-9][0-9]*$/.test(pullRequest)) throw new Refusal('NotOpen', `'${pullRequest}' is not a pull request number.`);
-      record.PullRequest = pullRequest;
+      take('PullRequest', pullRequest, () => checkPullRequest(record, pullRequest, record.Commit, runner));
     }
+    record.DeliveryEvidence = evidence;
     record.Delivery = record.Commit && record.PullRequest ? 'Delivered' : 'Pending';
     saveRun(home, record);
     return record;
   });
 }
 
-/** Whether the session may run what is in the worktree: nothing was written yet, or the reviewer read exactly this diff. */
+/** Whether the session may run what is in the worktree: nothing was written yet, or the reviewer read exactly what is there. */
 export function sessionMayRun(home: string, record: RunRecord): boolean {
   if (record.State === 'Preparing' || record.State === 'Superseded') return false;
   const latest = latestAttempt(record);
   if (!latest) {
     const before = record.Previous ? readRun(home, record.Previous) : null;
-    return before ? sessionMayRun(home, { ...before, State: 'Open' }) : true;
+    if (before) return sessionMayRun(home, { ...before, State: 'Open', Worktree: record.Worktree, Branch: record.Branch });
+    try { return record.Worktree !== null && worktreeMatches(record); }
+    catch (error) { if (error instanceof Refusal) return false; throw error; }
   }
-  return latest.Outcome !== 'Running' && latest.EndSnapshot !== null && record.ReviewedSnapshot === latest.EndSnapshot;
+  return latest.Outcome !== 'Running' && reviewProblem(record) === null;
+}
+
+/** The snapshot to name in --reviewed for what the worktree holds now; null when there is none to give. */
+export function currentSnapshot(record: RunRecord): string | null {
+  const latest = latestAttempt(record);
+  if (!latest || latest.Outcome === 'Running' || record.Worktree === null) return null;
+  try { return liveState(record, latest).Snapshot; }
+  catch (error) { if (error instanceof Refusal) return null; throw error; }
 }
 
 // Git quotes a remote's URL in its errors, and a token can be the URL's user name.
 const noUserinfo = (text: string) => text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s]*@/gi, '$1');
 
+/** Fetches a commit's objects only: no branch, tracking ref, tag or FETCH_HEAD is written. */
+function fetchObjects(record: RunRecord, id: string, runner: Runner): { Ok: boolean; Args: string[]; Code: number; Said: string } {
+  const Args = ['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', 'origin', id];
+  const fetched = runner('git', ['-C', record.Repository, ...Args], { timeout: 120_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+  return { Ok: fetched.code === 0, Args, Code: fetched.code, Said: noUserinfo(fetched.stderr.trim()) };
+}
+
 /** What the branch and the repository's pull requests already hold for an accepted run. A git or gh
  *  call that fails is refused, since "nothing delivered" would have the session commit or open a pull
  *  request again; git's exit 1 is it answering no. */
-export function deliveredSoFar(record: RunRecord, runner: Runner = run): { Commit: string | null; PullRequest: string | null } {
+export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: string = latestAttempt(record)?.Detail ?? ''): { Commit: string | null; PullRequest: string | null } {
   const latest = latestAttempt(record);
   // A git that never started also exits 1, with the reason on stderr.
   const ask = (args: string[], saysNo = (r: { code: number; stderr: string }) => r.code === 1 && !r.stderr.trim()) => {
@@ -984,40 +1549,56 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run): { Commi
     // A branch deleted after delivery holds nothing, and rev-list would fail on it. Not rev-parse,
     // which answers a locked or unreadable ref as it answers a missing one; show-ref exits 2 only
     // for a missing one.
+    const reviewed = record.ReviewedTree ?? latest.EndTree;
     if (ask(['show-ref', '--exists', branch], r => r.code === 2).code === 0) {
       const ids = ask(['rev-list', '--reverse', branch, `^${latest.StartHead}`]).stdout.split('\n').map(l => l.trim()).filter(Boolean);
       // With no tree to compare, a commit on the branch cannot be told apart from the delivery.
-      if (ids.length && !latest.EndTree) {
-        throw new Refusal('GitFailed', `Attempt ${latest.Number} of run ${record.Run} recorded no tree, since git failed when it ended, so none of the ${ids.length} commit(s) on ${record.Branch} since it started can be told apart as its delivery; find the commit and record it with --delivered ${record.Run} --commit <sha>; if none of them is the delivery, commit the reviewed edits and record that commit.${latest.Detail ? ` That attempt's detail: ${latest.Detail}` : ''}`);
+      if (ids.length && !reviewed) {
+        throw new Refusal('GitFailed', `Attempt ${latest.Number} of run ${record.Run} recorded no tree, since git failed when it ended, so none of the ${ids.length} commit(s) on ${record.Branch} since it started can be told apart as its delivery; find the commit and record it with --delivered ${record.Run} --commit <sha> --attest "<how you know>"; if none of them is the delivery, commit the reviewed edits and record that commit.${detail ? ` That attempt's detail: ${detail}` : ''}`);
       }
       for (const id of ids) {
-        if (ask(['rev-parse', `${id}^{tree}`]).stdout.trim() === latest.EndTree) { commit = id; break; }
+        if (ask(['rev-parse', `${id}^{tree}`]).stdout.trim() === reviewed) { commit = id; break; }
       }
     }
   }
   let pullRequest = record.PullRequest;
   if (!pullRequest && commit) {
-    const listed = createGh(runner).json<{ number: number; headRefOid: string }[]>(['pr', 'list', '--head', record.Branch, '--state', 'all', '--json', 'number,headRefOid', '--limit', '100'], { Cwd: record.Repository, TimeoutMs: 120_000 });
-    const prs = listed.Ok && Array.isArray(listed.Data) && listed.Data.every(pr => Number.isInteger(pr?.number) && typeof pr.headRefOid === 'string') ? listed.Data : null;
+    const at = intended(record, runner);
+    let prs: { number: number; headRefOid: string; Unplaced?: boolean }[] | null = at.Heads.length ? [] : null, said = 'no remote of the repository names where the branch is pushed.';
+    for (const base of at.Heads.length ? at.Bases : []) {
+      const listed = createGh(runner).json<PullView[]>(['pr', 'list', '--repo', base, '--head', record.Branch, '--state', 'all', '--json', PULL_FIELDS, '--limit', '100'], { Cwd: record.Repository, TimeoutMs: 120_000 });
+      if (!listed.Ok || !Array.isArray(listed.Data) || !listed.Data.every(pr => Number.isInteger(pr?.number) && typeof pr.headRefOid === 'string')) {
+        prs = null; said = noUserinfo(listed.Detail) || 'its output is not a list of pull requests.';
+        break;
+      }
+      // A branch of the same name in anyone else's fork is not this run's.
+      // One gh does not place is kept, so that it is never read as "no pull request".
+      for (const pr of listed.Data) {
+        const found = placed(pr);
+        if ((found.Base && found.Base !== base) || (found.Head && !at.Heads.includes(found.Head))) continue;
+        prs!.push({ number: pr.number!, headRefOid: pr.headRefOid!, Unplaced: !found.Base || !found.Head });
+      }
+    }
     // With no remote, and no GH_REPO naming one for gh, there is no pull request to find.
     if (!prs && (process.env.GH_REPO || ask(['remote']).stdout.trim())) {
-      throw new Refusal('GhFailed', 'gh pr list gave no list, so whether commit ' + commit + ' already has a pull request is not known: ' + (noUserinfo(listed.Detail) || 'its output is not a list of pull requests.') + ' Run --show again once gh works; a pull request you know is this delivery\'s is recorded with --delivered ' + record.Run + ' --pull-request <n>, and where none can be opened, record the commit with --commit ' + commit + ' and stop there: --show keeps refusing, and nothing more is needed.');
+      throw new Refusal('GhFailed', 'gh pr list gave no list, so whether commit ' + commit + ' already has a pull request is not known: ' + said + ' Run --show again once gh works; a pull request you know is this delivery\'s is recorded with --delivered ' + record.Run + ' --pull-request <n> --attest "<how you know>", and where none can be opened, record the commit with --commit ' + commit + ' and stop there: --show keeps refusing, and nothing more is needed.');
     }
     for (const pr of (prs ?? []).sort((a, b) => a.number - b.number)) {
       if (pr.headRefOid !== commit && ask(['rev-parse', '--verify', '--quiet', `${pr.headRefOid}^{commit}`]).code !== 0) {
-        // Pushed to from elsewhere, so not held here: fetch the objects only, since only they can
-        // answer. No branch, tracking ref, tag or FETCH_HEAD is written.
-        const args = ['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', 'origin', pr.headRefOid];
-        const fetched = runner('git', ['-C', record.Repository, ...args], { timeout: 120_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
-        if (fetched.code !== 0) throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${fetched.code}), so pull request ${pr.number} cannot be compared with ${commit}: ${noUserinfo(fetched.stderr.trim())}. If that pull request is this delivery's, record it with --delivered ${record.Run} --pull-request ${pr.number}; if not, make git ${args.join(' ')} work and run --show again.`);
+        // Pushed to from elsewhere, so not held here: fetch the objects only, since only they can answer.
+        const got = fetchObjects(record, pr.headRefOid, runner);
+        if (!got.Ok) throw new Refusal('GitFailed', `git ${got.Args.join(' ')} failed (${got.Code}), so pull request ${pr.number} cannot be compared with ${commit}: ${got.Said}. If that pull request is this delivery's, record it with --delivered ${record.Run} --pull-request ${pr.number} --attest "<how you know>"; if not, make git ${got.Args.join(' ')} work and run --show again.`);
       }
-      if (pr.headRefOid === commit || ask(['merge-base', '--is-ancestor', commit, pr.headRefOid]).code === 0) { pullRequest = String(pr.number); break; }
+      if (pr.headRefOid === commit || ask(['merge-base', '--is-ancestor', commit, pr.headRefOid]).code === 0) {
+        if (pr.Unplaced) throw new Refusal('GhFailed', `gh did not say which repository pull request ${pr.number} and its branch are in, so whether it is this delivery's is not known. If it is, record it with --delivered ${record.Run} --pull-request ${pr.number} --attest "<how you know>".`);
+        pullRequest = String(pr.number); break;
+      }
     }
   }
   return { Commit: commit, PullRequest: pullRequest };
 }
 
-export interface Shown { State: string; Record: RunRecord; SessionMayRun: boolean; Commit: string | null; PullRequest: string | null }
+export interface Shown { State: string; Record: RunRecord; SessionMayRun: boolean; CurrentSnapshot: string | null; Commit: string | null; PullRequest: string | null }
 /** The engine record. A transfer another process is making is reported as Preparing and nothing is written. */
 export function showRun(home: string, id: string, deps: OpenDeps = {}): Shown {
   const api = deps.Api ?? systemProcesses;
@@ -1026,14 +1607,14 @@ export function showRun(home: string, id: string, deps: OpenDeps = {}): Shown {
     let release: (() => void) | null = null;
     try { release = takePrepareLock(home, record.Work, api); }
     catch (error) {
-      if (error instanceof Refusal && error.Code === 'PrepareBusy') return { State: 'Preparing', Record: record, SessionMayRun: false, Commit: null, PullRequest: null };
+      if (error instanceof Refusal && error.Code === 'PrepareBusy') return { State: 'Preparing', Record: record, SessionMayRun: false, CurrentSnapshot: null, Commit: null, PullRequest: null };
       throw error;
     }
     try { const taker = takerOf(home, runOf(home, id)); if (taker) finishTransfer(home, taker, deps, api); } finally { release(); }
     record = runOf(home, id);
   }
-  const found = record.State === 'Accepted' && !record.Trial ? deliveredSoFar(record, deps.Runner) : { Commit: record.Commit, PullRequest: record.PullRequest };
-  return { State: record.State, Record: record, SessionMayRun: sessionMayRun(home, record), Commit: found.Commit, PullRequest: found.PullRequest };
+  const found = record.State === 'Accepted' && !record.Trial ? deliveredSoFar(record, deps.Runner, latestAttempt(presented(home, record))?.Detail ?? '') : { Commit: record.Commit, PullRequest: record.PullRequest };
+  return { State: record.State, Record: record, SessionMayRun: sessionMayRun(home, record), CurrentSnapshot: currentSnapshot(record), Commit: found.Commit, PullRequest: found.PullRequest };
 }
 
 /** Takes the worktree away through the run that owns it. The record and the logs stay. */
@@ -1043,24 +1624,39 @@ export function removeRun(home: string, id: string, discard: boolean, deps: Open
   const release = takePrepareLock(home, first.Work, api);
   try {
     const taker = takerOf(home, runOf(home, id));
-    if (taker) finishTransfer(home, taker, deps, api);
+    // A handover that stopped on a worktree it would not replace is what --discard on the new run is for.
+    if (taker) {
+      try { finishTransfer(home, taker, deps, api); }
+      catch (error) { if (!(discard && taker.Run === id && error instanceof Refusal && readRun(home, taker.Takes as string)?.State === 'Superseded')) throw error; }
+    }
     const record = runOf(home, id);
     if (record.State === 'Superseded' || record.Worktree === null || listRuns(home).some(r => r.Run !== id && r.State === 'Preparing' && r.Takes === id)) {
       throw new Refusal('NotOwner', `Run ${id} does not own its worktree${record.Previous ? '' : ''}; remove it through the run that does.`);
     }
     noRunning(record);
     const w = record.Worktree;
-    if (existsSync(w)) {
-      const status = statusOf(w);
+    if (occupied(w)) {
+      // Never removed, --discard or not: a repository that is not this run's.
+      const found = ownership(record, w, deps.Runner);
+      if (found.Kind === 'Foreign' || found.Kind === 'Unknown') throw new Refusal('NotOwner', `The worktree ${w} was not removed: ${found.Why}. Nothing was changed; move it away yourself if it should not be there.`);
+      if (found.Kind === 'Incomplete' && !discard) throw new Refusal('WorktreeDirty', `git could not read the worktree ${w} (${found.Why}), so it cannot be shown clean; --discard throws it away.`);
+      let status: ReturnType<typeof statusOf>;
+      try { status = statusOf(w); } catch (error) { if (error instanceof Refusal) throw error; status = { code: 128, stdout: '', stderr: errorCode(error), found: true }; }
       if (status.code !== 0 && !discard) {
         throw new Refusal('WorktreeDirty', `git could not read the worktree ${w} (${(status.stderr.trim() || status.stdout.trim()).split('\n')[0]}), so it cannot be shown clean; --discard throws it away.`);
       }
       if (status.code === 0 && status.stdout.trim() && !discard) {
-        throw new Refusal('WorktreeDirty', `The worktree ${w} has uncommitted changes (${status.stdout.trim().split('\n')[0].trim()}); --discard throws them away.`);
+        throw new Refusal('WorktreeDirty', `The worktree ${w} has uncommitted changes (${sayable(home, record, status.stdout.trim().split('\n')[0].trim())}); --discard throws them away.`);
       }
-      gitIn(record.Repository, ['worktree', 'remove', '--force', w], deps.Runner);
+      const overlooked = status.code === 0 && !discard ? unwatched(w) : null;
+      if (overlooked) throw new Refusal('WorktreeDirty', `git was told not to look at ${sayable(home, record, overlooked)} in ${w}, so it cannot be shown clean; --discard throws it away.`);
+      const gone = gitIn(record.Repository, ['worktree', 'remove', '--force', w], deps.Runner, { LC_ALL: 'C' });
+      if (gone.code !== 0 && !discard && /locked working tree/.test(gone.stderr)) throw new Refusal('WorktreeDirty', `The worktree ${w} is locked, so it was not removed: ${noUserinfo(gone.stderr.trim())}`);
       removePath(w, { Recursive: true, Force: true });
-      gitIn(record.Repository, ['worktree', 'prune'], deps.Runner);
+      if (gone.code !== 0) {
+        if (discard) gitIn(record.Repository, ['worktree', 'unlock', w], deps.Runner);
+        forgetWorktree(record.Repository, w, deps.Runner);
+      }
     }
     return record;
   } finally { release(); }

@@ -19,8 +19,16 @@ const recordFiles = (r: Rig) => filesUnder(runsOf(r)).filter(f => f.endsWith('ru
 const write = (p: { Worktree: string }, file: string, content = 'x\n') => ({ Tool: 'Write', Input: { file_path: join(p.Worktree, file), content } });
 const worktrees = (r: Rig) => git(r.Repo, 'worktree', 'list', '--porcelain').split('\n').filter(l => l.startsWith('worktree ')).length;
 const bytesOf = (r: Rig, id: string) => readFileSync(join(runsOf(r), id, 'run.json'), 'utf8');
-const ghRunner = (prs: { number: number; headRefOid: string }[]): Runner => (command, args, options) =>
-  command === 'gh' ? { code: 0, found: true, stderr: '', stdout: JSON.stringify(prs) } : run(command, args, options);
+/** `inner`, with `origin` reading as a hosted repository, so a local path, or none, can stand for it. */
+const hostedAt = (inner: Runner): Runner => (command, args, options) => command === 'git' && args.includes('get-url') && args.at(-1) === 'origin'
+  ? { code: 0, found: true, stderr: '', stdout: 'https://github.com/o/r.git\n' } : inner(command, args, options);
+const ghRunner = (prs: { number: number; headRefOid: string }[]): Runner => hostedAt((command, args, options) => {
+  if (command !== 'gh') return run(command, args, options);
+  const shown = prs.map(pr => ({ ...pr, headRefName: 'work/w1', url: `https://github.com/o/r/pull/${pr.number}`, headRepository: { name: 'r' }, headRepositoryOwner: { login: 'o' } }));
+  return { code: 0, found: true, stderr: '', stdout: JSON.stringify(args[1] === 'view' ? shown.find(pr => String(pr.number) === args[2]) ?? {} : shown) };
+});
+/** As a run accepted before reviews recorded a tree, whose end tree git failed to record. */
+const forgetReviewedTree = (r: Rig, id: string) => { const record = recordOf(r, id); record.ReviewedTree = null; saveRun(r.Home, record); };
 /** A run with both of its attempts used, an edit in its worktree. */
 function spent(r: Rig, trial = false) {
   const p = first(r, trial);
@@ -572,7 +580,7 @@ test('S62.6a an accepted run is Pending until both commit and pull request are r
     assert.equal(first(r).State, 'Undelivered');
     await refused(() => delivered(r.Deps, p.Run, 'nonsense', null), 'NotOpen');
     await refused(() => delivered(r.Deps, p.Run, null, '0'), 'NotOpen');
-    const done = delivered(r.Deps, p.Run, null, '12');
+    const done = delivered({ ...r.Deps, Runner: ghRunner([{ number: 12, headRefOid: commit }]) }, p.Run, null, '12');
     assert.deepEqual([done.State, done.Commit, done.PullRequest], ['Delivered', commit, '12']);
     // The delivered run's worktree still holds the branch: a new run says so, and works once it is removed.
     await refused(() => first(r), 'NotOwner');
@@ -614,7 +622,7 @@ test('S62.6b --show reports the delivery commit and pull request the branch alre
     // The session records what was found, and does not commit again.
     const { delivered } = await import('./invoke-local-implementer.ts');
     const heads = git(r.Repo, 'rev-list', '--count', 'work/w1');
-    assert.equal(delivered(r.Deps, p.Run, c, '7').State, 'Delivered');
+    assert.equal(delivered({ ...r.Deps, Runner: runner }, p.Run, c, '7').State, 'Delivered');
     assert.equal(git(r.Repo, 'rev-list', '--count', 'work/w1'), heads);
   } finally { await r.Done(); }
 });
@@ -667,7 +675,7 @@ test('S62.6b an interruption after the commit, and after the pull request, befor
     // Killed after the pull request: --show finds both.
     const runner = ghRunner([{ number: 3, headRefOid: c }]);
     assert.equal(show({ ...r.Deps, Runner: runner }, p.Run).PullRequest, '3');
-    assert.equal(delivered(r.Deps, p.Run, null, '3').State, 'Delivered');
+    assert.equal(delivered({ ...r.Deps, Runner: runner }, p.Run, null, '3').State, 'Delivered');
     assert.equal(show({ ...r.Deps, Runner: runner }, p.Run).Commit, c);
   } finally { await r.Done(); }
 });
@@ -776,12 +784,13 @@ test('--show refuses GitFailed for commits on the branch of a run that recorded 
     const a = fake(r, p.Run, { EndTree: null });
     reviewRun(r.Home, p.Run, 'm', a.EndSnapshot as string);
     closeRun(r.Home, p.Run, 'accepted', 'm', '');
+    forgetReviewedTree(r, p.Run);
     const deps = { ...r.Deps, Runner: ghRunner([]) };
     const none = show(deps, p.Run);
     assert.deepEqual([none.Commit, none.PullRequest], [null, null]);
     const c = commitIn(p.Worktree, 'b.txt', 'edit\n', 'delivery');
     assert.match((await refused(() => show(deps, p.Run), 'GitFailed')).message, /recorded no tree.*commit the reviewed edits/);
-    recordDelivery(r.Home, p.Run, c, null, r.Deps.Api);
+    recordDelivery(r.Home, p.Run, c, null, r.Deps.Api, 'the reviewed edits, committed by hand');
     assert.equal(show(deps, p.Run).Commit, c);
   } finally { await r.Done(); }
 });
@@ -818,6 +827,7 @@ test('a git call that fails while the end tree is recorded is named in the attem
     saveRun(r.Home, record);
     reviewRun(r.Home, p.Run, 'm', record.Attempts[0].EndSnapshot as string);
     closeRun(r.Home, p.Run, 'accepted', 'm', '');
+    forgetReviewedTree(r, p.Run);
     commitIn(p.Worktree, 'b.txt', 'edit\n', 'delivery');
     const { message } = await refused(() => show({ ...r.Deps, Runner: ghRunner([]) }, p.Run), 'GitFailed');
     assert.match(message, /recorded no tree.*That attempt's detail: .*git write-tree failed/);
@@ -852,14 +862,14 @@ test('--show refuses GhFailed when gh cannot list the pull requests, rather than
       { code: 0, found: true, stdout: '[{}]', stderr: '' },
     ];
     for (const answer of answers) {
-      const runner: Runner = (command, args, options) => command === 'gh' ? answer : run(command, args, options);
+      const runner = hostedAt((command, args, options) => command === 'gh' ? answer : run(command, args, options));
       const { message } = await refused(() => show({ ...r.Deps, Runner: runner }, p.Run), 'GhFailed');
       assert.ok(message.includes(commit) && message.includes('--delivered ' + p.Run + ' --pull-request'), message);
       assert.doesNotMatch(message, /FAKETOKEN123/);
     }
     // GH_REPO lets gh list for a repository with no remote, so there a failure is not an answer either.
     git(r.Repo, 'remote', 'remove', 'origin');
-    const down: Runner = (command, args, options) => command === 'gh' ? answers[0] : run(command, args, options);
+    const down = hostedAt((command, args, options) => command === 'gh' ? answers[0] : run(command, args, options));
     const named = process.env.GH_REPO;
     try {
       delete process.env.GH_REPO;
@@ -867,7 +877,7 @@ test('--show refuses GhFailed when gh cannot list the pull requests, rather than
       process.env.GH_REPO = 'example/repository';
       await refused(() => show({ ...r.Deps, Runner: down }, p.Run), 'GhFailed');
     } finally { if (named === undefined) delete process.env.GH_REPO; else process.env.GH_REPO = named; }
-    recordDelivery(r.Home, p.Run, null, '7', r.Deps.Api);
+    recordDelivery(r.Home, p.Run, null, '7', r.Deps.Api, 'seen on the web');
     const known = show({ ...r.Deps, Runner: (command, args, options) => command === 'gh' ? assert.fail('gh is not asked for a recorded pull request') : run(command, args, options) }, p.Run);
     assert.equal(known.PullRequest, '7');
   } finally { await r.Done(); }
