@@ -198,6 +198,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
 
   const finish = (outcome: Outcome, detail: string) => {
     endAttempt(home, record, entry, outcome, scrub(detail, key), refsBefore, startedMs, deps.Runner);
+    entry.Detail = scrub(entry.Detail, key); // endAttempt adds git's own words after that scrub
     saveRun(home, record);
     releaseLane(home, holder);
     return {
