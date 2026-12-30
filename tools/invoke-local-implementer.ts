@@ -13,7 +13,7 @@ import type { Claude, Proof } from './lib/local-launch.ts';
 import {
   attemptsLeft, endAttempt, gitIn, headOf, isAlive, logFile, openRun, readRun, refsOf, runFolderOf, saveRun, selfIdentity,
   ignoredFiles, settleRun, sha256, snapshotFiles, snapshotHash, systemProcesses, takeLane, token, tokenCarriers, underPrepareLock, updateLane, writeStartFiles, writeStartRefs,
-  releaseLane, wt, keyIdentity, cleanerFor, configuredKeys, presented, assertOwnWorktree, closeRun, recordDelivery, removeRun, reviewRun, showRun, engineLineOf, listRuns, sameRepository,
+  releaseLane, wt, keyIdentity, cleanerFor, quotingSafely, configuredKeys, presented, assertOwnWorktree, closeRun, recordDelivery, removeRun, reviewRun, showRun, engineLineOf, listRuns, sameRepository,
 } from './lib/local-run.ts';
 import type { Attempt, Outcome, ProcessApi, Request, RunRecord } from './lib/local-run.ts';
 import type { Runner } from './lib/process.ts';
@@ -183,7 +183,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
     try {
       const startHead = headOf(wt(record), deps.Runner);
       if (!startHead) throw new Refusal('GitFailed', `git rev-parse HEAD failed in ${wt(record)}, so the attempt has no start to be measured against.`);
-      return { startHead, startFiles: snapshotFiles(wt(record)), ignored: ignoredFiles(wt(record)), refsBefore: refsOf(wt(record), deps.Runner) };
+      return { startHead, startFiles: quotingSafely(home, record, () => snapshotFiles(wt(record))), ignored: ignoredFiles(wt(record)), refsBefore: refsOf(wt(record), deps.Runner) };
     } catch (error) { releaseLane(home, holder); throw error; }
   })();
   const entry: Attempt = {

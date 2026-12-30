@@ -1241,14 +1241,14 @@ export function startStandIn(steps: StandInStep[]): Promise<{
 //       pull request of another repository, branch or head, is DeliveryMismatch whatever the
 //       reason. A Verified value is never replaced (DeliveryConflict), and repeating a recorded
 //       value changes nothing. The one exception is a commit that can no longer be shown to be
-//       the delivery (the branch is deleted, the commit is pruned, or a rebase or amend took it
-//       off the branch): the new one is checked as any commit, so with the branch gone it needs
+//       the delivery (the commit is pruned, a rebase or amend took it off the branch, or the
+//       branch is deleted and no branch or tag holds the commit): the new one is checked as any commit, so with the branch gone it needs
 //       --attest; the old one and both evidences are kept in ReplacedDeliveries, and the pull
 //       request is recorded again.
 //       Which repository: only the repository's own remotes say, never GH_REPO or gh's
 //       configuration, and gh is always given --repo. The head must be in the repository the
-//       branch is pushed to (branch.<b>.pushRemote, remote.pushDefault, branch.<b>.remote, else
-//       origin). The pull request must be in that repository, origin's, or upstream's, which is
+//       branch is pushed to: branch.<b>.pushRemote or remote.pushDefault where set, else origin's
+//       or branch.<b>.remote's (which may only be what the branch started from). The pull request must be in that repository, origin's, or upstream's, which is
 //       the supported fork workflow. With no remote naming a hosted repository it cannot be
 //       verified, only attested.
 //   --show <run>                    → the engine record, with SessionMayRun, CurrentSnapshot and, for an accepted

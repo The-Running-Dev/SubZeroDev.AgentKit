@@ -734,3 +734,47 @@ test('A01 a hidden edit to a file whose name is not UTF-8 is not taken for gone'
     writeFileSync(path, 'precious\n');
   },
   async (r, id) => { await refused(() => remove(r.Deps, id, false), 'WorktreeDirty'); }));
+
+test('A06 a verified commit that was merged stays when its branch is deleted', () => committed((r, id, commit, w) => {
+  delivered(r.Deps, id, commit, null);
+  git(r.Repo, 'merge', '-q', commit);
+  git(w, 'checkout', '-q', '--detach'); git(r.Repo, 'branch', '-q', '-D', 'work/w1');
+  put(r.Repo, 'later.txt', 'x'); git(r.Repo, 'add', 'later.txt'); git(r.Repo, 'commit', '-qm', 'unrelated');
+  return refused(() => delivered(r.Deps, id, git(r.Repo, 'rev-parse', 'HEAD'), null, 'because'), 'DeliveryConflict').then(() => undefined);
+}));
+
+test('A06 a pull request gh does not place is never read as none', () => committed(async (r, id, commit) => {
+  await refused(() => show({ ...r.Deps, Runner: ghAt({ 'o/r': prIn('o/r', 'o/r', commit, { headRepository: null }) }) }, id), 'GhFailed');
+}));
+
+test('A07 refusals quote no rotated key', () => keyed(async (r, id) => {
+  const a = fake(r, id, { Detail: `saw ${OLD}` });
+  const record = recordOf(r, id);
+  delete (record.Attempts[0] as unknown as Record<string, unknown>).KeyIdentity;
+  record.Attempts[0].KeyStamp = '1:2'; record.Attempts[0].EndTree = null;
+  saveRun(r.Home, record);
+  rotate(r, NEW);
+  reviewRun(r.Home, id, 'm', a.EndSnapshot as string);
+  closeRun(r.Home, id, 'accepted', 'm', '');
+  const done = recordOf(r, id); done.ReviewedTree = null; saveRun(r.Home, done);
+  git(record.Worktree as string, 'add', 'b.txt'); git(record.Worktree as string, 'commit', '-qm', 'delivery');
+  absent((await refused(() => show(r.Deps, id), 'GitFailed')).message);
+}));
+
+test('A01 a worktree the repository has not registered gets no review', () => attempted(async (r, id, w, snapshot) => {
+  removePath(join(git(w, 'rev-parse', '--absolute-git-dir'), 'gitdir'));
+  await assert.rejects(async () => reviewRun(r.Home, id, 'm', snapshot));
+  assert.equal(sessionMayRun(r.Home, recordOf(r, id)), false);
+}));
+
+test('A01 --discard keeps another repository’s worktree whose entry was pruned, and GIT_DIR cannot vouch for one', () => interrupted(
+  (w, r) => { const other = join(r.Home, 'theirs'); independent(other, 'main'); git(other, 'worktree', 'add', '-q', '-b', 'side', w); put(w, 'precious.txt', 'x\n'); },
+  async (r, id, w) => {
+    const other = join(r.Home, 'theirs', '.git'), before = process.env.GIT_DIR;
+    process.env.GIT_DIR = other;
+    try { await refused(() => remove(r.Deps, id, true), 'NotOwner'); }
+    finally { if (before === undefined) delete process.env.GIT_DIR; else process.env.GIT_DIR = before; }
+    removePath(join(other, 'worktrees'), { Recursive: true });
+    await refused(() => remove(r.Deps, id, true), 'NotOwner');
+    assert.ok(existsSync(join(w, 'precious.txt')));
+  }));
