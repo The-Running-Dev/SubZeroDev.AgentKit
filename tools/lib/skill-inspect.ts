@@ -167,7 +167,7 @@ function fed(text: string, index: number): boolean {
   return index - start > 2000 || FEEDS.test(text.slice(start, index));
 }
 // Where "go get" is a command whatever follows it: the English reading below applies only outside these.
-const SHELL_TAG = /^\{?\.?(?:sh|bash|zsh|fish|shell|console|shellsession|shell-session|sh-session|powershell|pwsh|ps1|cmd|bat|batch)(?![\w-])/i;
+const SHELL_TAG = /^(?:\{[ \t]*)?\.?(?:shellscript|ksh|terminal|sh|bash|zsh|fish|shell|console|shellsession|shell-session|sh-session|powershell|pwsh|ps1|cmd|bat|batch)(?![\w-])/i;
 const FENCE = /^(`{3,}(?!`)|~{3,}(?!~))([^`]*)$/;
 // Quote and list markers come in any order before a fence or a prompt.
 const MARKERS = /^\ufeff?(?:[ \t]*(?:>|(?:[-*+]|\d{1,9}[.)])[ \t]))*[ \t]*/;
@@ -178,7 +178,7 @@ const PROMPT = /^\x60?(?:\$|PS(?: [^>]*)?>)[ \t]/;
 // On the command's own line: "run this command:", or a shell given the text as an argument. Both are read over the whole
 // line, once, so no spacing pushes them out of sight.
 const SAID = [
-  /\b(?:run|execute)(?:[ \t]+(?:the|this|these|following|commands?))*[ \t]*(?::[ \t]*)?(?:\x60[ \t]*)?(?=go[ \t]+get)/gi,
+  /\b(?:run|execute)(?<!\b(?:the|a|an|this|that|each|every|one|first|last|next|dry)[ \t-]+(?:run|execute))(?:[ \t]+(?:the|this|these|following|commands?))*[ \t]*(?::[ \t]*)?(?:\x60[ \t]*)?(?=go[ \t]+get)/gi,
   /\b(?:(?:ba|z)?sh|cmd|pwsh|powershell)[ \t]+(?:-c|-command|\/c)[ \t]+["']?(?=go[ \t]+get)/gi,
 ];
 const columns = (text: string) => text.replaceAll('\t', '    ').length;

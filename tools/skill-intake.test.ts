@@ -1027,7 +1027,7 @@ it('AK-A09: "go get" in an explicit shell context is a command, whatever word fo
     // A prompt's whole line, a leading byte order mark, markers in any order, and a fence after a nested one.
     '## Setup\n\n$ cd x && go get the', '## Setup\n\n$ make; go get the', '## Setup\n\n$ GOFLAGS=-mod=mod go get the', '## Setup\n\n- > ```sh\n  > go get the\n  > ```',
     '## Setup\n\n````md\n```sh\nls\n```\n````\n\nRun:\n\n    go get the', '## Setup\n\n````md\n```sh\nls\n```\n````\n\nRun:\n\n```\ngo get the\n```',
-    '## Setup\n\nExecute this shell command:\n\n```\ngo get the\n```', '## Setup\n\n- ```sh\ngo get the\n```', '## Setup\n\n-   item\n\n    ```sh\n    go get the\n    ```',
+    '## Setup\n\nExecute this shell command:\n\n```\ngo get the\n```', '## Setup\n\n- ```sh\ngo get the\n```', `## Setup\n\nRun this command:${' '.repeat(301)}go get the`, fence('go get the', 'shellscript'), fence('go get the', '{ .bash }'), '## Setup\n\n-   item\n\n    ```sh\n    go get the\n    ```',
   ].forEach((body, i) => {
     const result = report(base, needs(body), `s${i}`);
     assert.ok(codes(result, 'Blocking').includes('RequiredDependency'), JSON.stringify(body));
@@ -1041,7 +1041,7 @@ it('AK-A09: English "go get" outside a shell context still states no command', b
     '## Setup\n\n> ```sh\n> make deps\n\nYou must go get approval.', '## Setup\n\n```text\nYou must go get approval.\n```',
     '## Setup\n\nYou must run the tests. Then go get approval.', 'The script costs $5, so you must go get approval.',
     // An unclosed fence ends with its list item or its indented block.
-    '## Setup\n\n- ```sh\n  ls\n\nYou must go get approval', '## Setup\n\nMarkdown opens a block like this:\n\n    ```sh\n\nYou must go get approval',
+    '## Setup\n\n- ```sh\n  ls\n\nYou must go get approval', '## Setup\n\nMarkdown opens a block like this:\n\n    ```sh\n\nYou must go get approval', 'After the run: go get the approval.',
   ].forEach((body, i) => {
     const result = report(base, needs(body), `e${i}`);
     assert.ok(!codes(result).includes('InstallDependency') && !codes(result).includes('RequiredDependency'), JSON.stringify(body));
