@@ -281,3 +281,13 @@ test('cleanup removes a new branch that a bare repository\'s HEAD names', () => 
   restoreHead({ Worktree: worktree, Branch: 'work/b1' } as RunRecord, { StartHead: git(worktree, 'rev-parse', 'HEAD') } as Attempt, before);
   assert.ok(!('refs/heads/nothing' in refsOf(worktree)));
 });
+
+test('cleanup passes over a worktree folder git does not list', () => {
+  const { main, worktree, start } = repo();
+  const before = refsOf(worktree);
+  mkdirSync(join(main, '.git', 'worktrees', 'stale'));
+  writeFileSync(join(main, '.git', 'worktrees', 'stale', 'HEAD'), 'ref: refs/heads/main\n');
+  git(worktree, 'branch', 'stray');
+  restoreHead({ Worktree: worktree, Branch: 'work/w1' } as RunRecord, { StartHead: start } as Attempt, before);
+  assert.ok(!('refs/heads/stray' in refsOf(worktree)));
+});

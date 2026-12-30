@@ -401,7 +401,7 @@ function newUnderCheckouts(worktree: string, before: Record<string, string>, run
   const out = new Set<string>();
   // Git lists a bare repository first and as one: its HEAD says where new branches go, and checks nothing out.
   const bare = /^bare\r?$/m.test(listing(worktree, ['worktree', 'list', '--porcelain'], runner).split(/\r?\n\r?\n/)[0]);
-  for (const folder of [...(bare ? [] : [common]), ...(existsSync(linked) ? readdirSync(linked).map(name => join(linked, name)) : [])]) {
+  for (const folder of [...(bare ? [] : [common]), ...(existsSync(linked) ? readdirSync(linked).map(name => join(linked, name)).filter(folder => existsSync(join(folder, 'gitdir'))) : [])]) { // git lists none without one
     if (!existsSync(join(folder, 'HEAD')) || realPath(folder) === own) continue;
     let name = oneStep(worktree, 'HEAD', runner, folder);
     for (let hop = 0; hop < 5 && name !== undefined && !(name in before); hop++) {
