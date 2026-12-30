@@ -1,5 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { removePath, renamePath } from './lib/held-files.ts';
 import { dirname, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { run } from './lib/process.ts';
 import type { Runner } from './lib/process.ts';
 import { createGh } from './lib/github.ts';
@@ -60,12 +62,65 @@ export function getSlicePlan(text: string) {
   };
 }
 
+// The ownership record: the files that were already uncommitted when a slice started. `Version` is absent in
+// records written before it existed; they have the same two fields and are still read.
+interface Guard { Slice: string; Files: string[] }
+
+/** Undefined only where there is no record. One that cannot be read, or is not whole, throws. */
+function readGuard(path: string): Guard | undefined {
+  let text: string;
+  try { text = readFileSync(path, 'utf8'); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
+  const guard = JSON.parse(text.replace(/^\uFEFF/, ''));
+  if ((guard?.Version ?? 1) !== 1 || typeof guard?.Slice !== 'string' || !Array.isArray(guard.Files) || !guard.Files.every((f: unknown) => typeof f === 'string')) {
+    throw new Error('it is not a version 1 record with a Slice and a list of Files');
+  }
+  return guard;
+}
+
+/** Writes beside the record and renames over it, so a reader sees the old record or the new one. */
+function writeGuard(path: string, guard: Guard) {
+  mkdirSync(dirname(path), { recursive: true });
+  const staged = `${path}.${randomUUID()}.tmp`;
+  try {
+    const file = openSync(staged, 'wx');
+    try { writeFileSync(file, JSON.stringify({ Version: 1, ...guard }) + '\n'); fsyncSync(file); } finally { closeSync(file); }
+    renamePath(staged, path);
+  } finally { removePath(staged, { Force: true }); }
+}
+
+/** The paths in `git status --porcelain=v1 -z`: each entry's, and for a rename the one it came from too. */
+function statusPaths(output: string): string[] {
+  const paths: string[] = []; const entries = output.split('\0');
+  for (let i = 0; i < entries.length; i++) {
+    if (!entries[i]) continue;
+    const [index, tree] = entries[i]; paths.push(entries[i].slice(3));
+    if ('RC'.includes(index) || 'RC'.includes(tree)) { const from = entries[++i]; if (index === 'R' || tree === 'R') paths.push(from); }
+  }
+  return paths;
+}
+
+const isPullRequest = (p: any) => Number.isInteger(p?.number) && typeof p.headRefName === 'string' && typeof p.baseRefName === 'string'
+  && typeof p.isCrossRepository === 'boolean' && typeof p.url === 'string';
+
+class GitFailed extends Error {}
+
 export interface NextInput { repoRoot?: string; defaultBranch?: string; slice?: string; pullRequestsJson?: string }
 export function getNextSlice(input: NextInput = {}, runner: Runner = run) {
   const root = realpathSync(input.repoRoot ?? process.cwd());
   const git = (...args: string[]) => {
     const r = runner('git', ['-C', root, ...args]);
     return { ...r, output: [r.stdout.trimEnd(), r.stderr.trimEnd()].filter(Boolean).join('\n').trim() };
+  };
+  // A read that decides ownership or what is in flight. An exit status listed in `negative` is git's answer
+  // "no"; any other, or none at all (a killed process), is a failure and nothing is concluded from it.
+  // `omitted` matches a warning with which git exits 0 although it left something out.
+  const read = (args: string[], negative: number[] = [], omitted?: RegExp) => {
+    const r = git(...args);
+    if (r.noStatus || (r.code !== 0 && !negative.includes(r.code)) || omitted?.test(r.stderr)) {
+      throw new GitFailed(`git ${args.join(' ')} failed (${r.noStatus ? 'no exit status' : r.code}): ${r.stderr.trim()}`);
+    }
+    return r;
   };
   const result = {
     State: '', Slice: null as string | null, Branch: null as string | null,
@@ -74,120 +129,140 @@ export function getNextSlice(input: NextInput = {}, runner: Runner = run) {
     DirtyFiles: [] as string[], GuardedFiles: [] as string[], OwnFiles: [] as string[],
     Reason: null as string | null, Detail: null as string | null,
   };
-  const guardPath = resolve(root, git('rev-parse', '--git-path', 'agentkit/next-guard.json').output);
+  let guardPath = '';
   const complete = (state: string, reason: string | null, detail: string) => {
     result.State = state; result.Reason = reason ?? ''; result.Detail = detail;
     result.GuardedFiles = result.DirtyFiles;
+    if (state !== 'Start' && state !== 'Resume') return result;
+    // Read before a Start too, so a record that cannot be read is reported and never written over.
+    let guard: Guard | undefined;
+    const refuse = (reason: string, detail: string) => { result.State = 'Blocked'; result.Reason = reason; result.Detail = detail; return result; };
+    try { guard = readGuard(guardPath); }
+    catch (error) {
+      return refuse('GuardUnreadable', `The ownership record ${guardPath} cannot be read: ${(error as Error).message}. It was left as it is. Delete it only if every uncommitted file may be treated as someone else's.`);
+    }
     if (state === 'Start') {
-      mkdirSync(dirname(guardPath), { recursive: true });
-      writeFileSync(guardPath, JSON.stringify({ Slice: result.Slice, Files: result.DirtyFiles }) + '\n');
-    } else if (state === 'Resume' && existsSync(guardPath)) {
-      const guard = JSON.parse(readFileSync(guardPath, 'utf8').replace(/^\uFEFF/, ''));
-      if (guard.Slice === result.Slice) {
-        const guarded = (file: string) => guard.Files.some((f: string) => f.toLowerCase() === file.toLowerCase());
-        result.GuardedFiles = result.DirtyFiles.filter(guarded);
-        result.OwnFiles = result.DirtyFiles.filter(f => !guarded(f));
-      }
+      try { writeGuard(guardPath, { Slice: result.Slice!, Files: result.DirtyFiles }); }
+      catch (error) { return refuse('GuardUnwritable', `The ownership record ${guardPath} could not be written: ${(error as Error).message}`); }
+    } else if (guard && guard.Slice === result.Slice) {
+      // git records whether this file system tells names apart by case; unset (exit 1) means it does.
+      const fold = read(['config', '--type=bool', '--get', 'core.ignorecase'], [1]).stdout.trim() === 'true';
+      const key = (file: string) => fold ? file.toLowerCase() : file;
+      const guarded = new Set(guard.Files.map(key));
+      result.GuardedFiles = result.DirtyFiles.filter(f => guarded.has(key(f)));
+      result.OwnFiles = result.DirtyFiles.filter(f => !guarded.has(key(f)));
     }
     return result;
   };
-  result.DirtyFiles = runner('git', ['-C', root, '-c', 'core.quotepath=false', 'status', '--porcelain', '--untracked-files=all']).stdout
-    .split(/\r?\n/).filter(l => l.length > 3).map(l => l.slice(3).split(' -> ').at(-1)!.replace(/^"|"$/g, ''));
-  let branch = input.defaultBranch;
-  if (!branch) {
-    const head = git('symbolic-ref', '--short', 'refs/remotes/origin/HEAD');
-    if (head.code === 0 && /^origin\/(.+)$/.test(head.output)) branch = head.output.slice(7);
-    else {
-      const show = git('remote', 'show', 'origin');
-      branch = show.output.match(/HEAD branch:\s*(\S+)/m)?.[1];
-      if (!branch || branch === '(unknown)') return complete('Blocked', 'NoDefaultBranch', `Could not resolve origin's default branch: ${show.output} Pass --default-branch.`);
+  const select = () => {
+    guardPath = resolve(root, read(['rev-parse', '--git-path', 'agentkit/next-guard.json']).stdout.replace(/\r?\n$/, ''));
+    result.DirtyFiles = statusPaths(read(['status', '--porcelain=v1', '-z', '--untracked-files=all'], [], /could not open directory/).stdout);
+    let branch = input.defaultBranch;
+    if (!branch) {
+      // Exit 1 with -q: origin/HEAD is not set, so ask the remote.
+      const head = read(['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD'], [1]);
+      const pointed = head.stdout.trim();
+      if (head.code === 0 && /^origin\/(.+)$/.test(pointed)) branch = pointed.slice(7);
+      else {
+        const show = git('remote', 'show', 'origin');
+        branch = show.code ? undefined : show.stdout.match(/HEAD branch:\s*(\S+)/m)?.[1];
+        if (!branch || branch === '(unknown)') return complete('Blocked', 'NoDefaultBranch', `Could not resolve origin's default branch: ${show.output} Pass --default-branch.`);
+      }
     }
+    const base = `origin/${branch}`;
+    result.DefaultBranch = branch; result.Base = base;
+    const fetch = git('fetch', '--prune', 'origin');
+    if (fetch.code) return complete('Blocked', 'FetchFailed', `git fetch origin failed, so ${base} may be stale: ${fetch.output}`);
+    const show = git('show', `${base}:design/30-slices.md`);
+    if (show.code) {
+      const tree = git('ls-tree', '--name-only', base, '--', 'design/30-slices.md');
+      if (tree.code || tree.output) return complete('Blocked', 'PlanUnavailable', show.output);
+      return complete('Prepare', 'NoPlan', `No design/30-slices.md on ${base}. Adopt the agreed plan with tools/adopt-project.ts, deliver the preparation through review and guarded merge, then rerun this selector. Do not ask the user to perform setup.`);
+    }
+    const plan = getSlicePlan(show.stdout);
+    if (plan.Prefixes.length > 1) return complete('Blocked', 'InvalidPlan', `Slice headings mix id prefixes (${plan.Prefixes.join(', ')}); a plan uses one.`);
+    // A plan in another form than `## S<n>` was refused before it could be read. It is read once a slice records a
+    // status; until then every slice would read as not done, and finished work would be rebuilt.
+    if (!plan.Canonical && plan.Slices.length && !plan.Slices.some(s => s.HasStatus)) return complete('Blocked', 'InvalidPlan', `No ${plan.Prefix}<n> slice records a Status: line; record which have landed before selecting from this plan.`);
+    if (new Set(plan.Slices.map(s => s.Id)).size !== plan.Slices.length) return complete('Blocked', 'InvalidPlan', 'Duplicate slice ids on the remote default branch.');
+    if (!plan.Slices.length && !plan.Landed.length) return complete('Blocked', 'InvalidPlan', 'The remote plan contains no slices or landed history.');
+    const done = [...plan.Landed, ...plan.Slices.filter(s => s.Done).map(s => s.Id)];
+    const dropped = plan.Slices.filter(s => s.Dropped && !s.Done).map(s => s.Id);
+    let pending = plan.Slices.filter(s => !s.Done && !s.Dropped);
+    if (input.slice) {
+      const match = /^([A-Za-z]*)(\d+)$/.exec(input.slice);
+      if (!match || (match[1] && match[1].toUpperCase() !== plan.Prefix)) return complete('Blocked', 'UnknownSlice', `'${input.slice}' is not a slice id.`);
+      const id = `${plan.Prefix}${Number(match[2])}`; const wanted = plan.Slices.find(s => s.Id === id);
+      if (!wanted) return complete('Blocked', 'UnknownSlice', `${id} is not a slice heading on ${base}.`);
+      result.Slice = id;
+      if (wanted.Done) return complete('Blocked', 'AlreadyDone', `${id} is already done on ${base}.`);
+      if (wanted.Dropped) return complete('Blocked', 'Dropped', `${id} is dropped on ${base}; it is not built unless its status changes.`);
+      pending = [wanted];
+    }
+    if (!pending.length) return complete('Finished', null, dropped.length
+      ? `Every slice on ${base} is done or dropped (dropped: ${dropped.join(', ')}).`
+      : `Every slice on ${base} is done.`);
+    let prs: { number: number; headRefName: string; baseRefName: string; isCrossRepository: boolean; url: string }[];
+    try {
+      let parsed: unknown;
+      if (input.pullRequestsJson) parsed = JSON.parse(input.pullRequestsJson);
+      else {
+        const r = createGh(runner).json(['pr', 'list', '--state', 'open', '--limit', '200', '--json', 'number,headRefName,baseRefName,isCrossRepository,url'], { Cwd: root });
+        if (!r.Ok) throw new Error(`gh pr list failed: ${r.Detail}`);
+        parsed = r.Data;
+      }
+      prs = (Array.isArray(parsed) ? parsed : [parsed]) as typeof prs;
+      if (!prs.every(isPullRequest)) throw new Error('The pull request list has an entry without number, headRefName, baseRefName, isCrossRepository and url.');
+    } catch (e) { return complete('Blocked', 'PullRequestsUnavailable', String(e instanceof Error ? e.message : e)); }
+    prs = prs.filter(p => p.isCrossRepository === false && p.baseRefName?.toLowerCase() === branch!.toLowerCase());
+    const flights = new Map<string, boolean>();
+    const refs = read(['for-each-ref', '--format=%(refname)', 'refs/heads/slice/', 'refs/remotes/origin/slice/'], [], /ignoring broken ref/).stdout;
+    for (const ref of refs.split(/\r?\n/).filter(Boolean)) {
+      const ahead = read(['merge-base', '--is-ancestor', ref, base], [1]).code === 1;
+      if (ahead || ref.startsWith('refs/heads/')) {
+        const name = ref.replace(/^refs\/(heads|remotes\/origin)\//, '');
+        flights.set(name, ahead || (flights.get(name) ?? false));
+      }
+    }
+    for (const s of pending) {
+      if (s.BlockedBy) continue;
+      const pattern = new RegExp(`^slice/${s.Id}(?![0-9])`, 'i');
+      const matching = prs.filter(p => pattern.test(p.headRefName));
+      if (matching.length > 1) {
+        result.Slice = `${s.Id}`;
+        return complete('Blocked', 'AmbiguousPullRequest', `${s.Id} has more than one open pull request: ${matching.map(p => `#${p.number} ${p.headRefName}`).join(', ')}.`);
+      }
+      const branches = [...flights].filter(([name]) => pattern.test(name));
+      if (matching.length === 1) {
+        const p = matching[0]; result.Slice = `${s.Id}`; result.Branch = p.headRefName; result.PullRequest = p.number; result.PullRequestUrl = p.url;
+        return complete('Resume', 'OpenPullRequest', `${s.Id} has open pull request #${p.number} on ${p.headRefName}.`);
+      }
+      if (branches.length > 1) {
+        result.Slice = `${s.Id}`;
+        return complete('Blocked', 'AmbiguousBranch', `${s.Id} has work in flight on more than one branch: ${branches.map(b => b[0]).join(', ')}.`);
+      }
+      if (branches.length === 1) {
+        const [name, ahead] = branches[0]; result.Slice = `${s.Id}`; result.Branch = name;
+        return complete('Resume', ahead ? 'UnmergedBranch' : 'EmptyBranch', ahead
+          ? `${s.Id} has unmerged work on ${name} and no open pull request.`
+          : `${s.Id} has branch ${name} with no commits yet and no open pull request.`);
+      }
+    }
+    const waiting: string[] = [];
+    for (const s of pending) {
+      if (s.BlockedBy) { waiting.push(`${s.Id} blocked by ${s.BlockedBy}`); continue; }
+      const missing = s.DependsOn.filter(d => !done.includes(d));
+      if (!missing.length) { result.Slice = `${s.Id}`; return complete('Start', null, `Start ${s.Id} from ${base}.`); }
+      waiting.push(`${s.Id} waits on ${missing.map(d => `${d}${dropped.includes(d) ? ' (dropped)' : ''}`).join(', ')}`);
+    }
+    return complete('Blocked', 'NoEligibleSlice', `Slices remain but none can start: ${waiting.join('; ')}.`);
+  };
+  try { return select(); }
+  catch (error) {
+    if (!(error instanceof GitFailed)) throw error;
+    result.State = 'Blocked'; result.Reason = 'GitFailed'; result.Detail = error.message; result.GuardedFiles = result.DirtyFiles; result.OwnFiles = [];
+    return result;
   }
-  const base = `origin/${branch}`;
-  result.DefaultBranch = branch; result.Base = base;
-  const fetch = git('fetch', '--prune', 'origin');
-  if (fetch.code) return complete('Blocked', 'FetchFailed', `git fetch origin failed, so ${base} may be stale: ${fetch.output}`);
-  const show = git('show', `${base}:design/30-slices.md`);
-  if (show.code) {
-    const tree = git('ls-tree', '--name-only', base, '--', 'design/30-slices.md');
-    if (tree.code || tree.output) return complete('Blocked', 'PlanUnavailable', show.output);
-    return complete('Prepare', 'NoPlan', `No design/30-slices.md on ${base}. Adopt the agreed plan with tools/adopt-project.ts, deliver the preparation through review and guarded merge, then rerun this selector. Do not ask the user to perform setup.`);
-  }
-  const plan = getSlicePlan(show.output);
-  if (plan.Prefixes.length > 1) return complete('Blocked', 'InvalidPlan', `Slice headings mix id prefixes (${plan.Prefixes.join(', ')}); a plan uses one.`);
-  // A plan in another form than `## S<n>` was refused before it could be read. It is read once a slice records a
-  // status; until then every slice would read as not done, and finished work would be rebuilt.
-  if (!plan.Canonical && plan.Slices.length && !plan.Slices.some(s => s.HasStatus)) return complete('Blocked', 'InvalidPlan', `No ${plan.Prefix}<n> slice records a Status: line; record which have landed before selecting from this plan.`);
-  if (new Set(plan.Slices.map(s => s.Id)).size !== plan.Slices.length) return complete('Blocked', 'InvalidPlan', 'Duplicate slice ids on the remote default branch.');
-  if (!plan.Slices.length && !plan.Landed.length) return complete('Blocked', 'InvalidPlan', 'The remote plan contains no slices or landed history.');
-  const done = [...plan.Landed, ...plan.Slices.filter(s => s.Done).map(s => s.Id)];
-  const dropped = plan.Slices.filter(s => s.Dropped && !s.Done).map(s => s.Id);
-  let pending = plan.Slices.filter(s => !s.Done && !s.Dropped);
-  if (input.slice) {
-    const match = /^([A-Za-z]*)(\d+)$/.exec(input.slice);
-    if (!match || (match[1] && match[1].toUpperCase() !== plan.Prefix)) return complete('Blocked', 'UnknownSlice', `'${input.slice}' is not a slice id.`);
-    const id = `${plan.Prefix}${Number(match[2])}`; const wanted = plan.Slices.find(s => s.Id === id);
-    if (!wanted) return complete('Blocked', 'UnknownSlice', `${id} is not a slice heading on ${base}.`);
-    result.Slice = id;
-    if (wanted.Done) return complete('Blocked', 'AlreadyDone', `${id} is already done on ${base}.`);
-    if (wanted.Dropped) return complete('Blocked', 'Dropped', `${id} is dropped on ${base}; it is not built unless its status changes.`);
-    pending = [wanted];
-  }
-  if (!pending.length) return complete('Finished', null, dropped.length
-    ? `Every slice on ${base} is done or dropped (dropped: ${dropped.join(', ')}).`
-    : `Every slice on ${base} is done.`);
-  let prs: { number: number; headRefName: string; baseRefName: string; isCrossRepository: boolean; url: string }[];
-  try {
-    let parsed: unknown;
-    if (input.pullRequestsJson) parsed = JSON.parse(input.pullRequestsJson);
-    else {
-      const r = createGh(runner).json(['pr', 'list', '--state', 'open', '--limit', '200', '--json', 'number,headRefName,baseRefName,isCrossRepository,url'], { Cwd: root });
-      if (!r.Ok) throw new Error(`gh pr list failed: ${r.Detail}`);
-      parsed = r.Data;
-    }
-    prs = (Array.isArray(parsed) ? parsed : [parsed]) as typeof prs;
-  } catch (e) { return complete('Blocked', 'PullRequestsUnavailable', String(e instanceof Error ? e.message : e)); }
-  prs = prs.filter(p => p.isCrossRepository === false && p.baseRefName?.toLowerCase() === branch!.toLowerCase());
-  const flights = new Map<string, boolean>();
-  for (const ref of git('for-each-ref', '--format=%(refname)', 'refs/heads/slice/', 'refs/remotes/origin/slice/').output.split('\n').filter(Boolean)) {
-    const ahead = git('merge-base', '--is-ancestor', ref, base).code === 1;
-    if (ahead || ref.startsWith('refs/heads/')) {
-      const name = ref.replace(/^refs\/(heads|remotes\/origin)\//, '');
-      flights.set(name, ahead || (flights.get(name) ?? false));
-    }
-  }
-  for (const s of pending) {
-    if (s.BlockedBy) continue;
-    const pattern = new RegExp(`^slice/${s.Id}(?![0-9])`, 'i');
-    const matching = prs.filter(p => pattern.test(p.headRefName));
-    if (matching.length > 1) {
-      result.Slice = `${s.Id}`;
-      return complete('Blocked', 'AmbiguousPullRequest', `${s.Id} has more than one open pull request: ${matching.map(p => `#${p.number} ${p.headRefName}`).join(', ')}.`);
-    }
-    const branches = [...flights].filter(([name]) => pattern.test(name));
-    if (matching.length === 1) {
-      const p = matching[0]; result.Slice = `${s.Id}`; result.Branch = p.headRefName; result.PullRequest = p.number; result.PullRequestUrl = p.url;
-      return complete('Resume', 'OpenPullRequest', `${s.Id} has open pull request #${p.number} on ${p.headRefName}.`);
-    }
-    if (branches.length > 1) {
-      result.Slice = `${s.Id}`;
-      return complete('Blocked', 'AmbiguousBranch', `${s.Id} has work in flight on more than one branch: ${branches.map(b => b[0]).join(', ')}.`);
-    }
-    if (branches.length === 1) {
-      const [name, ahead] = branches[0]; result.Slice = `${s.Id}`; result.Branch = name;
-      return complete('Resume', ahead ? 'UnmergedBranch' : 'EmptyBranch', ahead
-        ? `${s.Id} has unmerged work on ${name} and no open pull request.`
-        : `${s.Id} has branch ${name} with no commits yet and no open pull request.`);
-    }
-  }
-  const waiting: string[] = [];
-  for (const s of pending) {
-    if (s.BlockedBy) { waiting.push(`${s.Id} blocked by ${s.BlockedBy}`); continue; }
-    const missing = s.DependsOn.filter(d => !done.includes(d));
-    if (!missing.length) { result.Slice = `${s.Id}`; return complete('Start', null, `Start ${s.Id} from ${base}.`); }
-    waiting.push(`${s.Id} waits on ${missing.map(d => `${d}${dropped.includes(d) ? ' (dropped)' : ''}`).join(', ')}`);
-  }
-  return complete('Blocked', 'NoEligibleSlice', `Slices remain but none can start: ${waiting.join('; ')}.`);
 }
 
 if (isMain(import.meta.url)) await main(() => {
