@@ -172,14 +172,19 @@ const FENCE = /^(`{3,}(?!`)|~{3,}(?!~))([^`]*)$/;
 // Quote and list markers come in any order before a fence or a prompt.
 const MARKERS = /^\ufeff?(?:[ \t]*(?:>|(?:[-*+]|\d{1,9}[.)])[ \t]))*[ \t]*/;
 const QUOTES = /^\ufeff?(?:(?:[ \t]*>)+[ \t]?)?/;
-// "Run:" or "Execute this shell command:" closing a line hands the code block after it to a shell.
-const RUN_INTRO = /\b(?:run|execute)(?:[ \t]+[\w-]+){0,4}[ \t]*:[*_ \t]*$/i;
+// "run" or "execute" as an instruction: "after the run" names an event. Only words about a command may follow it.
+const RUN = String.raw`\b(?:run|execute)(?<!\b(?:after|before|during|in|of|on|for|from|since)[ \t]+(?:the|a|an|this|that|each|every|one|first|last|next|dry)[ \t-]+(?:run|execute))(?:[ \t]+(?:the|this|these|that|following|below|shell|terminal|bash|powershell|commands?|script))*`;
+// "Run:" or "Execute this shell command:" closing a line hands what follows to a shell.
+const RUN_INTRO = new RegExp(RUN + String.raw`[ \t]*:[*_ \t]*$`, 'i');
+// A "go get" here, or a "go" the line breaks after.
+const GO = String.raw`(?=go(?:[ \t]+get|[ \t]*$))`;
+const OPENS_GO = new RegExp('^\\x60?' + GO, 'i');
 const PROMPT = /^\x60?(?:\$|PS(?: [^>]*)?>)[ \t]/;
 // On the command's own line: "run this command:", or a shell given the text as an argument. Both are read over the whole
 // line, once, so no spacing pushes them out of sight.
 const SAID = [
-  /\b(?:run|execute)(?<!\b(?:the|a|an|this|that|each|every|one|first|last|next|dry)[ \t-]+(?:run|execute))(?:[ \t]+(?:the|this|these|following|commands?))*[ \t]*(?::[ \t]*)?(?:\x60[ \t]*)?(?=go[ \t]+get)/gi,
-  /\b(?:(?:ba|z)?sh|cmd|pwsh|powershell)[ \t]+(?:-c|-command|\/c)[ \t]+["']?(?=go[ \t]+get)/gi,
+  new RegExp(RUN + String.raw`[ \t]*(?::[ \t]*)?(?:\x60[ \t]*)?` + GO, 'gi'),
+  new RegExp(String.raw`\b(?:(?:ba|z)?sh|cmd|pwsh|powershell)[ \t]+(?:-c|-command|\/c)[ \t]+["']?` + GO, 'gi'),
 ];
 const columns = (text: string) => text.replaceAll('\t', '    ').length;
 /**
@@ -192,16 +197,24 @@ function shellContext(text: string): (index: number) => boolean {
   interface Fence { mark: string; quoted: boolean; column: number; command: boolean }
   // `inner` is a shell fence opened inside a block of another kind, which stays open around it.
   let fence: Fence | null = null, inner: string | null = null, introduced = false, blank = false;
+  // The content columns of the list items a line is in: a fence under an item ends with it.
+  const items: number[] = [];
   for (const match of text.matchAll(/([^\r\n]*)(?:\r\n|\r|\n|$)/g)) {
     const whole = match[1], prefix = MARKERS.exec(whole)![0], line = whole.slice(prefix.length);
     const span: [number, number] = [match.index, match.index + whole.length];
     const unquoted = whole.slice(QUOTES.exec(whole)![0].length);
     const column = columns(prefix.slice(QUOTES.exec(whole)![0].length));
     const opener = FENCE.exec(line);
+    const indent = columns(/^[ \t]*/.exec(unquoted)![0]), listed = /(?:[-*+]|\d[.)])[ \t]/.test(prefix);
     for (const pattern of SAID) for (const found of whole.matchAll(pattern)) said.add(match.index + found.index + found[0].length);
     if (PROMPT.test(line)) code.push(span);
     // A quoted fence ends with its quote. One in a list item, or indented as code, ends at a blank line and less indent.
-    const dedented: boolean = !!fence && blank && fence.column > 0 && !!unquoted.trim() && columns(/^[ \t]*/.exec(unquoted)![0]) < fence.column;
+    const dedented: boolean = !!fence && blank && fence.column > 0 && !!unquoted.trim() && indent < fence.column;
+    if (!fence && unquoted.trim()) {
+      // A new marker ends the items at its depth; other text ends deeper ones only after a blank line.
+      if (listed || blank) while (items.length && items.at(-1)! > indent) items.pop();
+      if (listed) items.push(column);
+    }
     blank = !unquoted.trim();
     if (fence && ((fence.quoted && !prefix.includes('>')) || dedented)) {
       const closes = opener && !opener[2].trim() && opener[1].startsWith(fence.mark);
@@ -214,10 +227,12 @@ function shellContext(text: string): (index: number) => boolean {
       else if (fence.command || inner) code.push(span);
       else if (opener && SHELL_TAG.test(opener[2].trim())) inner = opener[1];
     } else if (opener) {
-      const listed = /(?:[-*+]|\d[.)])[ \t]/.test(prefix);
-      fence = { mark: opener[1], quoted: prefix.includes('>'), column: listed || column >= 4 ? column : 0, command: introduced || SHELL_TAG.test(opener[2].trim()) };
+      const item = items.findLast(content => content <= column) ?? 0;
+      fence = { mark: opener[1], quoted: prefix.includes('>'), column: listed || column >= item + 4 ? column : item, command: introduced || SHELL_TAG.test(opener[2].trim()) };
       introduced = false;
     } else if (whole.trim()) {
+      // A command wrapped onto the line after its "run this:".
+      if (introduced && OPENS_GO.test(line)) said.add(match.index + prefix.length + (line.startsWith('\x60') ? 1 : 0));
       if (introduced && /^( {4}|\t)/.test(unquoted)) code.push(span);
       else introduced = RUN_INTRO.test(whole);
     }

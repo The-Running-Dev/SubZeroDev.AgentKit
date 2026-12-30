@@ -1457,10 +1457,12 @@ A report states separately: `completeness.complete` (every captured file was ins
 
 **"go get".** In prose, "go get" before a plain English object ("go get approval") is not a command.
 In a shell context it always is, whatever follows: a fence tagged as a shell's (also quoted, listed,
-unclosed or inside another fence), a code block introduced by a line ending "run:" or "execute ...:",
-a line opening on a `$` or `PS>` prompt, or text straight after "run" or "execute ..." or a shell's
-`-c`, `-Command` or `/c`. An untagged or indented block that none of these introduces is read as
-before.
+unclosed or inside another fence), a code block or wrapped line that follows a line ending "run:",
+"execute this shell command:" or the like, a line opening on a `$` or `PS>` prompt, or text straight
+after such a "run" or "execute", or after a shell's `-c`, `-Command` or `/c`. Only words about a
+command may stand between the verb and the colon, and "after the run" and the like name no command. A
+fence under a list item ends at a blank line followed by less indent. An untagged or indented block
+that none of these introduces is read as before.
 
 Links are Markdown links, reference definitions, footnote targets that hold a path, `href`, `src`,
 `srcset`, `poster` and autolinks of any scheme, inside code as well as prose. A reference definition
