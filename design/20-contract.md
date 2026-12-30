@@ -1461,7 +1461,7 @@ unclosed or inside another fence), a code block or wrapped line that follows a l
 "execute this shell command:" or the like, a line opening on a `$` or `PS>` prompt, or text straight
 after such a "run" or "execute", or after a shell's `-c`, `-Command` or `/c`. Only words about a
 command may stand between the verb and the colon, and "after the run" and the like name no command. A
-fence under a list item ends at a blank line followed by less indent. An untagged or indented block
+fence under a list item ends at a blank line followed by less indent; a heading, rule, fence, quote or HTML block ends the list itself. An untagged or indented block
 that none of these introduces is read as before.
 
 Links are Markdown links, reference definitions, footnote targets that hold a path, `href`, `src`,

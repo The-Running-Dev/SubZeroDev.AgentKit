@@ -173,7 +173,7 @@ const FENCE = /^(`{3,}(?!`)|~{3,}(?!~))([^`]*)$/;
 const MARKERS = /^\ufeff?(?:[ \t]*(?:>|(?:[-*+]|\d{1,9}[.)])[ \t]))*[ \t]*/;
 const QUOTES = /^\ufeff?(?:(?:[ \t]*>)+[ \t]?)?/;
 // "run" or "execute" as an instruction: "after the run" names an event. Only words about a command may follow it.
-const RUN = String.raw`\b(?:run|execute)(?<!\b(?:after|before|during|in|of|on|for|from|since)[ \t]+(?:the|a|an|this|that|each|every|one|first|last|next|dry)[ \t-]+(?:run|execute))(?:[ \t]+(?:the|this|these|that|following|below|shell|terminal|bash|powershell|commands?|script))*`;
+const RUN = String.raw`\b(?:run|execute)(?<!\b(?:after|before|during|in|of|on|for|from|since)[ \t]+(?:(?:the|a|an|this|that|each|every|one)[ \t]+(?:(?:first|last|next|dry)[ \t-]+)?|(?:first|last|next|dry)[ \t-]+)(?:run|execute))(?:[ \t]+(?:the|this|these|that|following|below|shell|terminal|bash|powershell|commands?|script))*(?:[ \t]+(?:in|from|inside)(?:[ \t]+(?:the|a|an|your|this|that))?(?:[ \t]+(?:new|same|project|repo|repository))?[ \t]+(?:terminal|shell|console|bash|powershell|prompt|command[ \t]+(?:line|prompt)|root|directory|folder))?`;
 // "Run:" or "Execute this shell command:" closing a line hands what follows to a shell.
 const RUN_INTRO = new RegExp(RUN + String.raw`[ \t]*:[*_ \t]*$`, 'i');
 // A "go get" here, or a "go" the line breaks after.
@@ -186,6 +186,8 @@ const SAID = [
   new RegExp(RUN + String.raw`[ \t]*(?::[ \t]*)?(?:\x60[ \t]*)?` + GO, 'gi'),
   new RegExp(String.raw`\b(?:(?:ba|z)?sh|cmd|pwsh|powershell)[ \t]+(?:-c|-command|\/c)[ \t]+["']?` + GO, 'gi'),
 ];
+// A block that ends a list with no blank line before it: a heading, a rule, a fence or an HTML block.
+const BREAKS = /^[ \t]*(?:#{1,6}(?:[ \t]|$)|<[a-z!/]|(?:[-*_][ \t]*){3,}$)/i;
 const columns = (text: string) => text.replaceAll('\t', '    ').length;
 /**
  * Whether the command at an offset is shell code: in a fence tagged as a shell's, in a block a "run this:" line
@@ -199,6 +201,7 @@ function shellContext(text: string): (index: number) => boolean {
   let fence: Fence | null = null, inner: string | null = null, introduced = false, blank = false;
   // The content columns of the list items a line is in: a fence under an item ends with it.
   const items: number[] = [];
+  let wasQuoted = false;
   for (const match of text.matchAll(/([^\r\n]*)(?:\r\n|\r|\n|$)/g)) {
     const whole = match[1], prefix = MARKERS.exec(whole)![0], line = whole.slice(prefix.length);
     const span: [number, number] = [match.index, match.index + whole.length];
@@ -211,10 +214,12 @@ function shellContext(text: string): (index: number) => boolean {
     // A quoted fence ends with its quote. One in a list item, or indented as code, ends at a blank line and less indent.
     const dedented: boolean = !!fence && blank && fence.column > 0 && !!unquoted.trim() && indent < fence.column;
     if (!fence && unquoted.trim()) {
-      // A new marker ends the items at its depth; other text ends deeper ones only after a blank line.
-      if (listed || blank) while (items.length && items.at(-1)! > indent) items.pop();
-      if (listed) items.push(column);
+      // A new marker ends the items at its depth, as does a block that needs no blank line; other text only after one.
+      const rule = BREAKS.test(unquoted), breaks = rule || Boolean(opener) || (prefix.includes('>') && !wasQuoted);
+      if (listed || blank || breaks) while (items.length && items.at(-1)! > indent) items.pop();
+      if (listed && !rule) items.push(column);
     }
+    wasQuoted = prefix.includes('>');
     blank = !unquoted.trim();
     if (fence && ((fence.quoted && !prefix.includes('>')) || dedented)) {
       const closes = opener && !opener[2].trim() && opener[1].startsWith(fence.mark);
