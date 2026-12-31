@@ -671,9 +671,12 @@ export function quotingSafely<T>(home: string, record: RunRecord, act: () => T, 
   try { return act(); }
   catch (error) {
     // A refusal from reading the worktree, or a file system error on the way, which names the path it failed on.
-    if (error instanceof Refusal && !['SnapshotUnreadable', 'GitFailed'].includes(error.Code)) throw error;
+    if (error instanceof Refusal && !['SnapshotUnreadable', 'GitFailed', 'NotOwner'].includes(error.Code)) throw error;
     const keys = keysFor(home, record, held);
-    const said = keys ? scrubAll((error as Error).message, keys) : 'The worktree could not be read. The details are withheld, since a key used in it can no longer be read; git status in the worktree shows why.';
+    const withheld = 'The details are withheld, since a key used in this worktree can no longer be read';
+    const said = keys ? scrubAll((error as Error).message, keys)
+      : error instanceof Refusal && error.Code === 'NotOwner' ? `The worktree of run ${record.Run} is not used, and nothing was changed. ${withheld}; git worktree list in the repository shows what is registered.`
+      : `The worktree could not be read. ${withheld}; git status in the worktree shows why.`;
     if (said === (error as Error).message) throw error;
     throw error instanceof Refusal ? new Refusal(error.Code, said) : new Error(said);
   }
@@ -1044,6 +1047,9 @@ function forgetWorktree(repository: string, w: string, runner?: Runner): void {
 
 /** Makes the worktree for a run that has none or a half-made one. Content that cannot be shown disposable stays. */
 function ensureWorktree(home: string, record: RunRecord, runner?: Runner): void {
+  quotingSafely(home, record, () => makeWorktree(home, record, runner));
+}
+function makeWorktree(home: string, record: RunRecord, runner?: Runner): void {
   const w = wt(record);
   let there = true;
   try { if (!lstatSync(w).isDirectory()) throw refuseReplace(w, 'it is not a folder'); }
@@ -1167,10 +1173,10 @@ export function openRun(home: string, repoRoot: string, request: Request, engine
       if (attemptsLeft(open) === 0) throw new Refusal('AttemptsSpent', `Run ${open.Run} for '${request.Work}' has used its ${open.Trial ? 'one attempt' : 'two attempts'}; --again continues it in its worktree.`);
       // A worktree that --remove took away is made again, on the branch, so the work starts from where the branch is.
       if (open.Worktree !== null && !occupied(open.Worktree)) ensureWorktree(home, open, deps.Runner);
-      else if (open.Worktree !== null) {
-        const found = ownership(open, open.Worktree, deps.Runner);
+      else if (open.Worktree !== null) quotingSafely(home, open, () => {
+        const found = ownership(open, open.Worktree as string, deps.Runner);
         if (found.Kind !== 'Own') throw new Refusal('NotOwner', `The worktree ${open.Worktree} of run ${open.Run} is not used: ${found.Why}. Nothing was changed.`);
-      }
+      });
       return { State: 'Open', Run: open };
     }
     if (!open && pending[0]) return { State: 'Undelivered', Run: pending[0] };
@@ -1185,17 +1191,19 @@ export function openRun(home: string, repoRoot: string, request: Request, engine
     if (deps.Again && earlier && !stuck) {
       // Write 1: the new run, naming the path and holding Takes.
       const w = earlier.Worktree;
-      if (w !== null && occupied(w) && !worktreeMatches(earlier, deps.Runner)) {
-        const found = ownership(earlier, w, deps.Runner);
-        throw new Refusal('NotOwner', `The worktree ${w} ${found.Kind === 'Own' ? `is not on branch '${earlier.Branch}'` : `is not this run's: ${found.Why}`}; it was not taken over.`);
-      }
-      if (request.Branch !== earlier.Branch) {
-        throw new Refusal('OpenRunMismatch', `Run ${earlier.Run} is on branch '${earlier.Branch}' and --again continues it there; this request names '${request.Branch}'.`);
-      }
-      const owner = branchOwner(earlier.Repository, request.Branch, deps.Runner);
-      if (owner && (w === null || pathKey(owner) !== pathKey(w))) {
-        throw new Refusal('NotOwner', `Branch '${request.Branch}' is checked out in ${owner}, which is not this run's worktree; it was not taken over.`);
-      }
+      quotingSafely(home, earlier, () => {
+        if (w !== null && occupied(w) && !worktreeMatches(earlier, deps.Runner)) {
+          const found = ownership(earlier, w, deps.Runner);
+          throw new Refusal('NotOwner', `The worktree ${w} ${found.Kind === 'Own' ? `is not on branch '${earlier.Branch}'` : `is not this run's: ${found.Why}`}; it was not taken over.`);
+        }
+        if (request.Branch !== earlier.Branch) {
+          throw new Refusal('OpenRunMismatch', `Run ${earlier.Run} is on branch '${earlier.Branch}' and --again continues it there; this request names '${request.Branch}'.`);
+        }
+        const owner = branchOwner(earlier.Repository, request.Branch, deps.Runner);
+        if (owner && (w === null || pathKey(owner) !== pathKey(w))) {
+          throw new Refusal('NotOwner', `Branch '${request.Branch}' is checked out in ${owner}, which is not this run's worktree; it was not taken over.`);
+        }
+      });
       const record = blankRun(repoRoot, request, engine, trial);
       const folder = runFolderOf(home, record.Run);
       record.Worktree = w ?? join(folder, 'worktree');
@@ -1399,19 +1407,34 @@ export function repositoryOf(url: string): string | null {
     ?? /^(?:[^\/\\@:]+@)?([^\/\\:]{2,}):([^\/]+)\/([^\/]+?)(?:\.git)?\/?$/.exec(url);
   return found ? `${found[1]}/${found[2]}/${found[3]}`.toLowerCase() : null;
 }
+/** The program git's ssh command names, when all it adds cannot change where a connection goes; else null. */
+function sshProgram(command: string): string | null {
+  if (!command) return 'ssh';
+  return /^("?(?:[^"\s]*[\\/])?ssh(?:\.exe)?"?)(?:\s+(?:-i\s+\S+|-v+|-o\s+IdentitiesOnly=yes))*\s*$/i.exec(command)?.[1].replace(/"/g, '') ?? null;
+}
 /**
- * The URL with an SSH host alias (`git@github-work:o/r`) replaced by the host ssh would connect to, as `ssh -G` says.
- * A host that is a real name is kept, unless it stands for github.com: an ssh config may send it to a bare address.
+ * The URL with an SSH host alias (`git@github-work:o/r`) replaced by the host ssh would connect to, as `ssh -G` says
+ * for the URL's own user and port, which an ssh config may match on. A host that is a real name is kept, unless it
+ * stands for github.com: a config may send it to a bare address. Empty where which server is meant is not known.
  */
-function unaliased(url: string, runner: Runner): string {
-  const found = /^(ssh:\/\/(?:[^\/@]*@)?)([^\/:]+)(.*)$/i.exec(url) ?? (url.includes('://') ? null : /^((?:[^\/\\@:]+@)?)([^\/\\:]{2,})(:.*)$/.exec(url));
-  if (!found || found[2].startsWith('-')) return url;
-  const [, before, host, after] = found;
-  const said = runner('ssh', ['-G', host], { timeout: 30_000 });
+function unaliased(url: string, sshCommand: string, runner: Runner): string {
+  const uri = /^ssh:\/\/(?:([^\/@]*)@)?([^\/:\[\]]+)(?::(\d+))?(\/.*)?$/i.exec(url);
+  const scp = uri || url.includes('://') ? null
+    : /^\[(?:([^\/\\@:\]]+)@)?([^\/\\:\]]+)(?::(\d+))?\]:(.*)$/.exec(url) ?? /^(?:([^\/\\@:]+)@)?([^\/\\:]{2,}):()(.*)$/.exec(url);
+  // The plain scp form has no port, so its groups are user, host, an empty one and the path.
+  const found = uri ?? scp;
+  if (!found) return url;
+  const [, user = '', host, port = '', path = ''] = found;
+  const written = (name: string) => uri ? `ssh://${name}${path}` : `${name}:${path}`;
+  const program = sshProgram(sshCommand);
+  if (!program || host.startsWith('-') || user.startsWith('-') || user.includes('%')) return '';
+  const said = runner(program, ['-G', ...(port ? ['-p', port] : []), user ? `${user}@${host}` : host], { timeout: 30_000 });
   let real = (said.code === 0 && /^hostname (\S+)\r?$/mi.exec(said.stdout)?.[1]) || host;
   if (real.toLowerCase() === 'ssh.github.com') real = 'github.com';
-  const alias = !host.includes('.') && !/^[\d.]+$|:/.test(real);
-  return alias || real.toLowerCase() === 'github.com' || host.toLowerCase() === 'ssh.github.com' ? `${before}${real}${after}` : url;
+  const bare = /^[\d.]+$|:/.test(real), from = host.toLowerCase(), to = real.toLowerCase();
+  if (to === 'github.com' || from === 'ssh.github.com' || (!host.includes('.') && !bare)) return written(real);
+  // github.com sent to another named server: the written name is not where the branch goes.
+  return from === 'github.com' && to !== from && !bare ? '' : written(host);
 }
 /**
  * Where this run's pull request can be. `Head` is the repository its branch is pushed to. `Bases` are the ones it may
@@ -1425,7 +1448,9 @@ function intended(record: RunRecord, runner: Runner): { Heads: string[]; Bases: 
     return r.code === 0 ? r.stdout.trim().split(/\r?\n/)[0] : '';
   };
   const configured = (name: string) => said(['config', '--get', name]);
-  const url = (remote: string, ...more: string[]) => repositoryOf(unaliased(said(['remote', 'get-url', ...more, remote]), runner));
+  // The order git takes them in. A program that is not ssh may connect anywhere.
+  const sshCommand = process.env.GIT_SSH_COMMAND || configured('core.sshCommand') || (process.env.GIT_SSH ?? '');
+  const url = (remote: string, ...more: string[]) => repositoryOf(unaliased(said(['remote', 'get-url', ...more, remote]), sshCommand, runner));
   // branch.<b>.remote may only be what the branch was started from (`upstream/main`), so unless a push remote is
   // configured, both it and origin are places the branch can have gone.
   const chosen = configured(`branch.${record.Branch}.pushRemote`) || configured('remote.pushDefault');
@@ -1668,34 +1693,36 @@ export function removeRun(home: string, id: string, discard: boolean, deps: Open
       catch (error) { if (!(discard && taker.Run === id && error instanceof Refusal && readRun(home, taker.Takes as string)?.State === 'Superseded')) throw error; }
     }
     const record = runOf(home, id);
-    if (record.State === 'Superseded' || record.Worktree === null || listRuns(home).some(r => r.Run !== id && r.State === 'Preparing' && r.Takes === id)) {
-      throw new Refusal('NotOwner', `Run ${id} does not own its worktree${record.Previous ? '' : ''}; remove it through the run that does.`);
-    }
-    noRunning(record);
-    const w = record.Worktree;
-    if (occupied(w)) {
-      // Never removed, --discard or not: a repository that is not this run's.
-      const found = ownership(record, w, deps.Runner);
-      if (found.Kind === 'Foreign' || found.Kind === 'Unknown') throw new Refusal('NotOwner', `The worktree ${w} was not removed: ${found.Why}. Nothing was changed; move it away yourself if it should not be there.`);
-      if (found.Kind === 'Incomplete' && !discard) throw new Refusal('WorktreeDirty', `git could not read the worktree ${w} (${found.Why}), so it cannot be shown clean; --discard throws it away.`);
-      let status: ReturnType<typeof statusOf>;
-      try { status = statusOf(w); } catch (error) { if (error instanceof Refusal) throw error; status = { code: 128, stdout: '', stderr: errorCode(error), found: true }; }
-      if (status.code !== 0 && !discard) {
-        throw new Refusal('WorktreeDirty', `git could not read the worktree ${w} (${(status.stderr.trim() || status.stdout.trim()).split('\n')[0]}), so it cannot be shown clean; --discard throws it away.`);
+    quotingSafely(home, record, () => {
+      if (record.State === 'Superseded' || record.Worktree === null || listRuns(home).some(r => r.Run !== id && r.State === 'Preparing' && r.Takes === id)) {
+        throw new Refusal('NotOwner', `Run ${id} does not own its worktree${record.Previous ? '' : ''}; remove it through the run that does.`);
       }
-      if (status.code === 0 && status.stdout.trim() && !discard) {
-        throw new Refusal('WorktreeDirty', `The worktree ${w} has uncommitted changes (${sayable(home, record, status.stdout.trim().split('\n')[0].trim())}); --discard throws them away.`);
+      noRunning(record);
+      const w = record.Worktree;
+      if (occupied(w)) {
+        // Never removed, --discard or not: a repository that is not this run's.
+        const found = ownership(record, w, deps.Runner);
+        if (found.Kind === 'Foreign' || found.Kind === 'Unknown') throw new Refusal('NotOwner', `The worktree ${w} was not removed: ${found.Why}. Nothing was changed; move it away yourself if it should not be there.`);
+        if (found.Kind === 'Incomplete' && !discard) throw new Refusal('WorktreeDirty', `git could not read the worktree ${w} (${found.Why}), so it cannot be shown clean; --discard throws it away.`);
+        let status: ReturnType<typeof statusOf>;
+        try { status = statusOf(w); } catch (error) { if (error instanceof Refusal) throw error; status = { code: 128, stdout: '', stderr: errorCode(error), found: true }; }
+        if (status.code !== 0 && !discard) {
+          throw new Refusal('WorktreeDirty', `git could not read the worktree ${w} (${(status.stderr.trim() || status.stdout.trim()).split('\n')[0]}), so it cannot be shown clean; --discard throws it away.`);
+        }
+        if (status.code === 0 && status.stdout.trim() && !discard) {
+          throw new Refusal('WorktreeDirty', `The worktree ${w} has uncommitted changes (${sayable(home, record, status.stdout.trim().split('\n')[0].trim())}); --discard throws them away.`);
+        }
+        const overlooked = status.code === 0 && !discard ? unwatched(w) : null;
+        if (overlooked) throw new Refusal('WorktreeDirty', `git was told not to look at ${sayable(home, record, overlooked)} in ${w}, so it cannot be shown clean; --discard throws it away.`);
+        const gone = gitIn(record.Repository, ['worktree', 'remove', '--force', w], deps.Runner, { LC_ALL: 'C' });
+        if (gone.code !== 0 && !discard && /locked working tree/.test(gone.stderr)) throw new Refusal('WorktreeDirty', `The worktree ${w} is locked, so it was not removed: ${noUserinfo(gone.stderr.trim())}`);
+        removePath(w, { Recursive: true, Force: true });
+        if (gone.code !== 0) {
+          if (discard) gitIn(record.Repository, ['worktree', 'unlock', w], deps.Runner);
+          forgetWorktree(record.Repository, w, deps.Runner);
+        }
       }
-      const overlooked = status.code === 0 && !discard ? unwatched(w) : null;
-      if (overlooked) throw new Refusal('WorktreeDirty', `git was told not to look at ${sayable(home, record, overlooked)} in ${w}, so it cannot be shown clean; --discard throws it away.`);
-      const gone = gitIn(record.Repository, ['worktree', 'remove', '--force', w], deps.Runner, { LC_ALL: 'C' });
-      if (gone.code !== 0 && !discard && /locked working tree/.test(gone.stderr)) throw new Refusal('WorktreeDirty', `The worktree ${w} is locked, so it was not removed: ${noUserinfo(gone.stderr.trim())}`);
-      removePath(w, { Recursive: true, Force: true });
-      if (gone.code !== 0) {
-        if (discard) gitIn(record.Repository, ['worktree', 'unlock', w], deps.Runner);
-        forgetWorktree(record.Repository, w, deps.Runner);
-      }
-    }
+    });
     return record;
   } finally { release(); }
 }
