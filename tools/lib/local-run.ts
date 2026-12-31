@@ -340,10 +340,10 @@ export function snapshotFiles(worktree: string, runner: Runner = run): Record<st
   return byName(map);
 }
 /** Size and time of every ignored path (node_modules, caches), keyed `ignored:<path>`, so a change there shows in ChangedFiles though the snapshot skips ignored paths. */
-export function ignoredFiles(worktree: string): Record<string, string> {
-  const shown = new Set(listedFiles(worktree, false));
+export function ignoredFiles(worktree: string, runner: Runner = run): Record<string, string> {
+  const shown = new Set(listedFiles(worktree, false, runner));
   const map = new Map<string, string>();
-  for (const file of listedFiles(worktree, true)) {
+  for (const file of listedFiles(worktree, true, runner)) {
     if (shown.has(file)) continue;
     try { const s = statSync(join(worktree, file)); map.set(`ignored:${file}`, `${s.size}:${s.mtimeMs}`); } catch { map.set(`ignored:${file}`, 'deleted'); }
   }
@@ -373,7 +373,7 @@ export function treeOf(worktree: string, runner: Runner = run, failed?: (why: st
   try {
     if (step('read-tree', 'HEAD') === null || step('add', '-A') === null) return null;
     // Where the file system has no executable bit, the real index is what says it, so it is carried over.
-    const real = indexModes(worktree);
+    const real = indexModes(worktree, runner);
     if (!real.FromDisk) {
       const listed = step('ls-files', '-s', '-z');
       if (listed === null) return null;
@@ -797,7 +797,7 @@ function measureEnd(home: string, record: RunRecord, attempt: Attempt, outcome: 
   try {
     files = snapshotFiles(wt(record));
     attempt.ChangedFiles = changedBetween(readStartFiles(home, record, attempt.Number), files).filter(f => !f.startsWith('ignored:'));
-    attempt.ChangedFiles = changedBetween(readStartFiles(home, record, attempt.Number), { ...files, ...ignoredFiles(wt(record)) });
+    attempt.ChangedFiles = changedBetween(readStartFiles(home, record, attempt.Number), { ...files, ...ignoredFiles(wt(record), runner) });
   } catch (error) {
     if (!(error instanceof Refusal) || error.Code !== 'SnapshotUnreadable') throw error;
     detail = `${detail} ${files ? 'Its ignored files were not all read' : 'No snapshot of its end state was recorded'}: ${error.message}`.trim();
@@ -1303,7 +1303,7 @@ function reviewProblem(record: RunRecord): { Code: 'ReviewMissing' | 'ReviewStal
 }
 
 /** The reviewer read the diff of what the worktree holds now, after the latest attempt. */
-export function reviewRun(home: string, id: string, reviewer: string, snapshot: string, now: () => Date = () => new Date(), api: ProcessApi = systemProcesses): RunRecord {
+export function reviewRun(home: string, id: string, reviewer: string, snapshot: string, now: () => Date = () => new Date(), api: ProcessApi = systemProcesses, runner: Runner = run): RunRecord {
   return underPrepareLock(home, id, api, record => {
     if (record.State !== 'Open') throw new Refusal('NotOpen', `Run ${id} is ${record.State}, not Open; there is nothing to review.`);
     noRunning(record);
@@ -1313,7 +1313,7 @@ export function reviewRun(home: string, id: string, reviewer: string, snapshot: 
     if (live.Head !== latest.StartHead) throw new Refusal('ReviewStale', `The head of ${wt(record)} is no longer ${latest.StartHead}, where attempt ${latest.Number} started, so its diff is not the whole change; put the commits back as changes (git reset --soft) and review again.`);
     if (snapshot !== live.Snapshot) throw new Refusal('ReviewStale', `Snapshot ${snapshot} is not what the worktree holds now (${live.Snapshot}); read the diff as it is now and record that.`);
     let why = '';
-    const tree = quotingSafely(home, record, () => treeOf(wt(record), run, said => { why = said; }));
+    const tree = quotingSafely(home, record, () => treeOf(wt(record), runner, said => { why = said; }));
     if (!tree) throw new Refusal('ReviewStale', `The tree of ${wt(record)} could not be written, so the review was not recorded: ${sayable(home, record, why)}`);
     if (quotingSafely(home, record, () => liveState(record, latest)).Snapshot !== snapshot) throw new Refusal('ReviewStale', `The worktree of run ${id} could not be read as one unchanged state while the review was recorded; try again.`);
     record.DiffReviewedAt = now().toISOString(); record.ReviewedSnapshot = snapshot;
@@ -1407,21 +1407,24 @@ export function repositoryOf(url: string): string | null {
     ?? /^(?:[^\/\\@:]+@)?([^\/\\:]{2,}):([^\/]+)\/([^\/]+?)(?:\.git)?\/?$/.exec(url);
   return found ? `${found[1]}/${found[2]}/${found[3]}`.toLowerCase() : null;
 }
-// git hands the command to a shell, so only words a shell takes exactly as written are read: no line break, no
-// backslash that quotes anything, and nothing a shell would expand or act on.
-const DOUBLE = String.raw`"(?:[^"$\x60\\\r\n]|\\(?!["\\$\x60\r\n]))*"`;
+// git hands the command to a shell, so only words are read whose value is certain: no line break, nothing a shell
+// would expand or act on, and no backslash that quotes anything but another backslash.
+const DOUBLE = String.raw`"(?:[^"$\x60\\\r\n]|\\\\|\\(?!["\\$\x60\r\n]))*"`;
 const SINGLE = String.raw`'[^'\r\n]*'`;
-const BARE = String.raw`[^\s"';&|$\x60()<>\\{}*?\[\]#]`;
+const BARE = String.raw`(?:[^\s"';&|$\x60()<>\\{}*?\[\]#]|\\\\)`;
 const WORD = `(?:${DOUBLE}|${SINGLE}|${BARE}+)`;
 // Settings that decide how a connection is made or trusted, and not where it goes.
 const HARMLESS = 'BatchMode|ConnectTimeout|IdentitiesOnly|LogLevel|ServerAliveCountMax|ServerAliveInterval|StrictHostKeyChecking|UserKnownHostsFile';
-const PLAIN_SSH = new RegExp(String.raw`^("(?:[^"$\x60\r\n]*(?:\/|\\(?!["\\])))?ssh(?:\.exe)?"|'(?:[^'\r\n]*[\\/])?ssh(?:\.exe)?'|(?:${BARE}*\/)?ssh(?:\.exe)?)` +
+// The program's name may end a path written with either separator; unquoted, a backslash separator is written twice.
+const PLAIN_SSH = new RegExp(String.raw`^("(?:[^"$\x60\\\r\n]|\\\\|\\(?!["\\$\x60\r\n]))*?(?<=["\\/])ssh(?:\.exe)?"|'(?:[^'\r\n]*[\\/])?ssh(?:\.exe)?'|(?:${BARE}*?(?:\/|\\\\))?ssh(?:\.exe)?)` +
   String.raw`(?:[ \t]+(?:-i[ \t]+${WORD}|-v+|-o[ \t]*(?:${HARMLESS})=${WORD}))*[ \t]*$`, 'i');
-/** The program git's ssh command names, when all it adds cannot change where a connection goes; else null. */
+/** The program git's `core.sshCommand` or GIT_SSH_COMMAND names, when all it adds cannot change where a connection goes; else null. */
 function sshProgram(command: string): string | null {
   if (!command) return 'ssh';
-  const program = PLAIN_SSH.exec(command)?.[1];
-  return program ? program.replace(/^(["'])(.*)\1$/, '$2') : null;
+  const word = PLAIN_SSH.exec(command)?.[1];
+  if (!word) return null;
+  if (word.startsWith("'")) return word.slice(1, -1);
+  return (word.startsWith('"') ? word.slice(1, -1) : word).replaceAll('\\\\', '\\');
 }
 /**
  * The URL with an SSH host alias (`git@github-work:o/r`) replaced by the host ssh would connect to, as `ssh -G` says
@@ -1429,7 +1432,7 @@ function sshProgram(command: string): string | null {
  * config sends it to a bare address, unless it stands for github.com. Empty where which server is meant is not
  * known: ssh gives no answer, or sends a real name to a different one.
  */
-function unaliased(url: string, sshCommand: string, runner: Runner): string {
+function unaliased(url: string, program: string | null, runner: Runner): string {
   const uri = /^ssh:\/\/(?:([^\/@]*)@)?([^\/:\[\]]+)(?::(\d+))?(\/.*)?$/i.exec(url);
   const scp = uri || url.includes('://') ? null
     : /^\[(?:([^\/\\@:\]]+)@)?([^\/\\:\]]+)(?::(\d+))?\]:(.*)$/.exec(url) ?? /^(?:([^\/\\@:]+)@)?([^\/\\:]{2,}):()(.*)$/.exec(url);
@@ -1438,7 +1441,6 @@ function unaliased(url: string, sshCommand: string, runner: Runner): string {
   if (!found) return url;
   const [, user = '', host, port = '', path = ''] = found;
   const written = (name: string) => uri ? `ssh://${name}${path}` : `${name}:${path}`;
-  const program = sshProgram(sshCommand);
   if (!program || host.startsWith('-') || user.startsWith('-') || user.includes('%')) return '';
   const said = runner(program, ['-G', ...(port ? ['-p', port] : []), user ? `${user}@${host}` : host], { timeout: 30_000 });
   let real = said.code === 0 ? /^hostname (\S+)\r?$/mi.exec(said.stdout)?.[1] : undefined;
@@ -1465,12 +1467,15 @@ function intended(record: RunRecord, runner: Runner): { Heads: string[]; Bases: 
   const command = gitIn(record.Repository, ['config', '--get', 'core.sshCommand'], runner);
   if (command.noStatus) throw new Refusal('GitFailed', `git config --get core.sshCommand failed (${command.code}): ${noUserinfo(command.stderr.trim())}`);
   // The order git takes them in. A program that is not ssh may connect anywhere.
-  const sshCommand = process.env.GIT_SSH_COMMAND || (command.code === 0 ? command.stdout.replace(/\r?\n$/, '') : '') || (process.env.GIT_SSH ? `"${process.env.GIT_SSH}"` : '');
+  const shell = process.env.GIT_SSH_COMMAND || (command.code === 0 ? command.stdout.replace(/\r?\n$/, '') : '');
+  // GIT_SSH is one program's name, run with no shell, so it is judged and run as it stands.
+  const literal = shell ? '' : process.env.GIT_SSH ?? '';
+  const ssh = !literal ? sshProgram(shell) : /(?:^|[\\/])ssh(?:\.exe)?$/i.test(literal) && !/["']/.test(literal) ? literal : null;
   // A remote whose server is not known is not the same as no remote: leaving it out would answer from the others alone.
   const doubted = new Set<string>();
   const url = (remote: string, ...more: string[]) => {
     const written = said(['remote', 'get-url', ...more, remote]);
-    const real = unaliased(written, sshCommand, runner);
+    const real = unaliased(written, ssh, runner);
     const repository = repositoryOf(real);
     // An SSH URL in a form that is not read here still names a server. A local path names none.
     if (written && (!real || (!repository && /^(?:(?:git\+)?ssh(?:\+git)?:\/\/|[^\/\\:]{2,}:(?!\/\/))/i.test(written)))) doubted.add(remote);
