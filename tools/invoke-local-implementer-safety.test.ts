@@ -1036,3 +1036,27 @@ for (const [name, arrange, runner, said] of [
     assert.match(await unchanged(r, id, w, () => remove({ ...r.Deps, Runner: runner }, id, false), 'WorktreeDirty'), said);
   }));
 }
+
+for (const [name, command] of [
+  ['an escaped quote that splices in an option', String.raw`ssh -i "a\" -i " -oHostName=evil.example.com -i " -i "\"`],
+  ['an escaped quote that splices in a command', String.raw`ssh -i "a\" -i " ; /tmp/evil -i " -i "\"`],
+  ['a brace expansion', 'ssh -i {k,-oHostName=evil.example.com}'],
+  ['a second line', 'ssh\n/tmp/evil'],
+] as const) {
+  test(`A06 an ssh command with ${name} is not plain ssh`, () => committed(async (r, id, commit) => {
+    git(r.Repo, 'remote', 'set-url', 'origin', 'git@gh:o/r.git');
+    git(r.Repo, 'config', 'core.sshCommand', command);
+    await refused(() => delivered({ ...r.Deps, Runner: sshBy(() => 'github.com', ghBoth(commit)) }, id, commit, '7'), 'DeliveryUnverified');
+  }));
+}
+
+for (const url of ['git@github.com:/me/r.git', 'git+ssh://git@github.com/me/r.git']) {
+  test(`A06 an SSH remote written as ${url} is unknown, not absent`, () => committed(async (r, id, commit) => {
+    git(r.Repo, 'remote', 'set-url', 'origin', url);
+    git(r.Repo, 'remote', 'add', 'upstream', 'https://github.com/o/r.git');
+    git(r.Repo, 'config', 'branch.work/w1.remote', 'upstream');
+    const deps = { ...r.Deps, Runner: sshBy((_user, _port, host) => host, ghBoth(commit)) };
+    await refused(() => show(deps, id), 'GhFailed');
+    await refused(() => delivered(deps, id, commit, '7'), 'DeliveryUnverified');
+  }));
+}

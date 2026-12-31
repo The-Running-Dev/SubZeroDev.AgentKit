@@ -1407,12 +1407,16 @@ export function repositoryOf(url: string): string | null {
     ?? /^(?:[^\/\\@:]+@)?([^\/\\:]{2,}):([^\/]+)\/([^\/]+?)(?:\.git)?\/?$/.exec(url);
   return found ? `${found[1]}/${found[2]}/${found[3]}`.toLowerCase() : null;
 }
-/** A shell word that holds nothing the shell would act on. */
-const WORD = String.raw`(?:"[^"$\x60]*"|'[^']*'|[^\s"';&|$\x60()<>]+)`;
+// git hands the command to a shell, so only words a shell takes exactly as written are read: no line break, no
+// backslash that quotes anything, and nothing a shell would expand or act on.
+const DOUBLE = String.raw`"(?:[^"$\x60\\\r\n]|\\(?!["\\$\x60\r\n]))*"`;
+const SINGLE = String.raw`'[^'\r\n]*'`;
+const BARE = String.raw`[^\s"';&|$\x60()<>\\{}*?\[\]#]`;
+const WORD = `(?:${DOUBLE}|${SINGLE}|${BARE}+)`;
 // Settings that decide how a connection is made or trusted, and not where it goes.
 const HARMLESS = 'BatchMode|ConnectTimeout|IdentitiesOnly|LogLevel|ServerAliveCountMax|ServerAliveInterval|StrictHostKeyChecking|UserKnownHostsFile';
-const PLAIN_SSH = new RegExp(String.raw`^("(?:[^"$\x60]*[\\/])?ssh(?:\.exe)?"|'(?:[^']*[\\/])?ssh(?:\.exe)?'|(?:[^\s"';&|$\x60()<>]*[\\/])?ssh(?:\.exe)?)` +
-  String.raw`(?:\s+(?:-i\s+${WORD}|-v+|-o\s*(?:${HARMLESS})=${WORD}))*\s*$`, 'i');
+const PLAIN_SSH = new RegExp(String.raw`^("(?:[^"$\x60\r\n]*(?:\/|\\(?!["\\])))?ssh(?:\.exe)?"|'(?:[^'\r\n]*[\\/])?ssh(?:\.exe)?'|(?:${BARE}*\/)?ssh(?:\.exe)?)` +
+  String.raw`(?:[ \t]+(?:-i[ \t]+${WORD}|-v+|-o[ \t]*(?:${HARMLESS})=${WORD}))*[ \t]*$`, 'i');
 /** The program git's ssh command names, when all it adds cannot change where a connection goes; else null. */
 function sshProgram(command: string): string | null {
   if (!command) return 'ssh';
@@ -1457,15 +1461,20 @@ function intended(record: RunRecord, runner: Runner): { Heads: string[]; Bases: 
     return r.code === 0 ? r.stdout.trim().split(/\r?\n/)[0] : '';
   };
   const configured = (name: string) => said(['config', '--get', name]);
+  // All of it: git runs a second line as well as the first.
+  const command = gitIn(record.Repository, ['config', '--get', 'core.sshCommand'], runner);
+  if (command.noStatus) throw new Refusal('GitFailed', `git config --get core.sshCommand failed (${command.code}): ${noUserinfo(command.stderr.trim())}`);
   // The order git takes them in. A program that is not ssh may connect anywhere.
-  const sshCommand = process.env.GIT_SSH_COMMAND || configured('core.sshCommand') || (process.env.GIT_SSH ? `"${process.env.GIT_SSH}"` : '');
+  const sshCommand = process.env.GIT_SSH_COMMAND || (command.code === 0 ? command.stdout.replace(/\r?\n$/, '') : '') || (process.env.GIT_SSH ? `"${process.env.GIT_SSH}"` : '');
   // A remote whose server is not known is not the same as no remote: leaving it out would answer from the others alone.
   const doubted = new Set<string>();
   const url = (remote: string, ...more: string[]) => {
     const written = said(['remote', 'get-url', ...more, remote]);
     const real = unaliased(written, sshCommand, runner);
-    if (written && !real) doubted.add(remote);
-    return repositoryOf(real);
+    const repository = repositoryOf(real);
+    // An SSH URL in a form that is not read here still names a server. A local path names none.
+    if (written && (!real || (!repository && /^(?:(?:git\+)?ssh(?:\+git)?:\/\/|[^\/\\:]{2,}:(?!\/\/))/i.test(written)))) doubted.add(remote);
+    return repository;
   };
   // branch.<b>.remote may only be what the branch was started from (`upstream/main`), so unless a push remote is
   // configured, both it and origin are places the branch can have gone.
