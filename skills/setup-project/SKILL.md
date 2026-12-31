@@ -68,7 +68,7 @@ Check all of these before writing anything. Report each failure; never fix one o
 - **Scoped publisher.** For any publishing or "plan only" run, `node scripts/new-repository.ts --capabilities` must print JSON whose `targetScoped` is `true`, and whose `owners` lists `<owner>`. The **folder** case also needs `adoptFolder`, and `--deploy npm` needs `npmPublish`, both `true`, with `--local-only` too. If it does not, stop before scaffolding and report that the canonical checkout needs the target-scoped publisher update. Never fall back to an older script or to preview-only scope checking.
 - **Optional language.** When the language is deferred, `scripts/add-project-language.ts` must exist; it ships with the `new-project.ts` that takes `--language` as optional. If it is missing, stop before scaffolding and report that the canonical checkout needs the language-neutral `new-project.ts`. Never pick a language to get past it.
 - **Passphrase.** `TF_VAR_state_passphrase` is set and at least 16 characters. **Check only its length, and never print, echo or log the value** — `pwsh -NoProfile -Command "($env:TF_VAR_state_passphrase ?? '').Length -ge 16"` answers `True` or `False`. If the process does not have it, check the User scope the same way with `[Environment]::GetEnvironmentVariable('TF_VAR_state_passphrase','User')`; when it is only there, Step 3's commands load it into their own process from that scope. If it is in neither, ask the user to set it. Never set or write it anywhere.
-- **Deployment fits.** `--deploy npm` needs the language `node`. `--deploy container` needs a SubZeroDev.Infra checkout with `tools/New-AppDeploy.ps1`: the path in `$env:SUBZERODEV_INFRA_HOME`, else a `SubZeroDev.Infra` sibling of the current repository, else `D:\Dropbox\Projects\SubZeroDev.Infra`, on a clean, pulled `main`.
+- **Deployment fits.** `--deploy npm` needs the language `node`. `--deploy container` needs a SubZeroDev.Infra checkout with `tools/New-AppDeploy.ps1`: the path in `$env:SUBZERODEV_INFRA_HOME`, else a `SubZeroDev.Infra` sibling of the current repository, else `D:\Dropbox\Projects\SubZeroDev.Infra`. It must be a git repository whose `origin` is `AbsoluteZeroDev/SubZeroDev.Infra`, on a clean, pulled `main`.
 - **No definition yet.** Neither `repositories/The-Running-Dev/<Name>.yaml` nor `repositories/AbsoluteZeroDev/<Name>.yaml` exists in the checkout.
 
 For `--local-only`, skip the tofu, gh, scoped-publisher and passphrase checks. The optional-language check applies whenever the language is deferred.
@@ -93,7 +93,9 @@ Invoking this command authorizes creating that one repository and pushing its fi
 
 ## 3A. Adopt an existing repository
 
-No scaffold files are added. In the SubZeroDev.GitHub checkout, with `GITHUB_TOKEN` taken from `gh auth token` into that process only:
+Ask the user, as a card, whether to add the missing standard files too. If yes, the checkout's `--capabilities` must report `adoptBranch`, the project must be on a clean `main`, and in the SubZeroDev.GitHub checkout run `node scripts/new-project.ts --name <Name> --owner <owner> --visibility <its visibility> --adopt --branch add-scaffold --path <project path> --local-only`, with `--language` only when the user gave one. Then, in the project, `git push -u origin add-scaffold` and open a non-draft pull request. It adds files only and keeps every existing one.
+
+Then, either way, in the SubZeroDev.GitHub checkout, with `GITHUB_TOKEN` taken from `gh auth token` into that process only:
 
 1. `git switch -c add-repository/<Name>`, then `npm run adopt:prepare -- --owner <owner> --name <Name>`. A refusal stops setup. A plan it refuses because `main` would be less protected needs `--reduce`, which only the user can decide: show the message and ask.
 2. `git add` the named `repositories/<owner>/<Name>.yaml` and `config/adoptions.json`, `git diff --check`, commit `Adopt <Name>`, push, open a non-draft pull request against `main`, and `git switch main`.

@@ -39,7 +39,10 @@ test('setup-project keeps a deferred language deferred', () => {
 
 test('setup-project passes a given language as before', () => {
   const scaffolds = [...driver.matchAll(/`(node scripts\/new-project\.ts [^`]+)`/g)].map(match => match[1]);
-  assert.deepEqual(scaffolds, ['node scripts/new-project.ts --name <Name> --language <language> <options> --local-only']);
+  assert.deepEqual(scaffolds, [
+    'node scripts/new-project.ts --name <Name> --language <language> <options> --local-only',
+    'node scripts/new-project.ts --name <Name> --owner <owner> --visibility <its visibility> --adopt --branch add-scaffold --path <project path> --local-only',
+  ]);
 });
 
 test('setup-project finds the canonical checkout outside sibling folders, and never clones it', () => {
@@ -106,6 +109,9 @@ test('setup-project detects the starting point and keeps an existing folder', ()
   const run = section('## 3. Run the scripts', '## 3A. Adopt an existing repository');
   assert.ok(run.includes('`--adopt --path <project path>`'));
   assert.match(run, /pass `--allow-secret <file>` only for files the user says are safe/);
+  const existing = section('## 3A. Adopt an existing repository', '## 4. Commit the definition');
+  assert.match(existing, /Ask the user, as a card, whether to add the missing standard files/);
+  assert.ok(existing.includes('--adopt --branch add-scaffold'));
   assert.ok(section('## 3A. Adopt an existing repository', '## 4. Commit the definition').includes('`npm run adopt:prepare -- --owner <owner> --name <Name>`'));
 });
 
