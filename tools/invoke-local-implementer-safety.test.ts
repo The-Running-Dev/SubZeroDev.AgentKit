@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { attempt, cli, delivered, remove, show } from './invoke-local-implementer.ts';
+import type { Deps } from './invoke-local-implementer.ts';
 import { claude, KEY, recordOf, rig } from './lib/local-rig.ts';
 import type { Rig } from './lib/local-rig.ts';
 import {
@@ -1066,7 +1067,8 @@ const keyedDelivery = (body: (r: Rig, id: string, commit: string) => void) => ke
   const made = fake(r, id);
   reviewRun(r.Home, id, 'm', made.EndSnapshot as string);
   closeRun(r.Home, id, 'accepted', 'm', '');
-  git(w, 'add', '-A'); git(w, 'commit', '-qm', 'delivery', '--allow-empty');
+  // Only the edit: on Windows the checkout has CRLF, which the fixtures' git, unlike the kit's, would stage as it is.
+  git(w, 'add', 'b.txt'); git(w, 'commit', '-qm', 'delivery');
   body(r, id, git(w, 'rev-parse', 'HEAD'));
 });
 for (const [name, verb, act] of [
@@ -1088,3 +1090,213 @@ for (const [name, verb, act] of [
     }));
   }
 }
+
+// ---- The ignored-file read at the start of an attempt -----------------------------------------------------
+/** A client in Node's clothes, so the start of an attempt is reached with no Claude Code installed. */
+function standIn(r: Rig): { Path: string; Prove: Deps['Prove'] } {
+  const script = join(r.Home, 'fixture-claude.cjs');
+  writeFileSync(script, "if (process.argv.includes('--version')) console.log('1.0.0 (fixture)'); else process.stdin.resume().on('end', () => console.log(JSON.stringify({ type: 'result' })));\n");
+  return { Path: script, Prove: async (_home, c) => ({ Version: c.Version, Passed: true, Failed: [], Warnings: [] }) };
+}
+// The listing with the ignored files in it is the one that asks git for no exclusions; only that one fails.
+const failsIgnored = (code: number, stderr: string): Runner => (command, args, options) =>
+  args.includes('ls-files') && args.includes('--others') && !args.includes('--exclude-standard') ? { code, found: true, stdout: '', stderr } : run(command, args, options);
+
+for (const [name, code, stderr, refusal] of [
+  ['git exits nonzero', 128, `fatal: bad path x-${OLD}`, 'GitFailed'],
+  ['git warns of a folder it cannot open', 0, `warning: could not open directory 'x-${OLD}/': Permission denied`, 'SnapshotUnreadable'],
+] as const) {
+  for (const rotated of [true, false]) {
+    test(`A07 the ignored-file read, when ${name}, refuses the start and quotes no key that is ${rotated ? 'gone' : 'still held'}`, () => keyed(async (r, id, w) => {
+      fake(r, id);
+      if (rotated) rotate(r, NEW);
+      const client = standIn(r);
+      const deps = { ...r.Deps, ClaudePath: client.Path, Prove: client.Prove };
+      const record = bytesOf(r, id), refs = JSON.stringify(refsOf(w));
+      const error = await refused(() => attempt({ ...deps, Runner: failsIgnored(code, stderr) }, id), refusal);
+      absent(error.message);
+      assert.match(error.message, rotated ? /withheld/ : /x-\[key\]/);
+      assert.equal(bytesOf(r, id), record);
+      assert.equal(JSON.stringify(refsOf(w)), refs);
+      assert.deepEqual(readdirSync(join(runsOf(r), id)).filter(f => /^(start|attempt)-.*2/.test(f)), []);
+      assert.equal(existsSync(join(runsOf(r), 'lock')), false);
+      // The lane and the attempt are still there to use.
+      assert.equal((await attempt(deps, id)).Outcome, 'NoChange');
+    }));
+  }
+}
+
+// ---- Encodings -------------------------------------------------------------------------------------------
+// A key whose encoded forms all differ from it and from one another.
+const ODD = 'sk-old "quoted\\back" +/é? synthetic-7';
+const b64 = Buffer.from(ODD).toString('base64');
+const FORMS: [string, string][] = [
+  ['literal', ODD], ['URL-encoded', encodeURIComponent(ODD)], ['base64', b64], ['unpadded base64', b64.replace(/=+$/, '')], ['JSON-escaped', JSON.stringify(ODD).slice(1, -1)],
+];
+/** What the key files and the record can know of the key the attempt used. */
+const KNOWN: Record<string, (r: Rig, id: string) => void> = {
+  'the key is current': () => undefined,
+  'the key was rotated and is still in another key file': r => {
+    const folder = join(r.Home, '.agent-kit-state'), config = JSON.parse(readFileSync(join(folder, 'config.json'), 'utf8'));
+    config.localEngines.local2 = { ...config.localEngines.local1, keyFile: 'y.key' };
+    put(r.Home, '.agent-kit-state/y.key', ODD);
+    writeFileSync(join(folder, 'config.json'), JSON.stringify(config));
+    writeFileSync(r.KeyPath, NEW);
+  },
+  'the key is gone': r => writeFileSync(r.KeyPath, NEW),
+  'the record cannot say which key it was': (r, id) => {
+    const record = recordOf(r, id);
+    delete (record.Attempts[0] as unknown as Record<string, unknown>).KeyIdentity;
+    record.Attempts[0].KeyStamp = '1:2';
+    saveRun(r.Home, record);
+  },
+};
+const delivery = async (key: string | null, body: (r: Rig, id: string) => void) => {
+  const r = await rig([], {}, key);
+  if (key !== null) utimesSync(r.KeyPath, WRITTEN, WRITTEN);
+  try {
+    const p = first(r), made = (makeFile(p.Worktree, 'b.txt'), fake(r, p.Run, key === null ? { KeyIdentity: null } : {}));
+    reviewRun(r.Home, p.Run, 'm', made.EndSnapshot as string);
+    closeRun(r.Home, p.Run, 'accepted', 'm', '');
+    git(p.Worktree, 'add', 'b.txt'); git(p.Worktree, 'commit', '-qm', 'delivery');
+    body(r, p.Run);
+  } finally { await r.Done(); }
+};
+const said = (r: Rig, id: string, stderr: string): string => {
+  try { show({ ...r.Deps, Runner: (command, args, options) => args.includes('rev-list') ? { code: 128, found: true, stdout: '', stderr } : run(command, args, options) }, id); }
+  catch (error) { assert.equal((error as Error & { Code?: string }).Code, 'GitFailed'); return (error as Error).message; }
+  return assert.fail('expected GitFailed');
+};
+
+for (const [known, arrange] of Object.entries(KNOWN)) {
+  test(`A07 where ${known}, a git error quotes the key in no form`, () => delivery(ODD, (r, id) => {
+    arrange(r, id);
+    for (const [form, text] of FORMS) {
+      const out = said(r, id, `fatal: bad object x-${text}-y`);
+      for (const [, each] of FORMS) assert.equal(out.includes(each), false, `${form}: ${out}`);
+      assert.match(out, /gone|cannot say/.test(known) ? /withheld/ : /x-\[key\]-y/, form);
+    }
+  }));
+}
+
+test('A07 an ordinary git error is quoted as git said it, with a key or without one', async () => {
+  for (const key of [ODD, null]) {
+    await delivery(key, (r, id) => assert.match(said(r, id, 'fatal: bad object refs/heads/elsewhere'), /bad object refs\/heads\/elsewhere/));
+  }
+});
+
+test('A07 the CLI prints no form of a current key that a worktree registration quotes', () => keyed(async (r, id, w) => {
+  // Its base64 has no slash, which a path on Windows would turn into another separator.
+  const key = 'sk-old "quoted" +é synthetic-9', plain = Buffer.from(key).toString('base64');
+  assert.equal(plain.includes('/'), false);
+  writeFileSync(r.KeyPath, key);
+  fake(r, id, { KeyIdentity: keyIdentity(key) });
+  const registered = join(git(w, 'rev-parse', '--absolute-git-dir'), 'gitdir');
+  // The forms a path can hold on every platform.
+  for (const form of [plain, plain.replace(/=+$/, ''), encodeURIComponent(key)]) {
+    writeFileSync(registered, `${join(r.Home, `at-${form}`, '.git')}\n`);
+    const out = await cli(['--remove', id], env(r));
+    assert.equal((out.Output as { Code?: string }).Code, 'NotOwner');
+    assert.equal(JSON.stringify(out.Output).includes(form), false, JSON.stringify(out.Output));
+    assert.match(JSON.stringify(out.Output), /at-\[key\]/);
+  }
+}));
+
+test('A07 a git failure while the reviewed tree is written quotes no rotated key', () => keyed(async (r, id) => {
+  const made = fake(r, id); rotate(r, NEW);
+  // liveState reads the index through the default runner, so this reaches only the tree.
+  const runner: Runner = (command, args, options) => args.includes('ls-files') && args.includes('-s') ? { code: 128, found: true, stdout: '', stderr: `fatal: ${OLD}` } : run(command, args, options);
+  const before = bytesOf(r, id);
+  const error = await refused(() => reviewRun(r.Home, id, 'm', made.EndSnapshot as string, undefined, undefined, runner), 'GitFailed');
+  absent(error.message);
+  assert.match(error.message, /withheld/);
+  assert.equal(bytesOf(r, id), before);
+}));
+
+// Git hands core.sshCommand to a shell, which reads a doubled backslash as one; GIT_SSH it runs as it stands.
+for (const [command, program] of [
+  [String.raw`"C:\\Program Files\\ssh.exe"`, String.raw`C:\Program Files\ssh.exe`],
+  [String.raw`C:\\Windows\\System32\\OpenSSH\\ssh.exe`, String.raw`C:\Windows\System32\OpenSSH\ssh.exe`],
+  [String.raw`ssh -i "C:\\Users\\me\\.ssh\\id"`, 'ssh'],
+  [String.raw`ssh -i C:\\keys\\id`, 'ssh'],
+  [String.raw`'C:\tools\ssh.exe'`, String.raw`C:\tools\ssh.exe`],
+] as const) {
+  test(`A06 git's ssh command ${command} is run as the shell reads it`, () => committed(async (r, id, commit) => {
+    git(r.Repo, 'remote', 'set-url', 'origin', 'work@gh:o/r.git');
+    git(r.Repo, 'config', 'core.sshCommand', command);
+    const inner = sshBy(byUser, ghBoth(commit)), ran: string[] = [];
+    delivered({ ...r.Deps, Runner: (c, args, options) => args[0] === '-G' ? (ran.push(c), inner('ssh', args, options)) : inner(c, args, options) }, id, commit, '7');
+    assert.ok(ran.length && ran.every(c => c === program), JSON.stringify(ran));
+  }));
+}
+
+for (const [name, value, program] of [
+  ['a path with spaces', '/opt/my tools/ssh', '/opt/my tools/ssh'],
+  ['quotes in its name', 'ssh" -v -i "k', null],
+  ['quotes around it', '"/usr/bin/ssh"', null],
+  ['another program', '/usr/bin/plink', null],
+] as const) {
+  test(`A06 a GIT_SSH with ${name} is ${program ? 'run as it stands' : 'not taken for ssh'}`, () => committed(async (r, id, commit) => {
+    git(r.Repo, 'remote', 'set-url', 'origin', 'work@gh:o/r.git');
+    const was = [process.env.GIT_SSH, process.env.GIT_SSH_COMMAND] as const;
+    process.env.GIT_SSH = value; delete process.env.GIT_SSH_COMMAND;
+    try {
+      const inner = sshBy(byUser, ghBoth(commit)), ran: string[] = [];
+      const deps = { ...r.Deps, Runner: ((c, args, options) => args[0] === '-G' ? (ran.push(c), inner('ssh', args, options)) : inner(c, args, options)) as Runner };
+      if (program) delivered(deps, id, commit, '7');
+      else await refused(() => delivered(deps, id, commit, '7'), 'DeliveryUnverified');
+      assert.deepEqual([...new Set(ran)], program ? [program] : []);
+    } finally {
+      for (const [at, name_] of ['GIT_SSH', 'GIT_SSH_COMMAND'].entries()) if (was[at] === undefined) delete process.env[name_]; else process.env[name_] = was[at];
+    }
+  }));
+}
+
+// Refusals that are not git's own quote things too: a remote's name, what gh said, names gh answered with.
+const failureOf = (act: () => unknown): Error & { Code?: string } => {
+  try { act(); } catch (error) { return error as Error & { Code?: string }; }
+  return assert.fail('expected a refusal');
+};
+const ghSays = (answer: { code: number; stdout: string; stderr: string }): Runner => (command, args, options) => command === 'gh' ? { found: true, ...answer } : run(command, args, options);
+const QUOTING: [string, (r: Rig, commit: string) => Runner, string, string][] = [
+  ['a remote whose server is not known', r => {
+    git(r.Repo, 'remote', 'add', OLD, 'git@gh:o/r.git');
+    git(r.Repo, 'config', 'branch.work/w1.remote', OLD);
+    git(r.Repo, 'config', 'core.sshCommand', 'ssh -F x');
+    return run;
+  }, 'GhFailed', 'DeliveryUnverified'],
+  ['what gh said', () => ghSays({ code: 1, stdout: '', stderr: `failed to run git: fatal: bad config ${OLD}` }), 'GhFailed', 'DeliveryUnverified'],
+];
+for (const gone of [true, false]) {
+  const state = gone ? 'gone' : 'still held', shown = gone ? /\[withheld\]/ : /\[key\]/;
+  for (const [name, arrange, listing, verifying] of QUOTING) {
+    test(`A07 a refusal quoting ${name} shows no key that is ${state}`, () => keyedDelivery((r, id, commit) => {
+      git(r.Repo, 'remote', 'add', 'origin', 'https://github.com/o/r.git');
+      const deps = { ...r.Deps, Runner: arrange(r, commit) };
+      if (gone) rotate(r, NEW);
+      for (const [code, act] of [[listing, () => show(deps, id)], [verifying, () => delivered(deps, id, commit, '7')]] as const) {
+        const error = failureOf(act);
+        assert.equal(error.Code, code, error.message);
+        absent(error.message);
+        assert.match(error.message, shown);
+        assert.match(error.message, /--attest/);
+      }
+    }));
+  }
+  test(`A07 a mismatch quoting the branch gh answered with shows no key that is ${state}`, () => keyedDelivery((r, id, commit) => {
+    git(r.Repo, 'remote', 'add', 'origin', 'https://github.com/o/r.git');
+    if (gone) rotate(r, NEW);
+    const pr = { ...prIn('o/r', 'o/r', commit), headRefName: `x-${OLD}` };
+    const error = failureOf(() => delivered({ ...r.Deps, Runner: ghSays({ code: 0, stdout: JSON.stringify(pr), stderr: '' }) }, id, commit, '7'));
+    assert.equal(error.Code, 'DeliveryMismatch', error.message);
+    absent(error.message);
+    assert.match(error.message, gone ? /its branch is '\[withheld\]'/ : /its branch is 'x-\[key\]'/);
+  }));
+}
+
+test('A07 a git failure under --show, its details withheld, still says how the delivery is recorded', () => keyedDelivery((r, id) => {
+  rotate(r, NEW);
+  const error = failureOf(() => show({ ...r.Deps, Runner: (command, args, options) => args.includes('rev-list') ? { code: 128, found: true, stdout: '', stderr: 'fatal: no' } : run(command, args, options) }, id));
+  assert.equal(error.Code, 'GitFailed');
+  assert.match(error.message, /withheld.*--delivered \S+ .*--attest/);
+}));

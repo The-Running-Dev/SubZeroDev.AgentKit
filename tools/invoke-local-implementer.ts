@@ -189,7 +189,7 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
       return quotingSafely(home, record, () => {
         const startHead = headOf(wt(record), deps.Runner);
         if (!startHead) throw new Refusal('GitFailed', `git rev-parse HEAD failed in ${wt(record)}, so the attempt has no start to be measured against.`);
-        return { startHead, startFiles: snapshotFiles(wt(record)), ignored: ignoredFiles(wt(record)), refsBefore: refsOf(wt(record), deps.Runner) };
+        return { startHead, startFiles: snapshotFiles(wt(record)), ignored: ignoredFiles(wt(record), deps.Runner), refsBefore: refsOf(wt(record), deps.Runner) };
       });
     } catch (error) { releaseLane(home, holder); throw error; }
   })();
