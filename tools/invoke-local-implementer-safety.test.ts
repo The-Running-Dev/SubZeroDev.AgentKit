@@ -1246,3 +1246,52 @@ for (const [name, value, program] of [
     }
   }));
 }
+
+// Refusals that are not git's own quote things too: a remote's name, what gh said, names gh answered with.
+const failureOf = (act: () => unknown): Error & { Code?: string } => {
+  try { act(); } catch (error) { return error as Error & { Code?: string }; }
+  return assert.fail('expected a refusal');
+};
+const ghSays = (answer: { code: number; stdout: string; stderr: string }): Runner => (command, args, options) => command === 'gh' ? { found: true, ...answer } : run(command, args, options);
+const QUOTING: [string, (r: Rig, commit: string) => Runner, string, string][] = [
+  ['a remote whose server is not known', r => {
+    git(r.Repo, 'remote', 'add', OLD, 'git@gh:o/r.git');
+    git(r.Repo, 'config', 'branch.work/w1.remote', OLD);
+    git(r.Repo, 'config', 'core.sshCommand', 'ssh -F x');
+    return run;
+  }, 'GhFailed', 'DeliveryUnverified'],
+  ['what gh said', () => ghSays({ code: 1, stdout: '', stderr: `failed to run git: fatal: bad config ${OLD}` }), 'GhFailed', 'DeliveryUnverified'],
+];
+for (const gone of [true, false]) {
+  const state = gone ? 'gone' : 'still held', shown = gone ? /\[withheld\]/ : /\[key\]/;
+  for (const [name, arrange, listing, verifying] of QUOTING) {
+    test(`A07 a refusal quoting ${name} shows no key that is ${state}`, () => keyedDelivery((r, id, commit) => {
+      git(r.Repo, 'remote', 'add', 'origin', 'https://github.com/o/r.git');
+      const deps = { ...r.Deps, Runner: arrange(r, commit) };
+      if (gone) rotate(r, NEW);
+      for (const [code, act] of [[listing, () => show(deps, id)], [verifying, () => delivered(deps, id, commit, '7')]] as const) {
+        const error = failureOf(act);
+        assert.equal(error.Code, code, error.message);
+        absent(error.message);
+        assert.match(error.message, shown);
+        assert.match(error.message, /--attest/);
+      }
+    }));
+  }
+  test(`A07 a mismatch quoting the branch gh answered with shows no key that is ${state}`, () => keyedDelivery((r, id, commit) => {
+    git(r.Repo, 'remote', 'add', 'origin', 'https://github.com/o/r.git');
+    if (gone) rotate(r, NEW);
+    const pr = { ...prIn('o/r', 'o/r', commit), headRefName: `x-${OLD}` };
+    const error = failureOf(() => delivered({ ...r.Deps, Runner: ghSays({ code: 0, stdout: JSON.stringify(pr), stderr: '' }) }, id, commit, '7'));
+    assert.equal(error.Code, 'DeliveryMismatch', error.message);
+    absent(error.message);
+    assert.match(error.message, gone ? /its branch is '\[withheld\]'/ : /its branch is 'x-\[key\]'/);
+  }));
+}
+
+test('A07 a git failure under --show, its details withheld, still says how the delivery is recorded', () => keyedDelivery((r, id) => {
+  rotate(r, NEW);
+  const error = failureOf(() => show({ ...r.Deps, Runner: (command, args, options) => args.includes('rev-list') ? { code: 128, found: true, stdout: '', stderr: 'fatal: no' } : run(command, args, options) }, id));
+  assert.equal(error.Code, 'GitFailed');
+  assert.match(error.message, /withheld.*--delivered \S+ .*--attest/);
+}));

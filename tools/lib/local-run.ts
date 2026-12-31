@@ -667,7 +667,7 @@ const scrubAll = (text: string, keys: string[]) => keys.reduce((out, key) => scr
 
 const WITHHELD = '[withheld]';
 /** Runs `act`, taking the keys out of what a refusal from reading the worktree quotes, or the quote when they cannot be had. */
-export function quotingSafely<T>(home: string, record: RunRecord, act: () => T, held?: string | null): T {
+export function quotingSafely<T>(home: string, record: RunRecord, act: () => T, held?: string | null, otherwise?: string): T {
   try { return act(); }
   catch (error) {
     // A refusal from reading the worktree, or a file system error on the way, which names the path it failed on.
@@ -676,6 +676,7 @@ export function quotingSafely<T>(home: string, record: RunRecord, act: () => T, 
     const withheld = 'The details are withheld, since a key used in this worktree can no longer be read';
     const said = keys ? scrubAll((error as Error).message, keys)
       : error instanceof Refusal && error.Code === 'NotOwner' ? `The worktree of run ${record.Run} is not used, and nothing was changed. ${withheld}; git worktree list in the repository shows what is registered.`
+      : otherwise ? `${withheld.replace('in this worktree', 'for this run')}. ${otherwise}`
       : `The worktree could not be read. ${withheld}; git status in the worktree shows why.`;
     if (said === (error as Error).message) throw error;
     throw error instanceof Refusal ? new Refusal(error.Code, said) : new Error(said);
@@ -686,6 +687,10 @@ export function cleanerFor(home: string, record: RunRecord, held: string | null)
   const keys = keysFor(home, record, held);
   return keys ? text => scrubAll(text, keys) : () => WITHHELD;
 }
+/** What a delivery refusal says to do when git's own words cannot be shown. */
+const stillRecordable = (run: string) => `git failed while the delivery was looked at; make git work there and run the command again, or record what you know with --delivered ${run} --commit <sha> or --pull-request <n> and --attest "<how you know>".`;
+/** Takes the keys out of one quoted part of a message, leaving the words around it. */
+type Say = (text: string) => string;
 /** A name or line from the worktree, as a refusal may quote it. */
 function sayable(home: string, record: RunRecord, text: string): string {
   const keys = keysFor(home, record);
@@ -1456,7 +1461,7 @@ function unaliased(url: string, program: string | null, runner: Runner): string 
  * target: the `upstream` remote's (a fork delivering into it), `origin`'s, and the pushed one itself. Only the
  * repository's own remotes say so: not GH_REPO, not gh's configuration.
  */
-function intended(record: RunRecord, runner: Runner): { Heads: string[]; Bases: string[]; Why: string } {
+function intended(record: RunRecord, runner: Runner, say: Say): { Heads: string[]; Bases: string[]; Why: string } {
   const said = (args: string[]) => {
     const r = gitIn(record.Repository, args, runner);
     if (r.noStatus) throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${r.code}): ${noUserinfo(r.stderr.trim())}`);
@@ -1489,7 +1494,7 @@ function intended(record: RunRecord, runner: Runner): { Heads: string[]; Bases: 
   const some = (repos: (string | null)[]) => [...new Set(repos.filter((repo): repo is string => !!repo))];
   const Heads = some(pushes.map(remote => url(remote, '--push')));
   const Bases = some([url('upstream'), url('origin'), ...pushes.map(remote => url(remote)), ...Heads]);
-  if (doubted.size) return { Heads: [], Bases: [], Why: `which server ssh reaches for remote ${[...doubted].join(' and ')} is not known, so which repository the pull request is in is not known` };
+  if (doubted.size) return { Heads: [], Bases: [], Why: `which server ssh reaches for remote ${[...doubted].map(say).join(' and ')} is not known, so which repository the pull request is in is not known` };
   return { Heads, Bases, Why: 'no remote of the repository names where the branch is pushed, so which repository the pull request is in is not known' };
 }
 interface PullView { number?: number; url?: string; headRefName?: string; headRefOid?: string; headRepository?: { name?: string } | null; headRepositoryOwner?: { login?: string } | null }
@@ -1502,35 +1507,35 @@ function placed(pr: PullView): { Base: string | null; Head: string | null } {
 }
 
 /** The `host/owner/name` gh says a repository goes by now. */
-function currentName(record: RunRecord, repository: string, runner: Runner): string {
+function currentName(record: RunRecord, repository: string, runner: Runner, say: Say): string {
   const asked = createGh(runner).json<{ url?: string }>(['repo', 'view', repository, '--json', 'url'], { Cwd: record.Repository, TimeoutMs: 120_000 });
   const name = asked.Ok && typeof asked.Data?.url === 'string' ? repositoryOf(asked.Data.url) : null;
-  if (!name) throw new Refusal('GhFailed', `gh could not say what ${repository} is called now (${noUserinfo(asked.Detail) || 'no URL in its answer'}), so whether a pull request from another name is this delivery's is not known. Run --show again once gh works.`);
+  if (!name) throw new Refusal('GhFailed', `gh could not say what ${say(repository)} is called now (${say(noUserinfo(asked.Detail)) || 'no URL in its answer'}), so whether a pull request from another name is this delivery's is not known. Run --show again once gh works.`);
   return name;
 }
 
 /** Whether the pull request is the run's branch in the intended repository and holds the delivery commit. */
-function checkPullRequest(record: RunRecord, number: string, commit: string | null, runner: Runner): Checked {
-  const at = intended(record, runner);
+function checkPullRequest(record: RunRecord, number: string, commit: string | null, runner: Runner, say: Say): Checked {
+  const at = intended(record, runner, say);
   if (!at.Heads.length) return unknown(at.Why);
   let worst: Checked | null = null;
   for (const base of at.Bases) {
-    const checked = checkPullRequestIn(record, base, at.Heads, number, commit, runner);
+    const checked = checkPullRequestIn(record, base, at.Heads, number, commit, runner, say);
     if (checked.Ok) return checked;
     if (!worst || (worst.Ok === false && worst.Attestable && !checked.Attestable)) worst = checked;
   }
   return worst!;
 }
-function checkPullRequestIn(record: RunRecord, base: string, heads: string[], number: string, commit: string | null, runner: Runner): Checked {
+function checkPullRequestIn(record: RunRecord, base: string, heads: string[], number: string, commit: string | null, runner: Runner, say: Say): Checked {
   const asked = createGh(runner).json<PullView>(['pr', 'view', number, '--repo', base, '--json', PULL_FIELDS], { Cwd: record.Repository, TimeoutMs: 120_000 });
   const pr = asked.Ok ? asked.Data : null;
-  if (!pr || typeof pr.headRefName !== 'string' || typeof pr.headRefOid !== 'string') return unknown(`gh could not show it (${noUserinfo(asked.Detail) || 'its output is not a pull request'})`);
+  if (!pr || typeof pr.headRefName !== 'string' || typeof pr.headRefOid !== 'string') return unknown(`gh could not show it (${say(noUserinfo(asked.Detail)) || 'its output is not a pull request'})`);
   const found = placed(pr);
   if (!found.Base) return unknown('gh did not say which repository it is in');
-  if (found.Base !== base) return contradicted(`it is in ${found.Base}, not ${base}; if the repository was renamed, set the remote's URL to its new name`);
+  if (found.Base !== base) return contradicted(`it is in ${say(found.Base)}, not ${say(base)}; if the repository was renamed, set the remote's URL to its new name`);
   if (!found.Head) return unknown('gh did not say which repository its branch is in');
-  if (!heads.includes(found.Head)) return contradicted(`its branch is in ${found.Head}, not ${heads.join(' or ')}, where this run's branch is pushed`);
-  if (pr.headRefName !== record.Branch) return contradicted(`its branch is '${pr.headRefName}', not '${record.Branch}'`);
+  if (!heads.includes(found.Head)) return contradicted(`its branch is in ${say(found.Head)}, not ${heads.map(say).join(' or ')}, where this run's branch is pushed`);
+  if (pr.headRefName !== record.Branch) return contradicted(`its branch is '${say(pr.headRefName)}', not '${record.Branch}'`);
   if (!commit) return unknown('no delivery commit is recorded to compare its head with');
   if (pr.headRefOid === commit) return agrees;
   if (gitIn(record.Repository, ['rev-parse', '--verify', '--quiet', `${pr.headRefOid}^{commit}`], runner).code !== 0 && !fetchObjects(record, pr.headRefOid, runner).Ok) {
@@ -1578,9 +1583,9 @@ export function recordDelivery(home: string, id: string, commit: string | null, 
       }
       if (pullRequest !== null) {
         if (!/^[1-9][0-9]*$/.test(pullRequest)) throw new Refusal('NotOpen', `'${pullRequest}' is not a pull request number.`);
-        take('PullRequest', pullRequest, () => checkPullRequest(record, pullRequest, record.Commit, runner));
+        take('PullRequest', pullRequest, () => checkPullRequest(record, pullRequest, record.Commit, runner, text => sayable(home, record, text)));
       }
-    });
+    }, undefined, stillRecordable(record.Run));
     record.DeliveryEvidence = evidence;
     record.Delivery = record.Commit && record.PullRequest ? 'Delivered' : 'Pending';
     saveRun(home, record);
@@ -1622,7 +1627,7 @@ function fetchObjects(record: RunRecord, id: string, runner: Runner): { Ok: bool
 /** What the branch and the repository's pull requests already hold for an accepted run. A git or gh
  *  call that fails is refused, since "nothing delivered" would have the session commit or open a pull
  *  request again; git's exit 1 is it answering no. */
-export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: string = latestAttempt(record)?.Detail ?? ''): { Commit: string | null; PullRequest: string | null } {
+export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: string = latestAttempt(record)?.Detail ?? '', say: Say = text => text): { Commit: string | null; PullRequest: string | null } {
   const latest = latestAttempt(record);
   // A git that never started also exits 1, with the reason on stderr.
   const ask = (args: string[], saysNo = (r: { code: number; stderr: string }) => r.code === 1 && !r.stderr.trim()) => {
@@ -1650,15 +1655,15 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: 
   }
   let pullRequest = record.PullRequest;
   if (!pullRequest && commit) {
-    const at = intended(record, runner);
+    const at = intended(record, runner, say);
     let prs: { number: number; headRefOid: string; Doubt: 'Moved' | 'Unplaced' | null }[] | null = at.Heads.length ? [] : null, said = `${at.Why}.`;
     // Asked at most once each, and only when a pull request's head is somewhere the remotes do not name.
     let renamed: string[] | null = null;
-    const nowCalled = () => renamed ??= at.Heads.map(head => ({ head, now: currentName(record, head, runner) })).filter(n => n.now !== n.head).map(n => n.now);
+    const nowCalled = () => renamed ??= at.Heads.map(head => ({ head, now: currentName(record, head, runner, say) })).filter(n => n.now !== n.head).map(n => n.now);
     for (const base of at.Heads.length ? at.Bases : []) {
       const listed = createGh(runner).json<PullView[]>(['pr', 'list', '--repo', base, '--head', record.Branch, '--state', 'all', '--json', PULL_FIELDS, '--limit', '100'], { Cwd: record.Repository, TimeoutMs: 120_000 });
       if (!listed.Ok || !Array.isArray(listed.Data) || !listed.Data.every(pr => Number.isInteger(pr?.number) && typeof pr.headRefOid === 'string')) {
-        prs = null; said = noUserinfo(listed.Detail) || 'its output is not a list of pull requests.';
+        prs = null; said = say(noUserinfo(listed.Detail)) || 'its output is not a list of pull requests.';
         break;
       }
       // Nothing gh lists is dropped here unless another query lists it under its own name, so that a rename, a
@@ -1711,7 +1716,7 @@ export function showRun(home: string, id: string, deps: OpenDeps = {}): Shown {
     record = runOf(home, id);
   }
   const found = record.State === 'Accepted' && !record.Trial
-    ? quotingSafely(home, record, () => deliveredSoFar(record, deps.Runner, latestAttempt(presented(home, record))?.Detail ?? ''))
+    ? quotingSafely(home, record, () => deliveredSoFar(record, deps.Runner, latestAttempt(presented(home, record))?.Detail ?? '', text => sayable(home, record, text)), undefined, stillRecordable(record.Run))
     : { Commit: record.Commit, PullRequest: record.PullRequest };
   return { State: record.State, Record: record, SessionMayRun: sessionMayRun(home, record), CurrentSnapshot: currentSnapshot(record), Commit: found.Commit, PullRequest: found.PullRequest };
 }
