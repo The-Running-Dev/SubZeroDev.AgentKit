@@ -16,6 +16,7 @@ The name is required; if it is missing, ask. The language is optional. When **$2
 Map the plain-language options onto the scripts' options:
 
 - An owner maps to `--owner`, which goes to both scripts. `<owner>` below is the one in use: the scripts' default, `The-Running-Dev`, unless the user names another. Never choose another owner for them, including to get past a refusal.
+- A private repository needs the owner `AbsoluteZeroDev`: the scripts refuse a private one under `The-Running-Dev`, whose Free plan cannot enforce the `Main` ruleset. When private is asked for without that owner, say so and ask before writing anything, unless `--local-only` was given.
 - A description, `private`/`public`, topics, and required checks map to `--description`, `--visibility`, `--topics` and `--required-check`. These go to both scripts.
 - A required check is `"context"` or `"context@integration_id"`; GitHub Actions is integration id 15368. `require check "build / Result"` from Actions becomes `--required-check 'build / Result@15368'`.
 - A client choice, a project folder, "no starter" and "skip validation" map to `--client`, `--path`, `--skip-language-starter` and `--skip-validation`. These go to `new-project.ts` only. With the language deferred there is no starter and no validation, so the last two do not apply.
@@ -81,7 +82,9 @@ Run each script with `node`, working directory the SubZeroDev.GitHub checkout. A
 
 **Never preview with `new-project.ts --plan-only`.** It scaffolds the path, and the real run then refuses because the path exists.
 
-With `--deploy npm`, add `--publish` to `new-project.ts`. `new-project.ts --local-only` prints the `new-repository.ts` command that publishes what it scaffolded: take `--publish`, `--required-check` and `--visibility` from that line into both `new-repository.ts` invocations below, or the required check and the release environment are lost.
+With `--deploy npm`, add `--publish` to `new-project.ts`.
+
+Whatever `--deploy` is, `new-project.ts --local-only` prints the `new-repository.ts` command that publishes what it scaffolded: take `--publish`, `--required-check` and `--visibility` from that line into both `new-repository.ts` invocations below, or the required check and the release environment are lost.
 
 1. **Scaffold.** `node scripts/new-project.ts --name <Name> --language <language> <options> --local-only`. In the **folder** case, add `--adopt --path <project path>`: it keeps every file, adds the missing ones, lists those that differ, runs no build or test, and commits nothing while a file looks like a secret. When it stops on secrets, show the user each file and reason and ask what to do with it; pass `--allow-secret <file>` only for files the user says are safe to publish, and never open or print their values. Otherwise it scaffolds, initialises git on `main`, validates the build and tests unless told to skip, and makes one commit. Note whether it printed that the build and tests passed, that they did not, or nothing because validation was skipped — Step 5 reports it. With the language deferred, leave out `--language` entirely: it writes the common files with no starter and no commands, runs no validation, and prints that the language is deferred. For `--local-only`, stop here and report.
 2. **Plan.** `node scripts/new-repository.ts --name <Name> --path <project path> <repository options> --target-scoped --plan-only`. It writes the definition, checks the saved plan with the executable scope guard, and puts the definition back. A refusal stops setup. For "plan only", stop here and report the plan.
