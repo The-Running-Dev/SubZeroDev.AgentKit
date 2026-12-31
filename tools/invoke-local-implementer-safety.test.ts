@@ -622,6 +622,8 @@ const hosted = (r: Rig, name = 'origin', repository = 'o/r') => git(r.Repo, 'rem
 const ghAt = (by: Record<string, object>, seen: string[][] = []): Runner => (command, args, options) => {
   if (command !== 'gh') return run(command, args, options);
   seen.push(args);
+  // Every repository still goes by the name it is asked about.
+  if (args[0] === 'repo') return { code: 0, found: true, stderr: '', stdout: JSON.stringify({ url: `https://${args[2]}` }) };
   const at = args.includes('--repo') ? args[args.indexOf('--repo') + 1].replace(/^github\.com\//, '') : 'attacker/redirect';
   const pr = by[at];
   if (!pr && args.includes('list')) return { code: 0, found: true, stderr: '', stdout: '[]' };
@@ -778,3 +780,311 @@ test('A01 --discard keeps another repository’s worktree whose entry was pruned
     await refused(() => remove(r.Deps, id, true), 'NotOwner');
     assert.ok(existsSync(join(w, 'precious.txt')));
   }));
+
+// ---- #728 -----------------------------------------------------------------------------------------------
+/** A first attempt under one key, the key replaced, and a ref named with the old key that git cannot read. */
+const brokenRefAfterRotation = (body: (r: Rig, id: string) => void | Promise<void>) => keyed(async (r, id) => {
+  fake(r, id); rotate(r, NEW);
+  writeFileSync(join(r.Repo, '.git', 'refs', 'heads', `x-${OLD}`), 'not a commit\n');
+  await body(r, id);
+});
+
+test('A07 a refusal at the start of an attempt quotes no rotated key', needsClaude, () => brokenRefAfterRotation(async (r, id) => {
+  absent((await refused(() => attempt(r.Deps, id), 'GitFailed')).message);
+}));
+
+test('A07 a refusal while a crashed attempt is settled quotes no rotated key', () => brokenRefAfterRotation(async (r, id) => {
+  running(r, id);
+  absent((await refused(() => settleRun(r.Home, recordOf(r, id), { Api: procsOf([]), QuietMs: 0, Sleep: async () => undefined }), 'GitFailed')).message);
+}));
+
+/** gh as after a transfer: the repository asked about under its old name answers with the new one. */
+const renamedTo = (to: Record<string, string>, inner: Runner): Runner => (command, args, options) => command === 'gh' && args[0] === 'repo' && to[args[2]]
+  ? { code: 0, found: true, stderr: '', stdout: JSON.stringify({ url: `https://${to[args[2]]}` }) } : inner(command, args, options);
+
+test('A06 --show says a renamed repository is renamed, not that there is no pull request', () => committed(async (r, id, commit) => {
+  for (const pr of [prIn('o/new', 'o/new', commit), prIn('o/r', 'o/renamed-fork', commit)]) {
+    const error = await refused(() => show({ ...r.Deps, Runner: renamedTo({ 'github.com/o/r': 'github.com/o/renamed-fork' }, ghAt({ 'o/r': pr })) }, id), 'GhFailed');
+    assert.match(error.message, /remote's URL/);
+  }
+}));
+
+/** The runner, with ssh saying what each host alias stands for. */
+const sshSays = (hosts: Record<string, string>, inner: Runner): Runner => (command, args, options) => command !== 'ssh' ? inner(command, args, options)
+  : { code: 0, found: true, stderr: '', stdout: `user git\nhostname ${hosts[hostAsked(args)] ?? hostAsked(args)}\n` };
+const hostAsked = (args: string[]) => (args.at(-1) as string).replace(/^.*@/, '');
+
+for (const [url, hosts] of [
+  ['git@github-work:o/r.git', { 'github-work': 'github.com' }],
+  ['git@github.com-work:o/r.git', { 'github.com-work': 'github.com' }],
+  ['ssh://git@ssh.github.com:443/o/r.git', {}],
+  ['git@github.com:o/r.git', { 'github.com': 'ssh.github.com' }],
+  ['git@github.com:o/r.git', { 'github.com': '192.0.2.1' }],
+] as [string, Record<string, string>][]) {
+  test(`A06 ${url} with ssh saying ${JSON.stringify(hosts)} is github.com`, () => committed((r, id, commit) => {
+    git(r.Repo, 'remote', 'set-url', 'origin', url);
+    delivered({ ...r.Deps, Runner: sshSays(hosts, ghAt({ 'o/r': prIn('o/r', 'o/r', commit) })) }, id, commit, '7');
+    assert.equal(recordOf(r, id).DeliveryEvidence?.PullRequest?.Kind, 'Verified');
+  }));
+}
+
+test('A06 --show refuses when the pushed repository now belongs to another owner', () => committed(async (r, id, commit) => {
+  hosted(r, 'upstream', 'up/r');
+  const gh = renamedTo({ 'github.com/o/r': 'github.com/newowner/r' }, ghAt({ 'up/r': prIn('up/r', 'newowner/r', commit) }));
+  assert.match((await refused(() => show({ ...r.Deps, Runner: gh }, id), 'GhFailed')).message, /remote's URL/);
+}));
+
+for (const to of ['o/renamed', 'newowner/r']) {
+  test(`A06 --show sees ${to} as the renamed repository when the pull request has a later commit`, () => committed(async (r, id, _commit, w) => {
+    hosted(r, 'upstream', 'up/r');
+    git(w, 'commit', '-q', '--allow-empty', '-m', 'review fix');
+    const later = git(w, 'rev-parse', 'HEAD');
+    const gh = renamedTo({ 'github.com/o/r': `github.com/${to}` }, ghAt({ 'up/r': prIn('up/r', to, later) }));
+    await refused(() => show({ ...r.Deps, Runner: gh }, id), 'GhFailed');
+  }));
+}
+
+test('A06 --show takes the good answer when another remote still has the old name', () => committed((r, id, commit) => {
+  hosted(r, 'upstream', 'o/old');
+  const pr = prIn('o/r', 'o/r', commit);
+  assert.equal(show({ ...r.Deps, Runner: ghAt({ 'o/r': pr, 'o/old': pr }) }, id).PullRequest, '7');
+}));
+
+test('A07 a process that cannot be ended is named without a rotated key', () => keyed(async (r, id) => {
+  fake(r, id); rotate(r, NEW);
+  running(r, id);
+  const stuck = { List: () => [{ Pid: 999, Ppid: 1, Started: 'x', Command: `curl -H ${OLD} tok2` }], Kill: () => undefined };
+  absent((await refused(() => settleRun(r.Home, recordOf(r, id), { Api: stuck, QuietMs: 0, Sleep: async () => undefined }), 'StopUnconfirmed')).message);
+}));
+
+test('A07 a ref folder that cannot be read does not print a rotated key', needsDenial, () => keyed(async (r, id) => {
+  fake(r, id); rotate(r, NEW);
+  running(r, id);
+  const folder = join(r.Repo, '.git', 'refs', 'heads', `x-${OLD}`);
+  mkdirSync(folder); chmodSync(folder, 0o000);
+  try {
+    await assert.rejects(settleRun(r.Home, recordOf(r, id), { Api: procsOf([]), QuietMs: 0, Sleep: async () => undefined }), (e: Error) => { absent(e.message); return true; });
+  } finally { chmodSync(folder, 0o755); }
+}));
+
+// ---- SSH user and port ----------------------------------------------------------------------------------
+/** `ssh -G` over a configuration whose answer turns on the user and the port, as `Match` blocks make it. */
+const sshBy = (answer: (user: string, port: string, host: string) => string, inner: Runner, seen: string[][] = []): Runner => (command, args, options) => {
+  if (command !== 'ssh') return inner(command, args, options);
+  seen.push(args);
+  const to = args.at(-1) as string, at = to.lastIndexOf('@'), port = args.includes('-p') ? args[args.indexOf('-p') + 1] : '';
+  return { code: 0, found: true, stderr: '', stdout: `hostname ${answer(at < 0 ? '' : to.slice(0, at), port, to.slice(at + 1))}\n` };
+};
+// Only the user `work`, or port 2222, is sent to the enterprise server; anyone else to github.com.
+const byUser = (user: string, _port: string, host: string) => host !== 'gh' ? host : user === 'work' ? 'ghe.example.com' : 'github.com';
+const byPort = (_user: string, port: string, host: string) => host !== 'gh' ? host : port === '2222' ? 'ghe.example.com' : 'github.com';
+const enterprise = (commit: string) => ({ ...prIn('o/r', 'o/r', commit), url: 'https://ghe.example.com/o/r/pull/7' });
+const ghBoth = (commit: string, seen: string[][] = []): Runner => (command, args, options) => {
+  if (command !== 'gh') return run(command, args, options);
+  seen.push(args);
+  const at = args.includes('--repo') ? args[args.indexOf('--repo') + 1] : '';
+  const pr = at === 'ghe.example.com/o/r' ? enterprise(commit) : at === 'github.com/o/r' ? prIn('o/r', 'o/r', commit) : null;
+  return pr ? { code: 0, found: true, stderr: '', stdout: JSON.stringify(args.includes('list') ? [pr] : pr) } : { code: 1, found: true, stdout: '', stderr: 'no' };
+};
+
+for (const [url, answer, sent] of [
+  ['work@gh:o/r.git', byUser, ['-G', 'work@gh']],
+  ['ssh://work@gh/o/r.git', byUser, ['-G', 'work@gh']],
+  ['ssh://git@gh:2222/o/r.git', byPort, ['-G', '-p', '2222', 'git@gh']],
+  ['ssh://gh:2222/o/r.git', byPort, ['-G', '-p', '2222', 'gh']],
+] as const) {
+  test(`A06 ${url} is resolved with its user and port, so the other host’s pull request is refused`, () => committed(async (r, id, commit) => {
+    git(r.Repo, 'remote', 'set-url', 'origin', url);
+    const asked: string[][] = [], gh: string[][] = [];
+    const deps = { ...r.Deps, Runner: sshBy(answer, ghBoth(commit, gh), asked) };
+    assert.equal(show(deps, id).PullRequest, '7');
+    delivered(deps, id, commit, '7');
+    assert.equal(recordOf(r, id).DeliveryEvidence?.PullRequest?.Kind, 'Verified');
+    assert.ok(asked.every(args => args.join(' ') === sent.join(' ')), JSON.stringify(asked));
+    assert.ok(gh.every(args => args[args.indexOf('--repo') + 1] === 'ghe.example.com/o/r'), JSON.stringify(gh));
+  }));
+}
+
+test('A06 a pull request of the host another user would reach is refused though branch and commit match', () => committed(async (r, id, commit) => {
+  git(r.Repo, 'remote', 'set-url', 'origin', 'work@gh:o/r.git');
+  const only: Runner = (command, args, options) => command !== 'gh' ? run(command, args, options)
+    : args[args.indexOf('--repo') + 1] === 'github.com/o/r' ? { code: 0, found: true, stderr: '', stdout: JSON.stringify(args.includes('list') ? [prIn('o/r', 'o/r', commit)] : prIn('o/r', 'o/r', commit)) }
+    : { code: 0, found: true, stderr: '', stdout: args.includes('list') ? '[]' : JSON.stringify(prIn('o/r', 'o/r', commit)) };
+  const deps = { ...r.Deps, Runner: sshBy(byUser, only) };
+  assert.equal(show(deps, id).PullRequest, null);
+  await refused(() => delivered(deps, id, commit, '7', 'because'), 'DeliveryMismatch');
+}));
+
+for (const [name, setup] of [
+  ['github.com sent elsewhere for this user', (r: Rig) => git(r.Repo, 'remote', 'set-url', 'origin', 'work@github.com:o/r.git')],
+  ['an ssh command of its own', (r: Rig) => { git(r.Repo, 'remote', 'set-url', 'origin', 'git@gh:o/r.git'); git(r.Repo, 'config', 'core.sshCommand', 'ssh -F other.conf'); }],
+] as const) {
+  test(`A06 with ${name}, which repository is pushed to is not known and nothing is verified`, () => committed(async (r, id, commit) => {
+    setup(r);
+    const deps = { ...r.Deps, Runner: sshBy((user, _port, host) => user === 'work' || host === 'gh' ? (host === 'gh' ? 'github.com' : 'ghe.example.com') : host, ghBoth(commit)) };
+    await refused(() => delivered(deps, id, commit, '7'), 'DeliveryUnverified');
+    await refused(() => show(deps, id), 'GhFailed');
+  }));
+}
+
+// ---- Keys in ownership refusals ---------------------------------------------------------------------------
+/** A run with an attempt under OLD, then registered, by hand, to a path that quotes it. */
+const misregistered = (rotated: boolean, body: (r: Rig, id: string, w: string) => void | Promise<void>) => keyed(async (r, id, w) => {
+  fake(r, id);
+  if (rotated) rotate(r, NEW);
+  writeFileSync(join(git(w, 'rev-parse', '--absolute-git-dir'), 'gitdir'), `${join(r.Home, `at-${OLD}`, '.git')}\n`);
+  await body(r, id, w);
+});
+const unchanged = async (r: Rig, id: string, w: string, act: () => unknown, code: string) => {
+  const read = () => existsSync(join(w, 'b.txt')) ? readFileSync(join(w, 'b.txt'), 'utf8') : null;
+  const record = bytesOf(r, id), file = read();
+  const error = await refused(act, code);
+  absent(error.message);
+  assert.equal(bytesOf(r, id), record);
+  assert.equal(read(), file);
+  assert.equal(existsSync(join(runsOf(r), 'lock')), false);
+  return error.message;
+};
+const env = (r: Rig) => ({ ...process.env, HOME: r.Home, USERPROFILE: r.Home });
+const startups: [string, (r: Rig, id: string) => unknown, string[]][] = [
+  ['--attempt', (r, id) => attempt(r.Deps, id), ['--attempt']],
+  ['--prepare', r => open(r), []],
+  ['--reviewed', (r, id) => reviewRun(r.Home, id, 'm', 'x'), []],
+  ['--remove', (r, id) => remove(r.Deps, id, true), ['--remove']],
+];
+for (const [name, act, flag] of startups) {
+  test(`A07 the ownership refusal of ${name} quotes no key that is gone, and keeps its code`, () => misregistered(true, async (r, id, w) => {
+    const said = await unchanged(r, id, w, () => act(r, id), 'NotOwner');
+    assert.match(said, /withheld/);
+    if (flag.length) {
+      const out = await cli([...flag, id], env(r));
+      assert.equal((out.Output as { Code?: string }).Code, 'NotOwner');
+      absent(JSON.stringify(out.Output));
+    }
+  }));
+  test(`A07 the ownership refusal of ${name} stays useful while the key can be had`, () => misregistered(false, async (r, id, w) => {
+    const said = await unchanged(r, id, w, () => act(r, id), 'NotOwner');
+    assert.match(said, /worktree at .*\[key\]/);
+  }));
+}
+
+test('A07 a git failure while ownership is established quotes no key, gone or current', () => keyed(async (r, id, w) => {
+  fake(r, id); rotate(r, NEW);
+  const runner: Runner = (command, args, options) => args.includes('--git-common-dir') ? { code: 128, found: true, stdout: '', stderr: `fatal: ${OLD} ${NEW}` } : run(command, args, options);
+  for (const act of [() => attempt({ ...r.Deps, Runner: runner }, id), () => open(r, runner), () => remove({ ...r.Deps, Runner: runner }, id, true)]) {
+    await unchanged(r, id, w, act, 'GitFailed');
+  }
+}));
+
+// An ssh remote that cannot be placed, beside one that can.
+const fork = (commit: string) => ghBoth(commit);
+for (const [name, origin, upstream, sshCommand] of [
+  ['the push remote unknown and upstream known', 'git@github.com:me/r.git', 'https://github.com/o/r.git', 'ssh -F other.conf'],
+  ['upstream unknown and the push remote known', 'https://github.com/o/r.git', 'git@github.com:up/r.git', 'ssh -F other.conf'],
+  ['the push remote sent elsewhere and upstream known', 'work@github.com:me/r.git', 'https://github.com/o/r.git', ''],
+] as const) {
+  test(`A06 with ${name}, neither “none” nor a verified pull request is answered`, () => committed(async (r, id, commit) => {
+    git(r.Repo, 'remote', 'set-url', 'origin', origin);
+    git(r.Repo, 'remote', 'add', 'upstream', upstream);
+    git(r.Repo, 'config', 'branch.work/w1.remote', 'upstream');
+    if (sshCommand) git(r.Repo, 'config', 'core.sshCommand', sshCommand);
+    const deps = { ...r.Deps, Runner: sshBy((user, _port, host) => user === 'work' ? 'ghe.example.com' : host, fork(commit)) };
+    await refused(() => show(deps, id), 'GhFailed');
+    await refused(() => delivered(deps, id, commit, '7'), 'DeliveryUnverified');
+    delivered(deps, id, commit, '7', 'because');
+    assert.equal(recordOf(r, id).DeliveryEvidence?.PullRequest?.Kind, 'Attested');
+  }));
+}
+
+for (const [name, url, said] of [
+  ['a name with a dot sent to another', 'work@ghe-a.example.com:o/r.git', { code: 0, stdout: 'hostname ghe-b.example.com\n' }],
+  ['ssh failing', 'work@github.com:o/r.git', { code: 255, stdout: '' }],
+  ['ssh naming no host', 'work@github.com:o/r.git', { code: 0, stdout: 'user work\n' }],
+] as const) {
+  test(`A06 with ${name}, the written host is not taken and nothing is verified`, () => committed(async (r, id, commit) => {
+    git(r.Repo, 'remote', 'set-url', 'origin', url);
+    const all: Runner = (command, args, options) => command !== 'gh' ? run(command, args, options)
+      : { code: 0, found: true, stderr: '', stdout: JSON.stringify(args.includes('list') ? [prIn('o/r', 'o/r', commit)] : prIn('o/r', 'o/r', commit)) };
+    const deps = { ...r.Deps, Runner: ((command, args, options) => command === 'ssh' ? { ...said, found: true, stderr: '' } : all(command, args, options)) as Runner };
+    await refused(() => show(deps, id), 'GhFailed');
+    await refused(() => delivered(deps, id, commit, '7'), 'DeliveryUnverified');
+  }));
+}
+
+for (const [command, program] of [
+  ['ssh -o StrictHostKeyChecking=no', 'ssh'],
+  ['"C:/Program Files/Git/usr/bin/ssh.exe"', 'C:/Program Files/Git/usr/bin/ssh.exe'],
+  ["ssh -i '/a b/k' -o UserKnownHostsFile=/dev/null", 'ssh'],
+] as const) {
+  test(`A06 git's ssh command ${command} changes no destination, so the remote is still resolved`, () => committed(async (r, id, commit) => {
+    git(r.Repo, 'remote', 'set-url', 'origin', 'work@gh:o/r.git');
+    git(r.Repo, 'config', 'core.sshCommand', command);
+    const inner = sshBy(byUser, ghBoth(commit)), ran: string[] = [];
+    delivered({ ...r.Deps, Runner: (c, args, options) => args[0] === '-G' ? (ran.push(c), inner('ssh', args, options)) : inner(c, args, options) }, id, commit, '7');
+    assert.ok(ran.length && ran.every(c => c === program), JSON.stringify(ran));
+  }));
+}
+
+for (const [name, arrange, runner, said] of [
+  ['a locked', () => {}, ((command, args, options) => args.includes('remove') ? { code: 128, found: true, stdout: '', stderr: `fatal: cannot remove a locked working tree, lock reason: x ${OLD}` } : run(command, args, options)) as Runner, /is locked/],
+  ['an unreadable', (r: Rig) => git(r.Repo, 'config', 'status.showUntrackedFiles', OLD), run, /could not read/],
+] as const) {
+  test(`A07 --remove quotes no key that is gone in what git says of ${name} worktree`, () => keyed(async (r, id, w) => {
+    fake(r, id); rotate(r, NEW);
+    git(w, 'checkout', '-q', '--', '.'); git(w, 'clean', '-qfd');
+    arrange(r);
+    assert.match(await unchanged(r, id, w, () => remove({ ...r.Deps, Runner: runner }, id, false), 'WorktreeDirty'), said);
+  }));
+}
+
+for (const [name, command] of [
+  ['an escaped quote that splices in an option', String.raw`ssh -i "a\" -i " -oHostName=evil.example.com -i " -i "\"`],
+  ['an escaped quote that splices in a command', String.raw`ssh -i "a\" -i " ; /tmp/evil -i " -i "\"`],
+  ['a brace expansion', 'ssh -i {k,-oHostName=evil.example.com}'],
+  ['a second line', 'ssh\n/tmp/evil'],
+] as const) {
+  test(`A06 an ssh command with ${name} is not plain ssh`, () => committed(async (r, id, commit) => {
+    git(r.Repo, 'remote', 'set-url', 'origin', 'git@gh:o/r.git');
+    git(r.Repo, 'config', 'core.sshCommand', command);
+    await refused(() => delivered({ ...r.Deps, Runner: sshBy(() => 'github.com', ghBoth(commit)) }, id, commit, '7'), 'DeliveryUnverified');
+  }));
+}
+
+for (const url of ['git@github.com:/me/r.git', 'git+ssh://git@github.com/me/r.git']) {
+  test(`A06 an SSH remote written as ${url} is unknown, not absent`, () => committed(async (r, id, commit) => {
+    git(r.Repo, 'remote', 'set-url', 'origin', url);
+    git(r.Repo, 'remote', 'add', 'upstream', 'https://github.com/o/r.git');
+    git(r.Repo, 'config', 'branch.work/w1.remote', 'upstream');
+    const deps = { ...r.Deps, Runner: sshBy((_user, _port, host) => host, ghBoth(commit)) };
+    await refused(() => show(deps, id), 'GhFailed');
+    await refused(() => delivered(deps, id, commit, '7'), 'DeliveryUnverified');
+  }));
+}
+
+// An accepted run, its key then replaced: what git says while its delivery is looked at may quote the old one.
+const keyedDelivery = (body: (r: Rig, id: string, commit: string) => void) => keyed(async (r, id, w) => {
+  const made = fake(r, id);
+  reviewRun(r.Home, id, 'm', made.EndSnapshot as string);
+  closeRun(r.Home, id, 'accepted', 'm', '');
+  git(w, 'add', '-A'); git(w, 'commit', '-qm', 'delivery', '--allow-empty');
+  body(r, id, git(w, 'rev-parse', 'HEAD'));
+});
+for (const [name, verb, act] of [
+  ['--show', 'rev-list', (r: Rig, id: string, runner: Runner) => show({ ...r.Deps, Runner: runner }, id)],
+  ['--delivered', 'merge-base', (r: Rig, id: string, runner: Runner, commit: string) => delivered({ ...r.Deps, Runner: runner }, id, commit, null)],
+] as const) {
+  for (const gone of [true, false]) {
+    test(`A07 a git failure under ${name} quotes no key that is ${gone ? 'gone' : 'still held'}`, () => keyedDelivery((r, id, commit) => {
+      if (gone) rotate(r, NEW);
+      const before = bytesOf(r, id);
+      const runner: Runner = (command, args, options) => args.includes(verb) ? { code: 128, found: true, stdout: '', stderr: `fatal: bad ref refs/heads/${OLD}` } : run(command, args, options);
+      assert.throws(() => act(r, id, runner, commit), (error: Error & { Code?: string }) => {
+        assert.equal(error.Code, 'GitFailed', error.message);
+        absent(error.message);
+        assert.match(error.message, gone ? /withheld/ : /\[key\]/);
+        return true;
+      });
+      assert.equal(bytesOf(r, id), before);
+    }));
+  }
+}

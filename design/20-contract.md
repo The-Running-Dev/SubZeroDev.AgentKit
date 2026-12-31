@@ -1076,7 +1076,8 @@ the files the kit writes, this section wins.
   redacted again. A text may quote any key used in the worktree, by this run or one it continued,
   so each attempt records its key's identity (`KeyIdentity`) and text is kept only when every one
   of those keys is still in a configured key file; otherwise it is withheld, in the record, the
-  attempt log, a refusal and `--reviewed` findings or `--attest` reasons alike. What an earlier
+  attempt log, a refusal (an ownership one, `NotOwner`, included) and `--reviewed` findings or
+  `--attest` reasons alike. What an earlier
   version wrote without an identity is withheld from what `--show` prints. The start-of-attempt
   file and ref lists under the run folder hold names as they were, for comparison. Maintained by
   `lib/local-launch.ts` and `lib/local-run.ts`.
@@ -1256,7 +1257,13 @@ export function startStandIn(steps: StandInStep[]): Promise<{
 //       configuration, and gh is always given --repo. The head must be in the repository the
 //       branch is pushed to: branch.<b>.pushRemote or remote.pushDefault where set, else origin's
 //       or branch.<b>.remote's (which may only be what the branch started from). The pull request must be in that repository, origin's, or upstream's, which is
-//       the supported fork workflow. With no remote naming a hosted repository it cannot be
+//       the supported fork workflow. An SSH host alias is read as `ssh -G` resolves it for the URL's
+//       own user and port: an alias without a dot, or one standing for github.com. A remote is not
+//       known, and then nothing is verified from any remote, where `ssh -G` gives no answer, ssh
+//       sends a name with a dot to a different name, or git's ssh command is not plain ssh
+//       (another program, or options that can change the destination). --show refuses GhFailed, rather than
+//       reporting none, when the delivery's pull request is answered under another repository
+//       name than the remotes give (a rename or transfer). With no remote naming a hosted repository it cannot be
 //       verified, only attested.
 //   --show <run>                    → the engine record, with SessionMayRun, CurrentSnapshot and, for an accepted
 //       run, what the branch and the repository's pull requests already hold (Commit, PullRequest). A

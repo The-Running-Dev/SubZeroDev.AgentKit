@@ -133,6 +133,8 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
     if (record.State !== 'Open') throw new Refusal('NotOpen', `Run ${runId} is ${record.State}, not Open; it takes no attempt.`);
   }
   if (attemptsLeft(record) === 0) throw new Refusal('AttemptsSpent', `Run ${runId} has used its ${record.Trial ? 'one attempt' : 'two attempts'}.`);
+  // Asked before anything is looked for or proven, and again below, just before the worktree is used.
+  quotingSafely(home, record, () => assertOwnWorktree(record, deps.Runner));
 
   const { Engine, KeyPath } = engineFor(home, record.Engine, record.Trial, deps.Runner);
   const limits = inputLimits(Engine);
@@ -155,10 +157,13 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
   const input = findings === null ? taskText : `${taskText}${FINDINGS_HEADING}${findings}`;
   const inputBytes = Buffer.byteLength(input);
   for (const dir of ['home', 'config']) mkdirSync(join(folder, dir), { recursive: true });
-  assertOwnWorktree(record, deps.Runner);
-  const autoCrlf = gitIn(wt(record), ['config', '--get', 'core.autocrlf'], deps.Runner);
-  // 1 is not set. Anything else is git not answering, and the attempt could run without a setting the worktree has.
-  if (autoCrlf.code !== 0 && autoCrlf.code !== 1) throw new Refusal('GitFailed', `git config --get core.autocrlf failed (${autoCrlf.code}) in ${wt(record)}, so the attempt does not know the worktree's line endings.`);
+  const autoCrlf = quotingSafely(home, record, () => {
+    assertOwnWorktree(record, deps.Runner);
+    const asked = gitIn(wt(record), ['config', '--get', 'core.autocrlf'], deps.Runner);
+    // 1 is not set. Anything else is git not answering, and the attempt could run without a setting the worktree has.
+    if (asked.code !== 0 && asked.code !== 1) throw new Refusal('GitFailed', `git config --get core.autocrlf failed (${asked.code}) in ${wt(record)}, so the attempt does not know the worktree's line endings.`);
+    return asked;
+  });
   const key = KeyPath ? readFileSync(KeyPath, 'utf8').trim() : null;
   const identity = key ? keyIdentity(key) : null;
   const number = record.Attempts.length + 1;
@@ -181,9 +186,11 @@ export async function attempt(deps: Deps, runId: string, findingsFile: string | 
   // What the end of the attempt is measured against. An attempt that cannot read all of it does not start.
   const { startHead, startFiles, ignored, refsBefore } = (() => {
     try {
-      const startHead = headOf(wt(record), deps.Runner);
-      if (!startHead) throw new Refusal('GitFailed', `git rev-parse HEAD failed in ${wt(record)}, so the attempt has no start to be measured against.`);
-      return { startHead, startFiles: quotingSafely(home, record, () => snapshotFiles(wt(record))), ignored: ignoredFiles(wt(record)), refsBefore: refsOf(wt(record), deps.Runner) };
+      return quotingSafely(home, record, () => {
+        const startHead = headOf(wt(record), deps.Runner);
+        if (!startHead) throw new Refusal('GitFailed', `git rev-parse HEAD failed in ${wt(record)}, so the attempt has no start to be measured against.`);
+        return { startHead, startFiles: snapshotFiles(wt(record)), ignored: ignoredFiles(wt(record)), refsBefore: refsOf(wt(record), deps.Runner) };
+      });
     } catch (error) { releaseLane(home, holder); throw error; }
   })();
   const entry: Attempt = {
