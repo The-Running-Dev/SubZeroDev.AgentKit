@@ -1414,8 +1414,9 @@ function sshProgram(command: string): string | null {
 }
 /**
  * The URL with an SSH host alias (`git@github-work:o/r`) replaced by the host ssh would connect to, as `ssh -G` says
- * for the URL's own user and port, which an ssh config may match on. A host that is a real name is kept, unless it
- * stands for github.com: a config may send it to a bare address. Empty where which server is meant is not known.
+ * for the URL's own user and port, which an ssh config may match on. A host that is a real name is kept where a
+ * config sends it to a bare address, unless it stands for github.com. Empty where which server is meant is not
+ * known: ssh gives no answer, or sends a real name to a different one.
  */
 function unaliased(url: string, sshCommand: string, runner: Runner): string {
   const uri = /^ssh:\/\/(?:([^\/@]*)@)?([^\/:\[\]]+)(?::(\d+))?(\/.*)?$/i.exec(url);
@@ -1429,19 +1430,20 @@ function unaliased(url: string, sshCommand: string, runner: Runner): string {
   const program = sshProgram(sshCommand);
   if (!program || host.startsWith('-') || user.startsWith('-') || user.includes('%')) return '';
   const said = runner(program, ['-G', ...(port ? ['-p', port] : []), user ? `${user}@${host}` : host], { timeout: 30_000 });
-  let real = (said.code === 0 && /^hostname (\S+)\r?$/mi.exec(said.stdout)?.[1]) || host;
+  let real = said.code === 0 ? /^hostname (\S+)\r?$/mi.exec(said.stdout)?.[1] : undefined;
+  if (!real) return '';
   if (real.toLowerCase() === 'ssh.github.com') real = 'github.com';
   const bare = /^[\d.]+$|:/.test(real), from = host.toLowerCase(), to = real.toLowerCase();
   if (to === 'github.com' || from === 'ssh.github.com' || (!host.includes('.') && !bare)) return written(real);
-  // github.com sent to another named server: the written name is not where the branch goes.
-  return from === 'github.com' && to !== from && !bare ? '' : written(host);
+  // A real name sent to another one: the written name is not where the branch goes.
+  return host.includes('.') && to !== from && !bare ? '' : written(host);
 }
 /**
  * Where this run's pull request can be. `Head` is the repository its branch is pushed to. `Bases` are the ones it may
  * target: the `upstream` remote's (a fork delivering into it), `origin`'s, and the pushed one itself. Only the
  * repository's own remotes say so: not GH_REPO, not gh's configuration.
  */
-function intended(record: RunRecord, runner: Runner): { Heads: string[]; Bases: string[] } {
+function intended(record: RunRecord, runner: Runner): { Heads: string[]; Bases: string[]; Why: string } {
   const said = (args: string[]) => {
     const r = gitIn(record.Repository, args, runner);
     if (r.noStatus) throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${r.code}): ${noUserinfo(r.stderr.trim())}`);
@@ -1450,7 +1452,14 @@ function intended(record: RunRecord, runner: Runner): { Heads: string[]; Bases: 
   const configured = (name: string) => said(['config', '--get', name]);
   // The order git takes them in. A program that is not ssh may connect anywhere.
   const sshCommand = process.env.GIT_SSH_COMMAND || configured('core.sshCommand') || (process.env.GIT_SSH ?? '');
-  const url = (remote: string, ...more: string[]) => repositoryOf(unaliased(said(['remote', 'get-url', ...more, remote]), sshCommand, runner));
+  // A remote whose server is not known is not the same as no remote: leaving it out would answer from the others alone.
+  const doubted = new Set<string>();
+  const url = (remote: string, ...more: string[]) => {
+    const written = said(['remote', 'get-url', ...more, remote]);
+    const real = unaliased(written, sshCommand, runner);
+    if (written && !real) doubted.add(remote);
+    return repositoryOf(real);
+  };
   // branch.<b>.remote may only be what the branch was started from (`upstream/main`), so unless a push remote is
   // configured, both it and origin are places the branch can have gone.
   const chosen = configured(`branch.${record.Branch}.pushRemote`) || configured('remote.pushDefault');
@@ -1458,7 +1467,9 @@ function intended(record: RunRecord, runner: Runner): { Heads: string[]; Bases: 
   const pushes = chosen ? [chosen] : ['origin', ...(tracked && tracked !== '.' ? [tracked] : [])];
   const some = (repos: (string | null)[]) => [...new Set(repos.filter((repo): repo is string => !!repo))];
   const Heads = some(pushes.map(remote => url(remote, '--push')));
-  return { Heads, Bases: some([url('upstream'), url('origin'), ...pushes.map(remote => url(remote)), ...Heads]) };
+  const Bases = some([url('upstream'), url('origin'), ...pushes.map(remote => url(remote)), ...Heads]);
+  if (doubted.size) return { Heads: [], Bases: [], Why: `which server ssh reaches for remote ${[...doubted].join(' and ')} is not known, so which repository the pull request is in is not known` };
+  return { Heads, Bases, Why: 'no remote of the repository names where the branch is pushed, so which repository the pull request is in is not known' };
 }
 interface PullView { number?: number; url?: string; headRefName?: string; headRefOid?: string; headRepository?: { name?: string } | null; headRepositoryOwner?: { login?: string } | null }
 const PULL_FIELDS = 'number,url,headRefName,headRefOid,headRepository,headRepositoryOwner';
@@ -1480,7 +1491,7 @@ function currentName(record: RunRecord, repository: string, runner: Runner): str
 /** Whether the pull request is the run's branch in the intended repository and holds the delivery commit. */
 function checkPullRequest(record: RunRecord, number: string, commit: string | null, runner: Runner): Checked {
   const at = intended(record, runner);
-  if (!at.Heads.length) return unknown('no remote of the repository names where the branch is pushed, so which repository the pull request is in is not known');
+  if (!at.Heads.length) return unknown(at.Why);
   let worst: Checked | null = null;
   for (const base of at.Bases) {
     const checked = checkPullRequestIn(record, base, at.Heads, number, commit, runner);
@@ -1617,7 +1628,7 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: 
   let pullRequest = record.PullRequest;
   if (!pullRequest && commit) {
     const at = intended(record, runner);
-    let prs: { number: number; headRefOid: string; Doubt: 'Moved' | 'Unplaced' | null }[] | null = at.Heads.length ? [] : null, said = 'no remote of the repository names where the branch is pushed.';
+    let prs: { number: number; headRefOid: string; Doubt: 'Moved' | 'Unplaced' | null }[] | null = at.Heads.length ? [] : null, said = `${at.Why}.`;
     // Asked at most once each, and only when a pull request's head is somewhere the remotes do not name.
     let renamed: string[] | null = null;
     const nowCalled = () => renamed ??= at.Heads.map(head => ({ head, now: currentName(record, head, runner) })).filter(n => n.now !== n.head).map(n => n.now);

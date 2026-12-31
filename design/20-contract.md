@@ -1259,9 +1259,9 @@ export function startStandIn(steps: StandInStep[]): Promise<{
 //       or branch.<b>.remote's (which may only be what the branch started from). The pull request must be in that repository, origin's, or upstream's, which is
 //       the supported fork workflow. An SSH host alias is read as `ssh -G` resolves it for the URL's
 //       own user and port: an alias without a dot, or one standing for github.com. A remote is not
-//       known, and so nothing is verified from it, where ssh sends github.com to another named
-//       server, or git's ssh command is not plain ssh (another program, or options that can change
-//       the destination). --show refuses GhFailed, rather than
+//       known, and then nothing is verified from any remote, where `ssh -G` gives no answer, ssh
+//       sends a name with a dot to a different name, or git's ssh command is not plain ssh
+//       (another program, or options that can change the destination). --show refuses GhFailed, rather than
 //       reporting none, when the delivery's pull request is answered under another repository
 //       name than the remotes give (a rename or transfer). With no remote naming a hosted repository it cannot be
 //       verified, only attested.
