@@ -3,7 +3,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
-import { devNull } from 'node:os';
 import { join } from 'node:path';
 import { run } from './lib/process.ts';
 import type { Runner } from './lib/process.ts';
@@ -15,7 +14,8 @@ import { git } from './lib/fixtures.ts';
 
 // Nothing of the machine's own decides what runs or which ssh configuration it reads. A test file is its own process.
 delete process.env.GIT_SSH; delete process.env.GIT_SSH_COMMAND;
-process.env.GIT_CONFIG_GLOBAL = devNull; process.env.GIT_CONFIG_NOSYSTEM = '1';
+// Git for Windows takes this spelling and not the device path os.devNull gives.
+process.env.GIT_CONFIG_GLOBAL = '/dev/null'; process.env.GIT_CONFIG_NOSYSTEM = '1';
 const windows = process.platform === 'win32';
 const needsSsh = { skip: run('ssh', ['-V']).found ? false : 'no ssh client is on PATH' };
 // `Match exec` is run by the user's shell, and a GIT_SSH script needs one.

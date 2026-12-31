@@ -1067,7 +1067,8 @@ const keyedDelivery = (body: (r: Rig, id: string, commit: string) => void) => ke
   const made = fake(r, id);
   reviewRun(r.Home, id, 'm', made.EndSnapshot as string);
   closeRun(r.Home, id, 'accepted', 'm', '');
-  git(w, 'add', '-A'); git(w, 'commit', '-qm', 'delivery', '--allow-empty');
+  // Only the edit: on Windows the checkout has CRLF, which the fixtures' git, unlike the kit's, would stage as it is.
+  git(w, 'add', 'b.txt'); git(w, 'commit', '-qm', 'delivery');
   body(r, id, git(w, 'rev-parse', 'HEAD'));
 });
 for (const [name, verb, act] of [
@@ -1157,7 +1158,7 @@ const delivery = async (key: string | null, body: (r: Rig, id: string) => void) 
     const p = first(r), made = (makeFile(p.Worktree, 'b.txt'), fake(r, p.Run, key === null ? { KeyIdentity: null } : {}));
     reviewRun(r.Home, p.Run, 'm', made.EndSnapshot as string);
     closeRun(r.Home, p.Run, 'accepted', 'm', '');
-    git(p.Worktree, 'add', '-A'); git(p.Worktree, 'commit', '-qm', 'delivery');
+    git(p.Worktree, 'add', 'b.txt'); git(p.Worktree, 'commit', '-qm', 'delivery');
     body(r, p.Run);
   } finally { await r.Done(); }
 };
