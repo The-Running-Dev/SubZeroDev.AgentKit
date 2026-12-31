@@ -1313,7 +1313,7 @@ export function reviewRun(home: string, id: string, reviewer: string, snapshot: 
     if (live.Head !== latest.StartHead) throw new Refusal('ReviewStale', `The head of ${wt(record)} is no longer ${latest.StartHead}, where attempt ${latest.Number} started, so its diff is not the whole change; put the commits back as changes (git reset --soft) and review again.`);
     if (snapshot !== live.Snapshot) throw new Refusal('ReviewStale', `Snapshot ${snapshot} is not what the worktree holds now (${live.Snapshot}); read the diff as it is now and record that.`);
     let why = '';
-    const tree = treeOf(wt(record), run, said => { why = said; });
+    const tree = quotingSafely(home, record, () => treeOf(wt(record), run, said => { why = said; }));
     if (!tree) throw new Refusal('ReviewStale', `The tree of ${wt(record)} could not be written, so the review was not recorded: ${sayable(home, record, why)}`);
     if (quotingSafely(home, record, () => liveState(record, latest)).Snapshot !== snapshot) throw new Refusal('ReviewStale', `The worktree of run ${id} could not be read as one unchanged state while the review was recorded; try again.`);
     record.DiffReviewedAt = now().toISOString(); record.ReviewedSnapshot = snapshot;
@@ -1543,37 +1543,39 @@ export function recordDelivery(home: string, id: string, commit: string | null, 
   return underPrepareLock(home, id, api, record => {
     if (record.State !== 'Accepted' || record.Trial) throw new Refusal('NotOpen', `Run ${id} is ${record.Trial ? 'a trial' : record.State}; only an accepted run is delivered.`);
     const evidence = { ...record.DeliveryEvidence };
-    const take = (field: 'Commit' | 'PullRequest', value: string, check: () => Checked) => {
-      const same = record[field] === value;
-      if (same && evidence[field]?.Kind === 'Verified') return;
-      const rewritten = field === 'Commit' && !same && record.Commit !== null && noLongerShown(record, record.Commit, runner);
-      if (!same && record[field] !== null && evidence[field]?.Kind === 'Verified' && !rewritten) {
-        throw new Refusal('DeliveryConflict', `Run ${id} already records the verified ${field} ${record[field]}; ${value} does not replace it.`);
+    quotingSafely(home, record, () => {
+      const take = (field: 'Commit' | 'PullRequest', value: string, check: () => Checked) => {
+        const same = record[field] === value;
+        if (same && evidence[field]?.Kind === 'Verified') return;
+        const rewritten = field === 'Commit' && !same && record.Commit !== null && noLongerShown(record, record.Commit, runner);
+        if (!same && record[field] !== null && evidence[field]?.Kind === 'Verified' && !rewritten) {
+          throw new Refusal('DeliveryConflict', `Run ${id} already records the verified ${field} ${record[field]}; ${value} does not replace it.`);
+        }
+        const checked = check();
+        if (checked.Ok) evidence[field] = { Kind: 'Verified' };
+        else if (!checked.Attestable) throw new Refusal('DeliveryMismatch', `${field} ${value} is not this run's delivery: ${checked.Why}.`);
+        else if (attest) evidence[field] = { Kind: 'Attested', Reason: redactNote(home, record, attest) };
+        else if (same) return; // already recorded, on a reason or by an earlier version
+        else throw new Refusal('DeliveryUnverified', `${field} ${value} could not be shown to be this run's delivery: ${checked.Why}. If you know it is, record it again with --attest "<how you know>".`);
+        if (field === 'Commit' && !same && record.Commit !== null) {
+          (record.ReplacedDeliveries ??= []).push({ Commit: record.Commit, CommitEvidence: record.DeliveryEvidence?.Commit ?? null, PullRequest: record.PullRequest, PullRequestEvidence: record.DeliveryEvidence?.PullRequest ?? null });
+          evidence.Commit = { ...evidence.Commit!, Replaced: record.Commit };
+        }
+        // A pull request was checked against the commit recorded then, so another commit needs it recorded again.
+        if (field === 'Commit' && !same && record.Commit !== null) { record.PullRequest = null; delete evidence.PullRequest; }
+        record[field] = value;
+      };
+      if (commit !== null) {
+        const r = gitIn(record.Repository, ['rev-parse', '--verify', '--quiet', `${commit}^{commit}`], runner);
+        if (r.code !== 0) throw new Refusal('NotOpen', `'${commit}' is not a commit in ${record.Repository}.`);
+        const full = r.stdout.trim();
+        take('Commit', full, () => checkCommit(record, full, runner));
       }
-      const checked = check();
-      if (checked.Ok) evidence[field] = { Kind: 'Verified' };
-      else if (!checked.Attestable) throw new Refusal('DeliveryMismatch', `${field} ${value} is not this run's delivery: ${checked.Why}.`);
-      else if (attest) evidence[field] = { Kind: 'Attested', Reason: redactNote(home, record, attest) };
-      else if (same) return; // already recorded, on a reason or by an earlier version
-      else throw new Refusal('DeliveryUnverified', `${field} ${value} could not be shown to be this run's delivery: ${checked.Why}. If you know it is, record it again with --attest "<how you know>".`);
-      if (field === 'Commit' && !same && record.Commit !== null) {
-        (record.ReplacedDeliveries ??= []).push({ Commit: record.Commit, CommitEvidence: record.DeliveryEvidence?.Commit ?? null, PullRequest: record.PullRequest, PullRequestEvidence: record.DeliveryEvidence?.PullRequest ?? null });
-        evidence.Commit = { ...evidence.Commit!, Replaced: record.Commit };
+      if (pullRequest !== null) {
+        if (!/^[1-9][0-9]*$/.test(pullRequest)) throw new Refusal('NotOpen', `'${pullRequest}' is not a pull request number.`);
+        take('PullRequest', pullRequest, () => checkPullRequest(record, pullRequest, record.Commit, runner));
       }
-      // A pull request was checked against the commit recorded then, so another commit needs it recorded again.
-      if (field === 'Commit' && !same && record.Commit !== null) { record.PullRequest = null; delete evidence.PullRequest; }
-      record[field] = value;
-    };
-    if (commit !== null) {
-      const r = gitIn(record.Repository, ['rev-parse', '--verify', '--quiet', `${commit}^{commit}`], runner);
-      if (r.code !== 0) throw new Refusal('NotOpen', `'${commit}' is not a commit in ${record.Repository}.`);
-      const full = r.stdout.trim();
-      take('Commit', full, () => checkCommit(record, full, runner));
-    }
-    if (pullRequest !== null) {
-      if (!/^[1-9][0-9]*$/.test(pullRequest)) throw new Refusal('NotOpen', `'${pullRequest}' is not a pull request number.`);
-      take('PullRequest', pullRequest, () => checkPullRequest(record, pullRequest, record.Commit, runner));
-    }
+    });
     record.DeliveryEvidence = evidence;
     record.Delivery = record.Commit && record.PullRequest ? 'Delivered' : 'Pending';
     saveRun(home, record);
@@ -1703,7 +1705,9 @@ export function showRun(home: string, id: string, deps: OpenDeps = {}): Shown {
     try { const taker = takerOf(home, runOf(home, id)); if (taker) finishTransfer(home, taker, deps, api); } finally { release(); }
     record = runOf(home, id);
   }
-  const found = record.State === 'Accepted' && !record.Trial ? deliveredSoFar(record, deps.Runner, latestAttempt(presented(home, record))?.Detail ?? '') : { Commit: record.Commit, PullRequest: record.PullRequest };
+  const found = record.State === 'Accepted' && !record.Trial
+    ? quotingSafely(home, record, () => deliveredSoFar(record, deps.Runner, latestAttempt(presented(home, record))?.Detail ?? ''))
+    : { Commit: record.Commit, PullRequest: record.PullRequest };
   return { State: record.State, Record: record, SessionMayRun: sessionMayRun(home, record), CurrentSnapshot: currentSnapshot(record), Commit: found.Commit, PullRequest: found.PullRequest };
 }
 

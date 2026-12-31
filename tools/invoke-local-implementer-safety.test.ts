@@ -1060,3 +1060,31 @@ for (const url of ['git@github.com:/me/r.git', 'git+ssh://git@github.com/me/r.gi
     await refused(() => delivered(deps, id, commit, '7'), 'DeliveryUnverified');
   }));
 }
+
+// An accepted run, its key then replaced: what git says while its delivery is looked at may quote the old one.
+const keyedDelivery = (body: (r: Rig, id: string, commit: string) => void) => keyed(async (r, id, w) => {
+  const made = fake(r, id);
+  reviewRun(r.Home, id, 'm', made.EndSnapshot as string);
+  closeRun(r.Home, id, 'accepted', 'm', '');
+  git(w, 'add', '-A'); git(w, 'commit', '-qm', 'delivery', '--allow-empty');
+  body(r, id, git(w, 'rev-parse', 'HEAD'));
+});
+for (const [name, verb, act] of [
+  ['--show', 'rev-list', (r: Rig, id: string, runner: Runner) => show({ ...r.Deps, Runner: runner }, id)],
+  ['--delivered', 'merge-base', (r: Rig, id: string, runner: Runner, commit: string) => delivered({ ...r.Deps, Runner: runner }, id, commit, null)],
+] as const) {
+  for (const gone of [true, false]) {
+    test(`A07 a git failure under ${name} quotes no key that is ${gone ? 'gone' : 'still held'}`, () => keyedDelivery((r, id, commit) => {
+      if (gone) rotate(r, NEW);
+      const before = bytesOf(r, id);
+      const runner: Runner = (command, args, options) => args.includes(verb) ? { code: 128, found: true, stdout: '', stderr: `fatal: bad ref refs/heads/${OLD}` } : run(command, args, options);
+      assert.throws(() => act(r, id, runner, commit), (error: Error & { Code?: string }) => {
+        assert.equal(error.Code, 'GitFailed', error.message);
+        absent(error.message);
+        assert.match(error.message, gone ? /withheld/ : /\[key\]/);
+        return true;
+      });
+      assert.equal(bytesOf(r, id), before);
+    }));
+  }
+}
