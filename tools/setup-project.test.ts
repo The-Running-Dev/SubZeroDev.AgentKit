@@ -19,14 +19,15 @@ test('setup-project checks publisher capability before scaffolding', () => {
 });
 
 test('setup-project drives only the TypeScript scripts', () => {
-  assert.doesNotMatch(driver, /\.ps1\b/);
+  // SubZeroDev.Infra's own two scripts are PowerShell; SubZeroDev.GitHub's are not.
+  assert.doesNotMatch(driver.replace(/New-AppDeploy\.ps1|deploy\/tofu\.ps1/g, ''), /\.ps1\b/);
   assert.doesNotMatch(driver, /(?:^|[\s`])-(?:TargetScoped|PlanOnly|LocalOnly|Language|Force)\b/m);
 });
 
 const section = (start: string, end: string) => driver.slice(driver.indexOf(start), driver.indexOf(end));
 
 test('setup-project requires the name but not the language', () => {
-  assert.match(driver, /^argument-hint: "<Name> \[language\] \[options\]"$/m);
+  assert.match(driver, /^argument-hint: "<Name> \[language\] \[--deploy none\|npm\|container\] \[--no-apply\] \[--local-only\] \[options\]"$/m);
   assert.doesNotMatch(driver, /If the name or the language is missing, ask/);
   assert.match(driver, /The name is required; if it is missing, ask\. The language is optional\./);
 });
@@ -38,7 +39,10 @@ test('setup-project keeps a deferred language deferred', () => {
 
 test('setup-project passes a given language as before', () => {
   const scaffolds = [...driver.matchAll(/`(node scripts\/new-project\.ts [^`]+)`/g)].map(match => match[1]);
-  assert.deepEqual(scaffolds, ['node scripts/new-project.ts --name <Name> --language <language> <options> --local-only']);
+  assert.deepEqual(scaffolds, [
+    'node scripts/new-project.ts --name <Name> --language <language> <options> --local-only',
+    'node scripts/new-project.ts --name <Name> --owner <owner> --visibility <its visibility> --adopt --branch add-scaffold --path <project path> --local-only',
+  ]);
 });
 
 test('setup-project finds the canonical checkout outside sibling folders, and never clones it', () => {
@@ -92,4 +96,29 @@ test('setup-project names the record repair for a stopped publication', () => {
   const commit = section('## 4. Commit the definition', '## 5. Report');
   assert.ok(commit.includes('`npm run adopt:record -- --owner <owner> --name <Name>`'));
   assert.match(commit, /leave the YAML and `config\/adoptions\.json` uncommitted/);
+});
+
+test('setup-project works locally only when told to', () => {
+  assert.match(section('## Options', '## 1. Locate the checkout'), /`--local-only`[^\n]*\*\*only when the user gives it\*\*: never offer it, and never fall back to it/);
+  assert.doesNotMatch(driver, /"local only"/);
+});
+
+test('setup-project detects the starting point and keeps an existing folder', () => {
+  const start = section('## Starting point', '## 2. Preconditions');
+  for (const kind of ['**new**', '**folder**', '**existing repository**']) assert.ok(start.includes(kind), kind);
+  const run = section('## 3. Run the scripts', '## 3A. Adopt an existing repository');
+  assert.ok(run.includes('`--adopt --path <project path>`'));
+  assert.match(run, /pass `--allow-secret <file>` only for files the user says are safe/);
+  const existing = section('## 3A. Adopt an existing repository', '## 4. Commit the definition');
+  assert.match(existing, /Ask the user, as a card, whether to add the missing standard files/);
+  assert.ok(existing.includes('--adopt --branch add-scaffold'));
+  assert.ok(section('## 3A. Adopt an existing repository', '## 4. Commit the definition').includes('`npm run adopt:prepare -- --owner <owner> --name <Name>`'));
+});
+
+test('setup-project applies infrastructure only after an approved summary', () => {
+  const deploy = section('## 4A. Deployment', '## 5. Report');
+  assert.match(deploy, /\*\*Never show plan output or `tofu show -json` to the user or print it\*\*/);
+  assert.ok(deploy.indexOf('ask the user to approve') < deploy.indexOf('apply deploy.tfplan'));
+  assert.ok(deploy.includes('-detailed-exitcode'));
+  assert.ok(deploy.includes('With `--no-apply`, stop here.'));
 });
