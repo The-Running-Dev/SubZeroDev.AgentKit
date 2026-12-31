@@ -1407,10 +1407,17 @@ export function repositoryOf(url: string): string | null {
     ?? /^(?:[^\/\\@:]+@)?([^\/\\:]{2,}):([^\/]+)\/([^\/]+?)(?:\.git)?\/?$/.exec(url);
   return found ? `${found[1]}/${found[2]}/${found[3]}`.toLowerCase() : null;
 }
+/** A shell word that holds nothing the shell would act on. */
+const WORD = String.raw`(?:"[^"$\x60]*"|'[^']*'|[^\s"';&|$\x60()<>]+)`;
+// Settings that decide how a connection is made or trusted, and not where it goes.
+const HARMLESS = 'BatchMode|ConnectTimeout|IdentitiesOnly|LogLevel|ServerAliveCountMax|ServerAliveInterval|StrictHostKeyChecking|UserKnownHostsFile';
+const PLAIN_SSH = new RegExp(String.raw`^("(?:[^"$\x60]*[\\/])?ssh(?:\.exe)?"|'(?:[^']*[\\/])?ssh(?:\.exe)?'|(?:[^\s"';&|$\x60()<>]*[\\/])?ssh(?:\.exe)?)` +
+  String.raw`(?:\s+(?:-i\s+${WORD}|-v+|-o\s*(?:${HARMLESS})=${WORD}))*\s*$`, 'i');
 /** The program git's ssh command names, when all it adds cannot change where a connection goes; else null. */
 function sshProgram(command: string): string | null {
   if (!command) return 'ssh';
-  return /^("?(?:[^"\s]*[\\/])?ssh(?:\.exe)?"?)(?:\s+(?:-i\s+\S+|-v+|-o\s+IdentitiesOnly=yes))*\s*$/i.exec(command)?.[1].replace(/"/g, '') ?? null;
+  const program = PLAIN_SSH.exec(command)?.[1];
+  return program ? program.replace(/^(["'])(.*)\1$/, '$2') : null;
 }
 /**
  * The URL with an SSH host alias (`git@github-work:o/r`) replaced by the host ssh would connect to, as `ssh -G` says
@@ -1451,7 +1458,7 @@ function intended(record: RunRecord, runner: Runner): { Heads: string[]; Bases: 
   };
   const configured = (name: string) => said(['config', '--get', name]);
   // The order git takes them in. A program that is not ssh may connect anywhere.
-  const sshCommand = process.env.GIT_SSH_COMMAND || configured('core.sshCommand') || (process.env.GIT_SSH ?? '');
+  const sshCommand = process.env.GIT_SSH_COMMAND || configured('core.sshCommand') || (process.env.GIT_SSH ? `"${process.env.GIT_SSH}"` : '');
   // A remote whose server is not known is not the same as no remote: leaving it out would answer from the others alone.
   const doubted = new Set<string>();
   const url = (remote: string, ...more: string[]) => {
@@ -1718,7 +1725,7 @@ export function removeRun(home: string, id: string, discard: boolean, deps: Open
         let status: ReturnType<typeof statusOf>;
         try { status = statusOf(w); } catch (error) { if (error instanceof Refusal) throw error; status = { code: 128, stdout: '', stderr: errorCode(error), found: true }; }
         if (status.code !== 0 && !discard) {
-          throw new Refusal('WorktreeDirty', `git could not read the worktree ${w} (${(status.stderr.trim() || status.stdout.trim()).split('\n')[0]}), so it cannot be shown clean; --discard throws it away.`);
+          throw new Refusal('WorktreeDirty', `git could not read the worktree ${w} (${sayable(home, record, (status.stderr.trim() || status.stdout.trim()).split('\n')[0])}), so it cannot be shown clean; --discard throws it away.`);
         }
         if (status.code === 0 && status.stdout.trim() && !discard) {
           throw new Refusal('WorktreeDirty', `The worktree ${w} has uncommitted changes (${sayable(home, record, status.stdout.trim().split('\n')[0].trim())}); --discard throws them away.`);
@@ -1726,7 +1733,7 @@ export function removeRun(home: string, id: string, discard: boolean, deps: Open
         const overlooked = status.code === 0 && !discard ? unwatched(w) : null;
         if (overlooked) throw new Refusal('WorktreeDirty', `git was told not to look at ${sayable(home, record, overlooked)} in ${w}, so it cannot be shown clean; --discard throws it away.`);
         const gone = gitIn(record.Repository, ['worktree', 'remove', '--force', w], deps.Runner, { LC_ALL: 'C' });
-        if (gone.code !== 0 && !discard && /locked working tree/.test(gone.stderr)) throw new Refusal('WorktreeDirty', `The worktree ${w} is locked, so it was not removed: ${noUserinfo(gone.stderr.trim())}`);
+        if (gone.code !== 0 && !discard && /locked working tree/.test(gone.stderr)) throw new Refusal('WorktreeDirty', `The worktree ${w} is locked, so it was not removed: ${sayable(home, record, noUserinfo(gone.stderr.trim()))}`);
         removePath(w, { Recursive: true, Force: true });
         if (gone.code !== 0) {
           if (discard) gitIn(record.Repository, ['worktree', 'unlock', w], deps.Runner);

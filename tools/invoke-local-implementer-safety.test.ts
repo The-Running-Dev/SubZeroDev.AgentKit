@@ -1011,3 +1011,28 @@ for (const [name, url, said] of [
   }));
 }
 
+for (const [command, program] of [
+  ['ssh -o StrictHostKeyChecking=no', 'ssh'],
+  ['"C:/Program Files/Git/usr/bin/ssh.exe"', 'C:/Program Files/Git/usr/bin/ssh.exe'],
+  ["ssh -i '/a b/k' -o UserKnownHostsFile=/dev/null", 'ssh'],
+] as const) {
+  test(`A06 git's ssh command ${command} changes no destination, so the remote is still resolved`, () => committed(async (r, id, commit) => {
+    git(r.Repo, 'remote', 'set-url', 'origin', 'work@gh:o/r.git');
+    git(r.Repo, 'config', 'core.sshCommand', command);
+    const inner = sshBy(byUser, ghBoth(commit)), ran: string[] = [];
+    delivered({ ...r.Deps, Runner: (c, args, options) => args[0] === '-G' ? (ran.push(c), inner('ssh', args, options)) : inner(c, args, options) }, id, commit, '7');
+    assert.ok(ran.length && ran.every(c => c === program), JSON.stringify(ran));
+  }));
+}
+
+for (const [name, arrange, runner, said] of [
+  ['a locked', () => {}, ((command, args, options) => args.includes('remove') ? { code: 128, found: true, stdout: '', stderr: `fatal: cannot remove a locked working tree, lock reason: x ${OLD}` } : run(command, args, options)) as Runner, /is locked/],
+  ['an unreadable', (r: Rig) => git(r.Repo, 'config', 'status.showUntrackedFiles', OLD), run, /could not read/],
+] as const) {
+  test(`A07 --remove quotes no key that is gone in what git says of ${name} worktree`, () => keyed(async (r, id, w) => {
+    fake(r, id); rotate(r, NEW);
+    git(w, 'checkout', '-q', '--', '.'); git(w, 'clean', '-qfd');
+    arrange(r);
+    assert.match(await unchanged(r, id, w, () => remove({ ...r.Deps, Runner: runner }, id, false), 'WorktreeDirty'), said);
+  }));
+}
