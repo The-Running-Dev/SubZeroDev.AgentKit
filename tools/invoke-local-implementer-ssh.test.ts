@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
+import { devNull } from 'node:os';
 import { join } from 'node:path';
 import { run } from './lib/process.ts';
 import type { Runner } from './lib/process.ts';
@@ -12,6 +13,9 @@ import { rig } from './lib/local-rig.ts';
 import type { Rig } from './lib/local-rig.ts';
 import { git } from './lib/fixtures.ts';
 
+// Nothing of the machine's own decides what runs or which ssh configuration it reads. A test file is its own process.
+delete process.env.GIT_SSH; delete process.env.GIT_SSH_COMMAND;
+process.env.GIT_CONFIG_GLOBAL = devNull; process.env.GIT_CONFIG_NOSYSTEM = '1';
 const windows = process.platform === 'win32';
 const needsSsh = { skip: run('ssh', ['-V']).found ? false : 'no ssh client is on PATH' };
 // `Match exec` is run by the user's shell, and a GIT_SSH script needs one.
@@ -86,7 +90,7 @@ for (const url of ['git@gh:o/r.git', 'gh:o/r.git', 'ssh://work@gh/o/r.git', 'ssh
     const script = join(r.Home, 'ssh'), seen = join(r.Home, 'seen');
     writeFileSync(script, `#!/bin/sh\nprintf '%s\\n' "$@" >> '${seen}'\nexit 1\n`);
     chmodSync(script, 0o755);
-    run('git', ['-C', r.Repo, 'ls-remote', 'origin'], { env: { ...process.env, GIT_SSH: script, GIT_SSH_COMMAND: undefined, GIT_SSH_VARIANT: 'ssh' } });
+    run('git', ['-C', r.Repo, 'ls-remote', 'origin'], { env: { ...process.env, GIT_SSH_COMMAND: `'${script}'`, GIT_SSH_VARIANT: 'ssh' } });
     const said = readFileSync(seen, 'utf8').split('\n').filter(Boolean);
     // git's own options and the remote command come around the port and the destination.
     const port = said.indexOf('-p'), destination = said.findIndex(word => /(^|@)gh$/.test(word));

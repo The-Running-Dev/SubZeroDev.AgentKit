@@ -1185,15 +1185,19 @@ test('A07 an ordinary git error is quoted as git said it, with a key or without 
 });
 
 test('A07 the CLI prints no form of a current key that a worktree registration quotes', () => keyed(async (r, id, w) => {
-  writeFileSync(r.KeyPath, ODD);
-  fake(r, id, { KeyIdentity: keyIdentity(ODD) });
+  // Its base64 has no slash, which a path on Windows would turn into another separator.
+  const key = 'sk-old "quoted" +é synthetic-9', plain = Buffer.from(key).toString('base64');
+  assert.equal(plain.includes('/'), false);
+  writeFileSync(r.KeyPath, key);
+  fake(r, id, { KeyIdentity: keyIdentity(key) });
   const registered = join(git(w, 'rev-parse', '--absolute-git-dir'), 'gitdir');
   // The forms a path can hold on every platform.
-  for (const form of [b64, b64.replace(/=+$/, ''), encodeURIComponent(ODD)]) {
+  for (const form of [plain, plain.replace(/=+$/, ''), encodeURIComponent(key)]) {
     writeFileSync(registered, `${join(r.Home, `at-${form}`, '.git')}\n`);
     const out = await cli(['--remove', id], env(r));
     assert.equal((out.Output as { Code?: string }).Code, 'NotOwner');
     assert.equal(JSON.stringify(out.Output).includes(form), false, JSON.stringify(out.Output));
+    assert.match(JSON.stringify(out.Output), /at-\[key\]/);
   }
 }));
 
