@@ -81,16 +81,23 @@ export function confirmNoChecks(repository: string, pullRequest: number, headSha
   if (rollup.Data.statusCheckRollup.length) return refuse('Statuses', rollup.Data.statusCheckRollup.length + ' check run(s) or status(es) are reported on the head.');
   const protection = api('branches/' + pathSegment(branch) + '/protection');
   if (protection.Ok) {
-    const required = hasFields(protection.Data, 'required_status_checks') ? protection.Data.required_status_checks : null;
-    const contexts = [...(Array.isArray(required?.contexts) ? required.contexts : []), ...(Array.isArray(required?.checks) ? required.checks : [])];
-    if (required !== null && (typeof required !== 'object' || contexts.length)) return refuse('Protection', 'branch protection on ' + branch + ' requires status checks.');
+    // Every protection answer names its own url; without one this is not a protection answer.
+    const answer: any = protection.Data;
+    if (!hasFields(answer, 'url') || !isText(answer.url)) return refuse('Protection', unreadable('Not a branch protection answer'));
+    const required: any = (answer as any).required_status_checks ?? null;
+    if (required !== null) {
+      const lists = [required.contexts, required.checks].filter(list => list !== undefined);
+      if (!lists.length || !lists.every(Array.isArray)) return refuse('Protection', unreadable('Malformed required_status_checks'));
+      if (lists.some(list => list.length)) return refuse('Protection', 'branch protection on ' + branch + ' requires status checks.');
+    }
   } else if (protection.Failure !== 'NotProtected' && protection.Failure !== 'PlanUnavailable')
     return refuse('Protection', 'branch protection on ' + branch + ' could not be read: ' + said(protection));
   const rules = api('rules/branches/' + pathSegment(branch) + '?per_page=100');
   if (rules.Ok) {
     if (!Array.isArray(rules.Data)) return refuse('Rules', unreadable('Branch rules are not a list'));
     if (rules.Data.length >= 100) return refuse('Rules', 'branch ' + branch + ' has 100 or more rules; they were not all read.');
-    const blocking = rules.Data.filter(rule => !hasFields(rule, 'type') || ['required_status_checks', 'workflows'].includes(rule.type));
+    if (!rules.Data.every(rule => hasFields(rule, 'type') && isText(rule.type))) return refuse('Rules', unreadable('A branch rule lacks a type'));
+    const blocking = rules.Data.filter(rule => ['required_status_checks', 'workflows'].includes(rule.type));
     if (blocking.length) return refuse('Rules', 'a branch rule on ' + branch + ' requires status checks or workflows.');
   } else if (rules.Failure !== 'PlanUnavailable') return refuse('Rules', 'branch rules on ' + branch + ' could not be read: ' + said(rules));
   return { Confirmed: true, Step: '', Reason: reason, Detail: '' };

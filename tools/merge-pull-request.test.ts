@@ -224,7 +224,7 @@ test('S52.3: each unconfirmed condition alone refuses NoChecksConfigured at its 
     ['Workflows', { workflows: (ref: string) => ref === 'abc123' ? fail('gh: No commit found for the ref abc123 (HTTP 404)') : fail('gh: Not Found (HTTP 404)') }],
     ['Statuses', { rollup: { stdout: { statusCheckRollup: [{ __typename: 'CheckRun', name: 'build', status: 'QUEUED' }] } } }],
     ['Statuses', { rollup: { stdout: { statusCheckRollup: [{ __typename: 'StatusContext', context: 'ci', state: 'SUCCESS' }] } } }],
-    ['Protection', { protection: { stdout: { required_status_checks: { contexts: ['build'], checks: [{ context: 'build' }] } } } }],
+    ['Protection', { protection: { stdout: { url: 'u', required_status_checks: { contexts: ['build'], checks: [{ context: 'build' }] } } } }],
     ['Protection', { protection: fail('gh: Not Found (HTTP 404)') }],
     ['Protection', { protection: fail('gh: HTTP 401: Bad credentials') }],
     ['Rules', { rules: { stdout: [{ type: 'required_status_checks' }] } }],
@@ -242,7 +242,7 @@ test('S52.3: each unconfirmed condition alone refuses NoChecksConfigured at its 
   }
 });
 test('S52.3: protection with no required checks and rules of other types confirm', async () => {
-  const r = await invokeMerge(input, declared({ protection: { stdout: { required_pull_request_reviews: {} } }, rules: { stdout: [{ type: 'deletion' }] } }).runner, noChecks);
+  const r = await invokeMerge(input, declared({ protection: { stdout: { url: 'u', required_pull_request_reviews: {} } }, rules: { stdout: [{ type: 'deletion' }] } }).runner, noChecks);
   assert.equal(r.State, 'Merged', r.Detail); assert.equal(r.Unchecked, true);
 });
 test('S52.4: the declaration is read at the default branch, never at the head', async () => {
@@ -345,4 +345,18 @@ test('AK-F03: complete pages merge, and a thread on the last of several still re
   const open = [page([node(true)], true, 'a'), page([], true, 'b'), page([{ ...node(false, 'z.ts'), line: null }], false, 'c')];
   const r = await invokeMerge(input, evidence(open).runner, wait);
   assert.equal(r.Refusal, 'UnresolvedThreads'); assert.deepEqual(r.UnresolvedThreads.map(t => t.Path), ['z.ts']);
+});
+test('AK-F03: malformed protection or rule answers never confirm no checks', async () => {
+  const cases: [string, Record<string, Answer>][] = [
+    ...['null', '[]', '"oops"', '{}', '{"message":"Server Error"}', '{"url":"u","required_status_checks":[]}',
+      '{"url":"u","required_status_checks":{}}', '{"url":"u","required_status_checks":"build"}',
+      '{"url":"u","required_status_checks":{"contexts":"build"}}', '{"url":"u","required_status_checks":{"contexts":[],"checks":{}}}',
+    ].map(stdout => ['Protection', { protection: { stdout } }] as [string, Record<string, Answer>]),
+    ...[[null], [{}], [{ type: null }], [{ type: 5 }], [{ type: '' }]].map(stdout => ['Rules', { rules: { stdout } }] as [string, Record<string, Answer>]),
+  ];
+  for (const [step, overrides] of cases) {
+    const m = declared(overrides); const r = await invokeMerge(input, m.runner, noChecks); const label = JSON.stringify(overrides);
+    assert.equal(r.State, 'NotEvaluated', label); assert.match(r.Detail, new RegExp('at ' + step + ':'), label);
+    assert.equal(m.calls.some(a => a[1] === 'merge'), false, label);
+  }
 });
