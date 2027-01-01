@@ -23,7 +23,7 @@ Map the plain-language options onto the scripts' options:
 - `--path` defaults, inside `new-project.ts`, to a sibling of the SubZeroDev.GitHub checkout named after the project. Resolve the same path yourself; Step 2 and `new-repository.ts --path` need it.
 - `--local-only` — stop after the scaffold step. Use it **only when the user gives it**: never offer it, and never fall back to it when a precondition fails.
 - `--deploy none|npm|container` — what the project ships: nothing, npm packages (to npmjs.com and GitHub Packages), or a container on the server.
-- `--no-apply` — write the deployment files but apply no infrastructure. Without it, a container deployment is applied, after the user approves its plan.
+- `--no-apply` — write the deployment files but plan and apply no infrastructure. Without it, a container deployment is applied, after the user approves its plan.
 - **"plan only"** — scaffold, commit and show the plan, then stop.
 
 When `--deploy` is not given, ask once, on one card, with those three choices; recommend none of them for the user. Choosing `container` also needs an app name and the port its container listens on: ask for both on the same card when they were not given. Do not ask about applying.
@@ -69,10 +69,31 @@ Check all of these before writing anything. Report each failure; never fix one o
 - **Scoped publisher.** For any publishing or "plan only" run, `node scripts/new-repository.ts --capabilities` must print JSON whose `targetScoped` is `true`, and whose `owners` lists `<owner>`. The **folder** case also needs `adoptFolder`, and `--deploy npm` needs `npmPublish`, both `true`, with `--local-only` too. If it does not, stop before scaffolding and report that the canonical checkout needs the target-scoped publisher update. Never fall back to an older script or to preview-only scope checking.
 - **Optional language.** When the language is deferred, `scripts/add-project-language.ts` must exist; it ships with the `new-project.ts` that takes `--language` as optional. If it is missing, stop before scaffolding and report that the canonical checkout needs the language-neutral `new-project.ts`. Never pick a language to get past it.
 - **Passphrase.** `TF_VAR_state_passphrase` is set and at least 16 characters. **Check only its length, and never print, echo or log the value** — `pwsh -NoProfile -Command "($env:TF_VAR_state_passphrase ?? '').Length -ge 16"` answers `True` or `False`. If the process does not have it, check the User scope the same way with `[Environment]::GetEnvironmentVariable('TF_VAR_state_passphrase','User')`; when it is only there, Step 3's commands load it into their own process from that scope. If it is in neither, ask the user to set it. Never set or write it anywhere.
-- **Deployment fits.** `--deploy npm` needs the language `node`. `--deploy container` needs a SubZeroDev.Infra checkout with `tools/New-AppDeploy.ps1`: the path in `$env:SUBZERODEV_INFRA_HOME`, else a `SubZeroDev.Infra` sibling of the current repository, else `D:\Dropbox\Projects\SubZeroDev.Infra`. It must be a git repository whose `origin` is `AbsoluteZeroDev/SubZeroDev.Infra`, on a clean, pulled `main`.
+- **Deployment fits.** `--deploy npm` needs the language `node`. `--deploy container` needs a SubZeroDev.Infra checkout with `AbsoluteZeroDev/SubZeroDev.Infra:tools/New-AppDeploy.ps1`: the path in `$env:SUBZERODEV_INFRA_HOME`, else a `SubZeroDev.Infra` sibling of the current repository, else `D:\Dropbox\Projects\SubZeroDev.Infra`. It must be a git repository whose `origin` is `AbsoluteZeroDev/SubZeroDev.Infra`, on a clean, pulled `main`.
 - **No definition yet.** Neither `repositories/The-Running-Dev/<Name>.yaml` nor `repositories/AbsoluteZeroDev/<Name>.yaml` exists in the checkout.
 
 For `--local-only`, skip the tofu, gh, scoped-publisher and passphrase checks. The optional-language check applies whenever the language is deferred.
+
+## The plan
+
+After the preconditions and before anything is written, run `node <kit root>/tools/get-setup-plan.ts` with the facts found, and follow what it returns:
+
+`--name <Name> --case new|folder|existing --path <project path> --capabilities '<the JSON new-repository.ts --capabilities printed>'`, then each of these that applies: `--language`, `--deploy`, `--app`, `--port`, `--plan-only`, `--local-only`, `--no-apply`, `--owner` and `--visibility` only as the user gave them, and for an existing repository `--origin-owner`, `--origin-name`, `--origin-visibility` (from `gh repo view`) and `--add-files yes|no` once answered.
+
+- `Ask` — ask its question as a card, then run it again with the answer.
+- `Stop` — report its reason and stop. Nothing has been written.
+- `Plan` — run only its steps, in its order. A `pull-request` or `read-environments` request is yours to make with the GitHub CLI (a non-draft pull request against `main`, or an environment read). For `require-capability`, run its `Command`, parse the JSON, and stop unless the named `Capability` is exactly `true`. For `review-infra-plan`, run its `SummaryCommand` and ask the user to approve the saved plan from that sanitized summary only; on refusal, cancellation or summary failure, run its `OnDecline` command and stop. A step with `After: adoption-merged` waits for the adoption PR to merge and the user to say to go on; `deploy-merged` waits for the deployment PR to merge, a published image pinned by digest, and the user to say to go on; `apply-approved` waits for explicit approval of the exact saved plan. A failed step stops setup (after a plan has been generated, run the listed cleanup even if a later step fails). The sections below say how to run each step; where they show a command the plan does not list, do not run it. Add `<repository options>`, and the `--required-check` flags the scaffold step printed, to the `new-project.ts` and `new-repository.ts` commands.
+
+### Execution matrix
+
+| | New project or existing folder | Existing repository |
+|---|---|---|
+| normal | scaffold, publish, record pull request, deployment | adoption pull request, then `adopt:apply` for this repository, then deployment |
+| plan only | local scaffold and commit, plan preview; no publication | stops: there is no safe preview |
+| local only | local scaffold and commit | stops: nothing to scaffold |
+| no apply | as normal, without infrastructure plan or apply | the same |
+
+A deferred language adds no `--language` anywhere. Owner and visibility default to `The-Running-Dev` and public for a new or folder project, and come from `origin` for an existing one; an input that disagrees is a question.
 
 ## 3. Run the scripts
 
@@ -96,6 +117,8 @@ Invoking this command authorizes creating that one repository and pushing its fi
 
 ## 3A. Adopt an existing repository
 
+**Adoption acts on this repository only.** The checkout's `--capabilities` must report `adoptApplyTarget`, checked before `adopt:prepare` and again before `adopt:apply`; without it, stop and report that the checkout needs the update. Never run `adopt:apply` without `--owner` and `--name`: unscoped, it applies every pending record. A refusal naming another repository is that repository's recovery, which needs its own authorization from the user: report it and stop.
+
 Ask the user, as a card, whether to add the missing standard files too. If yes, the checkout's `--capabilities` must report `adoptBranch`, the project must be on a clean `main`, and in the SubZeroDev.GitHub checkout run `node scripts/new-project.ts --name <Name> --owner <owner> --visibility <its visibility> --adopt --branch add-scaffold --path <project path> --local-only`, with `--language` only when the user gave one. Then, in the project, `git push -u origin add-scaffold` and open a non-draft pull request. It adds files only and keeps every existing one.
 
 Then, either way, in the SubZeroDev.GitHub checkout, with `GITHUB_TOKEN` taken from `gh auth token` into that process only:
@@ -103,7 +126,7 @@ Then, either way, in the SubZeroDev.GitHub checkout, with `GITHUB_TOKEN` taken f
 1. `git switch -c add-repository/<Name>`, then `npm run adopt:prepare -- --owner <owner> --name <Name>`. A refusal stops setup. A plan it refuses because `main` would be less protected needs `--reduce`, which only the user can decide: show the message and ask.
 2. `git add` the named `repositories/<owner>/<Name>.yaml` and `config/adoptions.json`, `git diff --check`, commit `Adopt <Name>`, push, open a non-draft pull request against `main`, and `git switch main`.
 3. Ask the user to merge it. Until then the settings are not applied; report that and stop.
-4. Once it has merged and the user says to go on: `git pull --ff-only`, `npm run adopt:apply`, `npm run check:adoption`.
+4. Once it has merged and the user says to go on: `git pull --ff-only`, run the plan's `adopt-capability` request to recheck `adoptApplyTarget`, then `node scripts/adopt-repository.ts apply --owner <owner> --name <Name>` (run directly, never through `npm run`, which can drop the options), `npm run check:adoption`. The check reports on every repository; report findings about another one, and change nothing for them.
 
 Then skip Step 4.
 
@@ -133,10 +156,10 @@ Only after the GitHub repository exists with its settings.
 2. In the project, branch `add-deploy`, `git add deploy`, commit, push and open a non-draft pull request. It never contains a secret; check that before committing.
 3. With `--no-apply`, stop here.
 4. An apply needs that pull request merged and an image already published by the app's own workflow, pinned by digest. This command writes neither the workflow, the `Dockerfile` nor the compose files. When either is missing, report the apply as skipped, name what is missing, and give the commands in `deploy/README.md`. When the user later says both are done, go on.
-5. Plan from the merged `main`: `./deploy/tofu.ps1 plan -var "initial_image=<image>@sha256:<digest>" -out=deploy.tfplan`, discarding its standard output. **Never show plan output or `tofu show -json` to the user or print it**: it holds secrets.
-6. Summarise the saved plan in plain language, from actions, addresses and names only: `./deploy/tofu.ps1 show -json deploy.tfplan | ConvertFrom-Json | ForEach-Object resource_changes | Where-Object { $_.change.actions -ne 'no-op' } | ForEach-Object { "$($_.change.actions -join '/') $($_.address)" }`. Say what is created, changed and deleted, by name, and ask the user to approve exactly that.
-7. On approval, `./deploy/tofu.ps1 apply deploy.tfplan`. Without approval, delete `deploy.tfplan` and report the apply as skipped.
-8. `./deploy/tofu.ps1 plan -detailed-exitcode -var "initial_image=<image>@sha256:<digest>"`, discarding its output: exit 0 means no changes. Anything else is reported as failed. Delete `deploy.tfplan`.
+5. Switch to and fast-forward the merged `main` using the listed steps, then plan: `./deploy/tofu.ps1 plan -var "initial_image=<image>@sha256:<digest>" -out=deploy.tfplan`, discarding its standard output. **Never show plan output or `tofu show -json` to the user or print it**: it holds secrets.
+6. Run the `infra-review` request: its summary command emits only actions and addresses, not resource values. Say what is created, changed and deleted, by name, and ask the user to approve exactly that saved plan. A failed summary cannot authorize apply.
+7. On approval, `./deploy/tofu.ps1 apply deploy.tfplan`. Without approval, run the request's cleanup and report apply as skipped.
+8. `./deploy/tofu.ps1 plan -detailed-exitcode -var "initial_image=<image>@sha256:<digest>"`, discarding its output: exit 0 means no changes. Anything else is reported as failed. Always run the listed cleanup after generating the plan, even if a later step stops or fails: the wrapper runs in `deploy/`, so the saved plan is `deploy/deploy.tfplan`.
 
 ## 5. Report
 
