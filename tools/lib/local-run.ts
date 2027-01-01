@@ -6,7 +6,7 @@ import { run } from './process.ts';
 import { removePath, renamePath, retryHeld } from './held-files.ts';
 import type { Runner } from './process.ts';
 import { createGh } from './github.ts';
-import { LookupFailed, checkoutGitEnvironment, configValue, namesServer, noUserinfo, remoteUrl, repositoryOf, sshFor, unaliased } from './repository.ts';
+import { LookupFailed, checkoutGitEnvironment, configValue, namesServer, noUserinfo, pushUrls, remoteUrl, repositoryOf, sshFor, unaliased } from './repository.ts';
 import type { Git } from './repository.ts';
 export { repositoryOf };
 import { Refusal, scrub } from './local-launch.ts';
@@ -1412,7 +1412,11 @@ function checkCommit(record: RunRecord, commit: string, runner: Runner): Checked
  * target: the `upstream` remote's (a fork delivering into it), `origin`'s, and the pushed one itself. Only the
  * repository's own remotes say so: not GH_REPO, not gh's configuration.
  */
-function intended(record: RunRecord, runner: Runner, say: Say): { Heads: string[]; Bases: string[]; Why: string } {
+interface Destinations {
+  Heads: string[]; Bases: string[]; Why: string; Host?: string;
+  MirrorBases: Set<string>; FetchFrom: Map<string, string>;
+}
+function intended(record: RunRecord, runner: Runner, say: Say): Destinations {
   try { return destinations(record, runner, say); }
   catch (error) {
     if (error instanceof LookupFailed) throw new Refusal('GitFailed', `${say(error.message)}. Where the branch is pushed is not known, so no repository was asked; make git work there and run again.`);
@@ -1420,37 +1424,63 @@ function intended(record: RunRecord, runner: Runner, say: Say): { Heads: string[
   }
 }
 /** Delivery detection and pull request verification both ask this. Only a setting that is not there is passed over. */
-function destinations(record: RunRecord, runner: Runner, say: Say): { Heads: string[]; Bases: string[]; Why: string } {
+function destinations(record: RunRecord, runner: Runner, say: Say): Destinations {
   const git: Git = args => gitIn(record.Repository, args, runner, { LC_ALL: 'C' });
   const ssh = sshFor(git);
   // A remote whose server is not known is not the same as no remote: leaving it out would answer from the others alone.
   const doubted = new Set<string>();
-  const url = (remote: string, push = false) => {
-    const written = remoteUrl(git, remote, push);
-    if (written === null) return null;
+  const fetchFrom = new Map<string, string>(), fetchBases = new Set<string>(), multiPush = new Set<string>();
+  const unknownDestinations = (Why: string): Destinations => ({ Heads: [], Bases: [], Why, MirrorBases: new Set(), FetchFrom: new Map() });
+  const placedAt = (remote: string, written: string) => {
     const real = unaliased(written, ssh, runner);
     const repository = repositoryOf(real);
-    // An SSH URL in a form that is not read here still names a server. A local path names none.
-    if (!real || (!repository && namesServer(written))) doubted.add(remote);
+    // A hosted URL that cannot be read is not a local path, even if it is the only URL of a remote.
+    const server = namesServer(written) || (/^[a-z][a-z0-9+.-]*:\/\//i.test(written) && !/^file:\/\//i.test(written));
+    if (!real || (!repository && server)) doubted.add(remote);
     return repository;
+  };
+  const url = (remote: string) => {
+    const written = remoteUrl(git, remote);
+    if (written === null) return null;
+    const repository = placedAt(remote, written);
+    if (repository) { fetchBases.add(repository); fetchFrom.set(repository, remote); }
+    return repository;
+  };
+  // A push goes to every push URL, so the pull request can be in any of their repositories.
+  const pushed = (remote: string) => {
+    const written = pushUrls(git, remote) ?? [];
+    return written.map(one => {
+      const repository = placedAt(remote, one);
+      if (repository) {
+        if (!fetchFrom.has(repository)) fetchFrom.set(repository, one);
+        if (written.length > 1) multiPush.add(repository);
+      }
+      return repository;
+    });
   };
   // branch.<b>.remote may only be what the branch was started from (`upstream/main`), so unless a push remote is
   // configured, both it and origin are places the branch can have gone.
   const chosen = configValue(git, `branch.${record.Branch}.pushRemote`) ?? configValue(git, 'remote.pushDefault');
   const tracked = configValue(git, `branch.${record.Branch}.remote`);
-  const pushes = chosen ? [chosen] : ['origin', ...(tracked && tracked !== '.' ? [tracked] : [])];
+  const pushes = chosen ? [chosen] : [...new Set(['origin', ...(tracked && tracked !== '.' ? [tracked] : [])])];
   // A setting may hold a URL or a remote that is gone, and the branch may have gone there; only origin may be absent.
   const missing = pushes.filter(remote => remote !== 'origin' && remoteUrl(git, remote) === null);
-  if (missing.length) return { Heads: [], Bases: [], Why: `the branch is set to be pushed to ${missing.map(say).join(' and ')}, which is no remote of the repository, so which repository the pull request is in is not known` };
+  if (missing.length) return unknownDestinations(`the branch is set to be pushed to ${missing.map(say).join(' and ')}, which is no remote of the repository, so which repository the pull request is in is not known`);
   const some = (repos: (string | null)[]) => [...new Set(repos.filter((repo): repo is string => !!repo))];
-  const Heads = some(pushes.map(remote => url(remote, true)));
-  const Bases = some([url('upstream'), url('origin'), ...pushes.map(remote => url(remote)), ...Heads]);
-  if (doubted.size) return { Heads: [], Bases: [], Why: `which server ssh reaches for remote ${[...doubted].map(say).join(' and ')} is not known, so which repository the pull request is in is not known` };
-  return { Heads, Bases, Why: 'no remote of the repository names where the branch is pushed, so which repository the pull request is in is not known' };
+  const origin = url('origin');
+  const normalBases = [url('upstream'), origin, ...pushes.map(remote => url(remote))];
+  const Heads = some(pushes.flatMap(pushed)), Bases = some([...normalBases, ...Heads]);
+  if (doubted.size) return unknownDestinations(`a URL of remote ${[...doubted].map(say).join(' and ')} names no repository that can be read, or ssh does not say which server it reaches, so which repository the pull request is in is not known`);
+  const Host = origin?.split('/')[0];
+  // Only an additional push-only destination on another host can be treated as an optional mirror.
+  // A configured fetch base (including upstream) remains necessary evidence.
+  const MirrorBases = new Set([...multiPush].filter(base => Host && base.split('/')[0] !== Host && !fetchBases.has(base)));
+  return { Heads, Bases, Host, MirrorBases, FetchFrom: fetchFrom, Why: 'no remote of the repository names where the branch is pushed, so which repository the pull request is in is not known' };
 }
 interface PullView { number?: number; url?: string; headRefName?: string; headRefOid?: string; headRepository?: { name?: string } | null; headRepositoryOwner?: { login?: string } | null }
 const PULL_FIELDS = 'number,url,headRefName,headRefOid,headRepository,headRepositoryOwner';
 const validPrNumber = (number: unknown): number is number => typeof number === 'number' && Number.isSafeInteger(number) && number > 0;
+const validPrHead = (head: unknown): head is string => typeof head === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(head);
 function urlNumber(url: unknown): number | null {
   const found = typeof url === 'string' ? /^https:\/\/.+\/pull\/([1-9]\d*)\/?$/i.exec(url) : null;
   const number = found ? Number(found[1]) : null;
@@ -1477,18 +1507,19 @@ function checkPullRequest(record: RunRecord, number: string, commit: string | nu
   if (!at.Heads.length) return unknown(at.Why);
   let worst: Checked | null = null;
   for (const base of at.Bases) {
-    const checked = checkPullRequestIn(record, base, at.Heads, number, commit, runner, say);
+    const checked = checkPullRequestIn(record, base, at.Heads, number, commit, runner, say, at.FetchFrom.get(base)!);
     if (checked.Ok) return checked;
     if (!worst || (worst.Ok === false && worst.Attestable && !checked.Attestable)) worst = checked;
   }
   return worst!;
 }
-function checkPullRequestIn(record: RunRecord, base: string, heads: string[], number: string, commit: string | null, runner: Runner, say: Say): Checked {
+function checkPullRequestIn(record: RunRecord, base: string, heads: string[], number: string, commit: string | null, runner: Runner, say: Say, source: string): Checked {
   const asked = createGh(runner).json<PullView>(['pr', 'view', number, '--repo', base, '--json', PULL_FIELDS], { Cwd: record.Repository, TimeoutMs: 120_000 });
   const pr = asked.Ok ? asked.Data : null;
   if (!pr || typeof pr.headRefName !== 'string' || typeof pr.headRefOid !== 'string') return unknown(`gh could not show it (${say(noUserinfo(asked.Detail)) || 'its output is not a pull request'})`);
   if (!validPrNumber(pr.number)) return unknown('gh did not say its pull request number');
   if (pr.number !== Number(number) || (pr.url && urlNumber(pr.url) !== pr.number)) return contradicted('gh answered with another pull request number or inconsistent URL');
+  if (!validPrHead(pr.headRefOid)) return contradicted('gh answered with an invalid pull request head object ID');
   const found = placed(pr);
   if (!found.Base) return unknown('gh did not say which repository it is in');
   if (found.Base !== base) return contradicted(`it is in ${say(found.Base)}, not ${say(base)}; if the repository was renamed, set the remote's URL to its new name`);
@@ -1497,7 +1528,7 @@ function checkPullRequestIn(record: RunRecord, base: string, heads: string[], nu
   if (pr.headRefName !== record.Branch) return contradicted(`its branch is '${say(pr.headRefName)}', not '${record.Branch}'`);
   if (!commit) return unknown('no delivery commit is recorded to compare its head with');
   if (pr.headRefOid === commit) return agrees;
-  if (gitIn(record.Repository, ['rev-parse', '--verify', '--quiet', `${pr.headRefOid}^{commit}`], runner).code !== 0 && !fetchObjects(record, pr.headRefOid, runner).Ok) {
+  if (gitIn(record.Repository, ['rev-parse', '--verify', '--quiet', `${pr.headRefOid}^{commit}`], runner).code !== 0 && !fetchObjects(record, source, pr.headRefOid, runner).Ok) {
     return unknown(`its head ${pr.headRefOid} is not here and could not be fetched`);
   }
   return asks(record, ['merge-base', '--is-ancestor', commit, pr.headRefOid], runner) ? agrees : contradicted(`its head ${pr.headRefOid} does not hold ${commit}`);
@@ -1574,10 +1605,13 @@ export function currentSnapshot(record: RunRecord): string | null {
 }
 
 /** Fetches a commit's objects only: no branch, tracking ref, tag or FETCH_HEAD is written. */
-function fetchObjects(record: RunRecord, id: string, runner: Runner): { Ok: boolean; Args: string[]; Code: number; Said: string } {
-  const Args = ['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', 'origin', id];
-  const fetched = runner('git', ['-C', record.Repository, ...Args], { timeout: 120_000, env: { ...checkoutGitEnvironment(), GIT_TERMINAL_PROMPT: '0' } });
-  return { Ok: fetched.code === 0, Args, Code: fetched.code, Said: noUserinfo(fetched.stderr.trim()) };
+function fetchObjects(record: RunRecord, source: string, id: string, runner: Runner): { Ok: boolean; Args: string[]; Code: number; Said: string } {
+  // Source comes from the configured fetch remote, or the exact configured push URL for a push-only base.
+  // Never use a URL supplied by gh, and never expose userinfo from a configured URL in the refusal.
+  if (!validPrHead(id)) throw new Refusal('GhFailed', 'gh gave no full pull request head object ID; no fetch was made.');
+  const args = ['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--', source, id];
+  const fetched = runner('git', ['-C', record.Repository, ...args], { timeout: 120_000, env: { ...checkoutGitEnvironment(), GIT_TERMINAL_PROMPT: '0' } });
+  return { Ok: fetched.found && !fetched.timedOut && !fetched.noStatus && fetched.code === 0, Args: args.map(noUserinfo), Code: fetched.code, Said: noUserinfo(fetched.stderr.trim()) };
 }
 
 /** What the branch and the repository's pull requests already hold for an accepted run. A git or gh
@@ -1612,14 +1646,21 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: 
   let pullRequest = record.PullRequest;
   if (!pullRequest && commit) {
     const at = intended(record, runner, say);
-    let prs: { number: number; headRefOid: string; Doubt: 'Moved' | 'Unplaced' | null; RenameHead?: string }[] | null = at.Heads.length ? [] : null, said = `${at.Why}.`;
+    let prs: { number: number; headRefOid: string; Doubt: 'Moved' | 'Unplaced' | null; RenameHead?: string; Host: string; Source: string }[] | null = at.Heads.length ? [] : null, said = `${at.Why}.`;
     // Asked at most once each, and only when a pull request's head is somewhere the remotes do not name.
     let renamed: string[] | null = null;
     const nowCalled = () => renamed ??= at.Heads.map(head => ({ head, now: currentName(record, head, runner, say) })).filter(n => n.now !== n.head).map(n => n.now);
     let cut = false;
+    // A list that failed on a push-only mirror on another host. Only a pull request found on
+    // origin's host answers in spite of it: finding none is still not knowing.
+    let unlisted = '';
     for (const base of at.Heads.length ? at.Bases : []) {
       const listed = createGh(runner).json<PullView[]>(['pr', 'list', '--repo', base, '--head', record.Branch, '--state', 'all', '--json', PULL_FIELDS, '--limit', '100'], { Cwd: record.Repository, TimeoutMs: 120_000 });
-      if (!listed.Ok || !Array.isArray(listed.Data) || !listed.Data.every(pr => validPrNumber(pr?.number) && typeof pr.headRefOid === 'string'
+      if (!listed.Ok && at.MirrorBases.has(base)) {
+        unlisted ||= say(noUserinfo(listed.Detail)) || 'its output is not a list of pull requests.';
+        continue;
+      }
+      if (!listed.Ok || !Array.isArray(listed.Data) || !listed.Data.every(pr => validPrNumber(pr?.number) && validPrHead(pr.headRefOid)
         && pr.headRefName === record.Branch && (!pr.url || urlNumber(pr.url) === pr.number))) {
         prs = null; said = say(noUserinfo(listed.Detail)) || 'its output is not a list of pull requests.';
         break;
@@ -1636,19 +1677,21 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: 
         // name lookup must not prevent recognizing a delivery with independently complete evidence (#730).
         const RenameHead = !elsewhere && placedHere && !at.Heads.includes(found.Head!) ? found.Head! : undefined;
         const Doubt = elsewhere || (placedHere && !at.Heads.includes(found.Head!)) ? 'Moved' : !placedHere ? 'Unplaced' : null;
-        prs!.push({ number: pr.number!, headRefOid: pr.headRefOid!, Doubt, RenameHead });
+        prs!.push({ number: pr.number!, headRefOid: pr.headRefOid!, Doubt, RenameHead, Host: base.split('/')[0], Source: at.FetchFrom.get(base)! });
       }
     }
+    const noList = () => new Refusal('GhFailed', 'gh pr list gave no list, so whether commit ' + commit + ' already has a pull request is not known: ' + said + ' Run --show again once gh works; a pull request you know is this delivery\'s is recorded with --delivered ' + record.Run + ' --pull-request <n> --attest "<how you know>", and where none can be opened, record the commit with --commit ' + commit + ' and stop there: --show keeps refusing, and nothing more is needed.');
     // With no remote, and no GH_REPO naming one for gh, there is no pull request to find.
-    if (!prs && (process.env.GH_REPO || ask(['remote']).stdout.trim())) {
-      throw new Refusal('GhFailed', 'gh pr list gave no list, so whether commit ' + commit + ' already has a pull request is not known: ' + said + ' Run --show again once gh works; a pull request you know is this delivery\'s is recorded with --delivered ' + record.Run + ' --pull-request <n> --attest "<how you know>", and where none can be opened, record the commit with --commit ' + commit + ' and stop there: --show keeps refusing, and nothing more is needed.');
-    }
+    if (!prs && (process.env.GH_REPO || ask(['remote']).stdout.trim())) throw noList();
     // Those gh places where this run delivers come first, so a doubtful one never hides a good one.
-    for (const pr of (prs ?? []).sort((a, b) => Number(!!a.Doubt) - Number(!!b.Doubt) || a.number - b.number)) {
+    // Exact evidence needs neither a rename lookup nor fetching unrelated commits. A lower-numbered
+    // candidate whose head cannot be compared must not hide a proven delivery.
+    for (const pr of (prs ?? []).sort((a, b) => Number(!!a.Doubt) - Number(!!b.Doubt) || Number(b.headRefOid === commit) - Number(a.headRefOid === commit) || a.number - b.number)) {
+      if (unlisted && pr.Host !== at.Host) continue;
       if (pr.RenameHead && !nowCalled().includes(pr.RenameHead)) continue;
       if (pr.headRefOid !== commit && ask(['rev-parse', '--verify', '--quiet', `${pr.headRefOid}^{commit}`]).code !== 0) {
         // Pushed to from elsewhere, so not held here: fetch the objects only, since only they can answer.
-        const got = fetchObjects(record, pr.headRefOid, runner);
+        const got = fetchObjects(record, pr.Source, pr.headRefOid, runner);
         if (!got.Ok) throw new Refusal('GitFailed', `git ${got.Args.join(' ')} failed (${got.Code}), so pull request ${pr.number} cannot be compared with ${commit}: ${got.Said}. If that pull request is this delivery's, record it with --delivered ${record.Run} --pull-request ${pr.number} --attest "<how you know>"; if not, make git ${got.Args.join(' ')} work and run --show again.`);
       }
       if (pr.headRefOid === commit || ask(['merge-base', '--is-ancestor', commit, pr.headRefOid]).code === 0) {
@@ -1657,6 +1700,7 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: 
         pullRequest = String(pr.number); break;
       }
     }
+    if (!pullRequest && unlisted) { said = unlisted; throw noList(); }
     if (!pullRequest && cut) throw new Refusal('GhFailed', `gh pr list stopped at its limit of 100 pull requests, so whether commit ${commit} already has one is not known. Record the one that is this delivery's with --delivered ${record.Run} --pull-request <n> --attest "<how you know>".`);
   }
   return { Commit: commit, PullRequest: pullRequest };
