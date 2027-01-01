@@ -187,6 +187,7 @@ export async function invokeMerge(input: MergeOptions, runner: Runner = run, wai
   const repository = resolveRepository(process.cwd(), runner, input.repository);
   if (!repository.Ok) return result('NotEvaluated', { Refusal: 'RepositoryUnknown', Detail: repository.Detail });
   // Every gh call from here, the merge included, names this repository.
+  const named = !!input.repository;
   input = { ...input, repository: repository.Slug };
   const pr = getPullRequestState(input, runner);
   if (pr.Failure) return result('NotEvaluated', { Refusal: pr.Failure, Detail: pr.Detail });
@@ -214,9 +215,12 @@ export async function invokeMerge(input: MergeOptions, runner: Runner = run, wai
   if (after.State?.toUpperCase() !== 'OPEN') return result('Refused', { Refusal: 'NotOpen', Passed, Detail: 'Pull request state is ' + after.State + '.' });
   if (after.IsDraft) return result('Refused', { Refusal: 'IsDraft', Passed });
   if (input.dryRun) return result('WouldMerge', { Passed, ...unchecked });
-  const args = ['pr', 'merge', String(input.pullRequest), '--' + method, '--match-head-commit', input.headSha, ...repositoryArgs(input.repository)];
+  // gh deletes the local branch too only when no --repo flag was given, so for the checkout's own repository
+  // the same name is passed as GH_REPO, which replaces any ambient one.
+  const byEnvironment = !!input.deleteBranch && !named;
+  const args = ['pr', 'merge', String(input.pullRequest), '--' + method, '--match-head-commit', input.headSha, ...(byEnvironment ? [] : repositoryArgs(input.repository))];
   if (input.deleteBranch) args.push('--delete-branch');
-  const merge = createGh(runner).run(args);
+  const merge = createGh(runner, byEnvironment ? { ...process.env, GH_REPO: repository.Slug } : process.env).run(args);
   if (merge.Failure === 'GhMissing') return result('NotEvaluated', { Refusal: 'GhUnavailable', Passed, Detail: merge.Detail });
   if (!merge.Ok) {
     // gh merges on the server first, then switches the local checkout and deletes the local branch;

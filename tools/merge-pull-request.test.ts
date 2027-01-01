@@ -405,3 +405,20 @@ test('F01 an answer for another repository or pull request never merges', async 
     assert.equal(r.State, 'NotEvaluated', url); assert.equal(m.calls.some(a => a[1] === 'merge'), false);
   }
 });
+test('F01 --delete-branch keeps gh deleting the local branch, still bound to the repository', async () => {
+  const before = process.env.GH_REPO;
+  process.env.GH_REPO = 'attacker/redirect';
+  try {
+    for (const [repository, flag, variable] of [[undefined, false, 'github.com/o/r'], ['github.com/o/r', true, 'attacker/redirect']] as const) {
+      const m = mock(); let merged: { args: string[]; repo?: string } | undefined;
+      const r = await invokeMerge({ ...input, deleteBranch: true, repository }, (command, args, options) => {
+        if (args[1] === 'merge') merged = { args, repo: options?.env?.GH_REPO };
+        return m.runner(command, args, options);
+      }, wait);
+      assert.equal(r.State, 'Merged', r.Detail);
+      // gh takes the flag over the variable, and decides local deletion by the flag alone.
+      assert.equal(merged!.args.includes('-R'), flag); assert.equal(merged!.repo, variable);
+      assert.ok(merged!.args.includes('--delete-branch'));
+    }
+  } finally { before === undefined ? delete process.env.GH_REPO : process.env.GH_REPO = before; }
+});
