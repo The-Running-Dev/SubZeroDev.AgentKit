@@ -206,6 +206,8 @@ export async function invokeMerge(input: MergeOptions, runner: Runner = run, wai
   const after = getPullRequestState(input, runner);
   if (after.Failure) return result('NotEvaluated', { Refusal: after.Failure, Passed, Detail: after.Detail });
   if (after.HeadSha?.toLowerCase() !== input.headSha.toLowerCase()) return result('Refused', { Refusal: 'HeadMoved', Passed, Detail: 'Pull request head is ' + after.HeadSha + '.' });
+  if (after.State?.toUpperCase() !== 'OPEN') return result('Refused', { Refusal: 'NotOpen', Passed, Detail: 'Pull request state is ' + after.State + '.' });
+  if (after.IsDraft) return result('Refused', { Refusal: 'IsDraft', Passed });
   if (input.dryRun) return result('WouldMerge', { Passed, ...unchecked });
   const args = ['pr', 'merge', String(input.pullRequest), '--' + method, '--match-head-commit', input.headSha, ...repositoryArgs(input.repository)];
   if (input.deleteBranch) args.push('--delete-branch');

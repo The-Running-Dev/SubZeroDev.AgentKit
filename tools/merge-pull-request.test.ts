@@ -360,3 +360,12 @@ test('AK-F03: malformed protection or rule answers never confirm no checks', asy
     assert.equal(m.calls.some(a => a[1] === 'merge'), false, label);
   }
 });
+test('a pull request closed or turned draft while threads were read is not merged', async () => {
+  for (const [change, refusal] of [[{ state: 'CLOSED' }, 'NotOpen'], [{ isDraft: true }, 'IsDraft']] as const) {
+    let views = 0; const m = mock();
+    const runner: Runner = (command, args) => args[0] === 'pr' && args[1] === 'view' && ++views > 1
+      ? response({ state: 'OPEN', isDraft: false, headRefOid: 'abc123', ...(change as object) }) : m.runner(command, args);
+    const r = await invokeMerge({ ...input, dryRun: true }, runner, wait);
+    assert.equal(r.State, 'Refused'); assert.equal(r.Refusal, refusal);
+  }
+});
