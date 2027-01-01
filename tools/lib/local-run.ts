@@ -1412,7 +1412,7 @@ function checkCommit(record: RunRecord, commit: string, runner: Runner): Checked
  * target: the `upstream` remote's (a fork delivering into it), `origin`'s, and the pushed one itself. Only the
  * repository's own remotes say so: not GH_REPO, not gh's configuration.
  */
-function intended(record: RunRecord, runner: Runner, say: Say): { Heads: string[]; Bases: string[]; Why: string } {
+function intended(record: RunRecord, runner: Runner, say: Say): { Heads: string[]; Bases: string[]; Why: string; Host?: string } {
   try { return destinations(record, runner, say); }
   catch (error) {
     if (error instanceof LookupFailed) throw new Refusal('GitFailed', `${say(error.message)}. Where the branch is pushed is not known, so no repository was asked; make git work there and run again.`);
@@ -1420,7 +1420,7 @@ function intended(record: RunRecord, runner: Runner, say: Say): { Heads: string[
   }
 }
 /** Delivery detection and pull request verification both ask this. Only a setting that is not there is passed over. */
-function destinations(record: RunRecord, runner: Runner, say: Say): { Heads: string[]; Bases: string[]; Why: string } {
+function destinations(record: RunRecord, runner: Runner, say: Say): { Heads: string[]; Bases: string[]; Why: string; Host?: string } {
   const git: Git = args => gitIn(record.Repository, args, runner, { LC_ALL: 'C' });
   const ssh = sshFor(git);
   // A remote whose server is not known is not the same as no remote: leaving it out would answer from the others alone.
@@ -1452,9 +1452,10 @@ function destinations(record: RunRecord, runner: Runner, say: Say): { Heads: str
   if (missing.length) return { Heads: [], Bases: [], Why: `the branch is set to be pushed to ${missing.map(say).join(' and ')}, which is no remote of the repository, so which repository the pull request is in is not known` };
   const some = (repos: (string | null)[]) => [...new Set(repos.filter((repo): repo is string => !!repo))];
   const Heads = some(pushes.flatMap(pushed));
-  const Bases = some([url('upstream'), url('origin'), ...pushes.map(remote => url(remote)), ...Heads]);
+  const origin = url('origin');
+  const Bases = some([url('upstream'), origin, ...pushes.map(remote => url(remote)), ...Heads]);
   if (doubted.size) return { Heads: [], Bases: [], Why: `a URL of remote ${[...doubted].map(say).join(' and ')} names no repository that can be read, or ssh does not say which server it reaches, so which repository the pull request is in is not known` };
-  return { Heads, Bases, Why: 'no remote of the repository names where the branch is pushed, so which repository the pull request is in is not known' };
+  return { Heads, Bases, Host: origin?.split('/')[0], Why: 'no remote of the repository names where the branch is pushed, so which repository the pull request is in is not known' };
 }
 interface PullView { number?: number; url?: string; headRefName?: string; headRefOid?: string; headRepository?: { name?: string } | null; headRepositoryOwner?: { login?: string } | null }
 const PULL_FIELDS = 'number,url,headRefName,headRefOid,headRepository,headRepositoryOwner';
@@ -1620,13 +1621,20 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: 
   let pullRequest = record.PullRequest;
   if (!pullRequest && commit) {
     const at = intended(record, runner, say);
-    let prs: { number: number; headRefOid: string; Doubt: 'Moved' | 'Unplaced' | null; RenameHead?: string }[] | null = at.Heads.length ? [] : null, said = `${at.Why}.`;
+    let prs: { number: number; headRefOid: string; Doubt: 'Moved' | 'Unplaced' | null; RenameHead?: string; Host: string }[] | null = at.Heads.length ? [] : null, said = `${at.Why}.`;
     // Asked at most once each, and only when a pull request's head is somewhere the remotes do not name.
     let renamed: string[] | null = null;
     const nowCalled = () => renamed ??= at.Heads.map(head => ({ head, now: currentName(record, head, runner, say) })).filter(n => n.now !== n.head).map(n => n.now);
     let cut = false;
+    // A list that failed on a host other than origin's, as for a push mirror there. Only a pull request found on
+    // origin's host answers in spite of it: finding none is still not knowing.
+    let unlisted = '';
     for (const base of at.Heads.length ? at.Bases : []) {
       const listed = createGh(runner).json<PullView[]>(['pr', 'list', '--repo', base, '--head', record.Branch, '--state', 'all', '--json', PULL_FIELDS, '--limit', '100'], { Cwd: record.Repository, TimeoutMs: 120_000 });
+      if (!listed.Ok && at.Host && base.split('/')[0] !== at.Host) {
+        unlisted ||= say(noUserinfo(listed.Detail)) || 'its output is not a list of pull requests.';
+        continue;
+      }
       if (!listed.Ok || !Array.isArray(listed.Data) || !listed.Data.every(pr => validPrNumber(pr?.number) && typeof pr.headRefOid === 'string'
         && pr.headRefName === record.Branch && (!pr.url || urlNumber(pr.url) === pr.number))) {
         prs = null; said = say(noUserinfo(listed.Detail)) || 'its output is not a list of pull requests.';
@@ -1644,15 +1652,15 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: 
         // name lookup must not prevent recognizing a delivery with independently complete evidence (#730).
         const RenameHead = !elsewhere && placedHere && !at.Heads.includes(found.Head!) ? found.Head! : undefined;
         const Doubt = elsewhere || (placedHere && !at.Heads.includes(found.Head!)) ? 'Moved' : !placedHere ? 'Unplaced' : null;
-        prs!.push({ number: pr.number!, headRefOid: pr.headRefOid!, Doubt, RenameHead });
+        prs!.push({ number: pr.number!, headRefOid: pr.headRefOid!, Doubt, RenameHead, Host: base.split('/')[0] });
       }
     }
+    const noList = () => new Refusal('GhFailed', 'gh pr list gave no list, so whether commit ' + commit + ' already has a pull request is not known: ' + said + ' Run --show again once gh works; a pull request you know is this delivery\'s is recorded with --delivered ' + record.Run + ' --pull-request <n> --attest "<how you know>", and where none can be opened, record the commit with --commit ' + commit + ' and stop there: --show keeps refusing, and nothing more is needed.');
     // With no remote, and no GH_REPO naming one for gh, there is no pull request to find.
-    if (!prs && (process.env.GH_REPO || ask(['remote']).stdout.trim())) {
-      throw new Refusal('GhFailed', 'gh pr list gave no list, so whether commit ' + commit + ' already has a pull request is not known: ' + said + ' Run --show again once gh works; a pull request you know is this delivery\'s is recorded with --delivered ' + record.Run + ' --pull-request <n> --attest "<how you know>", and where none can be opened, record the commit with --commit ' + commit + ' and stop there: --show keeps refusing, and nothing more is needed.');
-    }
+    if (!prs && (process.env.GH_REPO || ask(['remote']).stdout.trim())) throw noList();
     // Those gh places where this run delivers come first, so a doubtful one never hides a good one.
     for (const pr of (prs ?? []).sort((a, b) => Number(!!a.Doubt) - Number(!!b.Doubt) || a.number - b.number)) {
+      if (unlisted && pr.Host !== at.Host) continue;
       if (pr.RenameHead && !nowCalled().includes(pr.RenameHead)) continue;
       if (pr.headRefOid !== commit && ask(['rev-parse', '--verify', '--quiet', `${pr.headRefOid}^{commit}`]).code !== 0) {
         // Pushed to from elsewhere, so not held here: fetch the objects only, since only they can answer.
@@ -1665,6 +1673,7 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: 
         pullRequest = String(pr.number); break;
       }
     }
+    if (!pullRequest && unlisted) { said = unlisted; throw noList(); }
     if (!pullRequest && cut) throw new Refusal('GhFailed', `gh pr list stopped at its limit of 100 pull requests, so whether commit ${commit} already has one is not known. Record the one that is this delivery's with --delivered ${record.Run} --pull-request <n> --attest "<how you know>".`);
   }
   return { Commit: commit, PullRequest: pullRequest };

@@ -129,6 +129,14 @@ test('one push repository that cannot be listed is not passed over', () => deliv
   pushTo(record, 'https://github.com/o/r.git', 'https://github.com/other/r.git');
   assert.throws(() => deliveredSoFar(record, listing(record, 'github.com/o/r', [], 'github.com/other/r')), refusesCode('GhFailed'));
 }));
+test('a mirror on another host that cannot be listed does not hide the pull request on origin\'s', () => deliveryRecord(record => {
+  pushTo(record, 'https://github.com/o/r.git', 'https://example.org/m/r.git');
+  assert.equal(deliveredSoFar(record, listing(record, 'github.com/o/r', [], 'example.org/m/r')).PullRequest, '7');
+  // Finding none is not knowing, and neither is one found only off origin's host or an origin host that failed.
+  for (const [holding, broken] of [['', 'example.org/m/r'], ['example.org/m/r', 'github.com/o/r']]) {
+    assert.throws(() => deliveredSoFar(record, listing(record, holding, [], broken)), refusesCode('GhFailed'));
+  }
+}));
 test('a push URL whose repository cannot be read leaves the others unasked', () => deliveryRecord(record => {
   pushTo(record, 'https://github.com/o/r.git', 'https://example.com/group/sub/r.git');
   const seen: string[][] = [];
