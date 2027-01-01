@@ -1272,7 +1272,14 @@ export function startStandIn(steps: StandInStep[]): Promise<{
 //       at its limit with no match is GhFailed. The head must be in the repository the
 //       branch is pushed to: branch.<b>.pushRemote or remote.pushDefault where set, else origin's
 //       or branch.<b>.remote's (which may only be what the branch started from). The pull request must be in that repository, origin's, or upstream's, which is
-//       the supported fork workflow. An SSH host alias is read as `ssh -G` resolves it for the URL's
+//       the supported fork workflow. All push URLs of a selected remote are examined, with duplicate
+//       repository identities asked once. An unreadable hosted URL or blank push URL never means
+//       no delivery. Only a failed list of an additional push-only destination on another host may
+//       be passed over, and only when a delivery is proved on origin's host. A configured fetch base
+//       (including upstream) is not optional. Exact head evidence comes before candidates needing
+//       another object fetch; an advanced head is fetched from the configured destination for the
+//       queried repository, as objects only, and the head must be a full Git object ID.
+//       An SSH host alias is read as `ssh -G` resolves it for the URL's
 //       own user and port: an alias without a dot, or one standing for github.com. A remote is not
 //       known, and then nothing is verified from any remote, where `ssh -G` gives no answer, ssh
 //       sends a name with a dot to a different name, or git's ssh command is not plain ssh

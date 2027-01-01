@@ -38,8 +38,10 @@ function urlsOf(git: Git, remote: string, args: string[]): { urls: string[]; arg
   const r = git(args);
   if (r.found && !r.noStatus && !r.timedOut && r.code === 2 && !r.stdout.trim() && r.stderr.trim() === `error: No such remote '${remote}'`) return null;
   if (!r.found || r.noStatus || r.timedOut || r.code !== 0) throw failed(args, r);
-  const urls = [...new Set(r.stdout.trim().split(/\r?\n/))];
-  if (urls.some(url => !url)) throw failed(args, r, 'gave no URL');
+  // Remove only git's final line terminator. Trimming the whole listing would discard an empty
+  // push URL at either end and make an incomplete destination list look complete.
+  const urls = [...new Set(r.stdout.replace(/\r?\n$/, '').split(/\r?\n/))];
+  if (urls.some(url => !url.trim())) throw failed(args, r, 'gave an empty URL');
   return { urls, args, r };
 }
 
