@@ -3,7 +3,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { put, removeTree, temp } from './lib/fixtures.ts';
 import { setupPlan } from './get-setup-plan.ts';
 import type { SetupInput, SetupPlan, Step } from './get-setup-plan.ts';
 
@@ -47,11 +50,12 @@ function run(state: World, { Command: c, Request, Where }: Step): void {
 }
 
 // Follows the plan as the command does, stopping at the first gate that has not been passed.
-function follow(plan: SetupPlan, passed: Array<NonNullable<Step['After']>> = []): World {
+function follow(plan: SetupPlan, passed: Array<NonNullable<Step['After']>> = [], refreshedCapability = true): World {
   const state = world();
   if (plan.State !== 'Plan') return state;
   for (const step of plan.Steps) {
     if (step.After && !passed.includes(step.After)) break;
+    if (step.Request?.Kind === 'require-capability' && !refreshedCapability) break;
     run(state, step);
   }
   return state;
@@ -144,6 +148,63 @@ test('a checkout without the scoped adoption stops before anything, and never ap
   const plan = setupPlan(base({ ...origin, Capabilities: older }));
   assert.equal(plan.State === 'Stop' && plan.Reason, 'CapabilityMissing');
   assert.deepEqual(follow(plan, all), untouched);
+});
+test('the existing adoption plan rechecks the target capability after pulling and before applying', () => {
+  const plan = setupPlan(base(origin));
+  assert.equal(plan.State, 'Plan');
+  const steps = plan.Steps;
+  const pull = steps.findIndex(step => step.Id === 'pull');
+  const recheck = steps.findIndex(step => step.Id === 'adopt-capability');
+  const apply = steps.findIndex(step => step.Id === 'apply');
+  assert.ok(pull >= 0 && pull < recheck && recheck < apply);
+  assert.equal(steps[recheck].After, 'adoption-merged');
+  assert.deepEqual(steps[recheck].Request, { Kind: 'require-capability', Command: ['node', 'scripts/new-repository.ts', '--capabilities'], Capability: 'adoptApplyTarget' });
+  assert.deepEqual(follow(plan, all, false).adopted, []);
+});
+test('container apply plans include the merged checkout, safe summary and plan cleanup', () => {
+  const plan = setupPlan(base({ Deploy: 'container', App: 'thing', Port: '3000' }));
+  assert.equal(plan.State, 'Plan');
+  const ids = plan.Steps.map(step => step.Id);
+  const from = ids.indexOf('deploy-open');
+  assert.deepEqual(ids.slice(from + 1), ['deploy-main', 'deploy-pull', 'infra-plan', 'infra-review', 'infra-apply', 'infra-verify', 'infra-cleanup']);
+  const review = plan.Steps.find(step => step.Id === 'infra-review')!;
+  assert.equal(review.After, 'deploy-merged');
+  assert.ok(review.Request?.Kind === 'review-infra-plan');
+  assert.match(review.Request.SummaryCommand.at(-1)!, /show -json deploy\.tfplan.*change\.actions.*address/);
+  assert.deepEqual(review.Request.OnDecline, plan.Steps.find(step => step.Id === 'infra-cleanup')?.Command);
+  assert.match(review.Request.OnDecline.at(-1)!, /Remove-Item -LiteralPath 'deploy\/deploy\.tfplan'/);
+  assert.equal(plan.Steps.find(step => step.Id === 'infra-apply')?.After, 'apply-approved');
+  const skipped = setupPlan(base({ Deploy: 'container', App: 'thing', Port: '3000', NoApply: true }));
+  assert.ok(skipped.State === 'Plan' && skipped.Steps.every(step => !step.Id.startsWith('infra-')));
+});
+test('container review prints only actions and addresses, and cleanup deletes the wrapper-relative plan', t => {
+  const shell = spawnSync('pwsh', ['-NoProfile', '-Command', 'exit 0']);
+  if ((shell.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') { t.skip('PowerShell is not installed'); return; }
+  assert.equal(shell.status, 0, String(shell.stderr));
+  const plan = setupPlan(base({ Deploy: 'container', App: 'thing', Port: '3000' }));
+  assert.equal(plan.State, 'Plan');
+  const review = plan.Steps.find(step => step.Id === 'infra-review')!.Request;
+  assert.ok(review?.Kind === 'review-infra-plan');
+  const root = temp();
+  t.after(() => removeTree(root));
+  const payload = JSON.stringify({ format_version: '1.2', resource_changes: [
+    { address: 'module.app.example', change: { actions: ['create'], after: { token: 'DO-NOT-PRINT' } } },
+    { address: 'module.app.unchanged', change: { actions: ['no-op'] } },
+  ] });
+  put(root, 'deploy/tofu.ps1', `Set-Location $PSScriptRoot\n'${payload}'\nexit 0\n`);
+  const call = (command: string[]) => spawnSync(command[0], command.slice(1), { cwd: root, encoding: 'utf8' });
+  const result = call(review.SummaryCommand);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), 'create module.app.example');
+  put(root, 'deploy/tofu.ps1', "'DO-NOT-PRINT invalid JSON'\nexit 0\n");
+  const failed = call(review.SummaryCommand);
+  assert.notEqual(failed.status, 0);
+  assert.doesNotMatch(failed.stdout + failed.stderr, /DO-NOT-PRINT/);
+  put(root, 'deploy/deploy.tfplan', 'secret');
+  put(root, 'deploy.tfplan', 'unrelated');
+  assert.equal(call(review.OnDecline).status, 0);
+  assert.equal(existsSync(join(root, 'deploy/deploy.tfplan')), false);
+  assert.equal(existsSync(join(root, 'deploy.tfplan')), true);
 });
 
 test('an origin with another name or an unsupported owner stops', () => {

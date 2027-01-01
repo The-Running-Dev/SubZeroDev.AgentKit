@@ -31,7 +31,9 @@ function rows(text: string, s: { start: number; text: string }) {
   return [...s.text.matchAll(/^\|.*$/gm)].flatMap(m => {
     if (/^\|\s*:?-{3,}/.test(m[0])) return [];
     if (!seen) { seen = true; return []; }
-    return [{ cells: m[0].trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim()), line: lineNumber(text, s.start + m.index!) }];
+    const start = s.start + m.index!, first = m[0].indexOf('|', 1), second = m[0].indexOf('|', first + 1);
+    return [{ cells: m[0].trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim()), line: lineNumber(text, start),
+      toolStart: first < 0 ? start : start + first + 1, toolEnd: second < 0 ? start + m[0].length : start + second }];
   });
 }
 function skills(root: string) {
@@ -111,12 +113,12 @@ export function designCheck(repoRoot = process.cwd(), kitRoot = resolveKitRoot(i
   const texts = new Map(files.map(f => [f, livePart(readFileSync(join(root, f), 'utf8'))])), routeNames = new Set([...routes([...texts.values()]), ...packageSubpaths(root)]);
   const external = new Set<string>();
   // The declaration rows name the paths bare; they are validated here, not as local references.
-  let declaration = [0, 0];
-  const contract = join(root, 'design/20-contract.md');
-  if (existsSync(contract)) {
-    const text = readFileSync(contract, 'utf8'), declared = section(text, externalHeading);
-    if (declared) declaration = [declared.start, declared.start + declared.text.length];
+  const declarations: Array<{ toolStart: number; toolEnd: number }> = [];
+  const contractText = texts.get('design/20-contract.md');
+  if (contractText !== undefined) {
+    const text = contractText, declared = section(text, externalHeading);
     for (const row of declared ? rows(text, declared) : []) {
+      declarations.push(row);
       const [repository, tool] = row.cells.map(cell => /^`([^`]*)`$/.exec(cell)?.[1]);
       if (row.cells.length >= 2 && repository && tool && repositoryName.test(repository) && externalPath.test(tool) && !tool.split('/').includes('..')) external.add(`${repository}:${tool}`);
       else add('BadExternalTool', 'design/20-contract.md', row.line, 'an External tools row is `<owner>/<repo>` and `tools/<file>`, each in backticks');
@@ -128,7 +130,7 @@ export function designCheck(repoRoot = process.cwd(), kitRoot = resolveKitRoot(i
       const [, qualifier, path] = m;
       // A script or directory reference has an extension or a trailing slash; `tools/list` is an MCP method (#466).
       if (!/(\.[A-Za-z0-9]+|\/)$/.test(path) || historyNote(m.index!)) continue;
-      if (file === 'design/20-contract.md' && m.index! >= declaration[0] && m.index! < declaration[1]) continue;
+      if (file === 'design/20-contract.md' && declarations.some(row => m.index! >= row.toolStart && m.index! < row.toolEnd)) continue;
       if (qualifier) {
         if (!external.has(`${qualifier}:${path}`)) add('BadExternalTool', file, lineNumber(text, m.index!), `${qualifier}:${path} is not declared under ## External tools in design/20-contract.md`);
       } else if (!existsSync(join(root, path)) && !existsSync(join(kitRoot, path))) add('MissingTool', file, lineNumber(text, m.index!), `${path} exists neither in the repository nor in the kit`);

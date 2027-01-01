@@ -82,7 +82,7 @@ After the preconditions and before anything is written, run `node <kit root>/too
 
 - `Ask` — ask its question as a card, then run it again with the answer.
 - `Stop` — report its reason and stop. Nothing has been written.
-- `Plan` — run only its steps, in its order. A step with a `Request` instead of a `Command` is yours to make with the GitHub CLI: a non-draft pull request against `main`, or a read of the repository's environments. A step with `After` waits until that has happened: the adoption or deployment pull request is merged, or the user approved the infrastructure plan. The sections below say how to run each step; where they show a command the plan does not list, do not run it. Add `<repository options>`, and the `--required-check` flags the scaffold step printed, to the `new-project.ts` and `new-repository.ts` commands.
+- `Plan` — run only its steps, in its order. A `pull-request` or `read-environments` request is yours to make with the GitHub CLI (a non-draft pull request against `main`, or an environment read). For `require-capability`, run its `Command`, parse the JSON, and stop unless the named `Capability` is exactly `true`. For `review-infra-plan`, run its `SummaryCommand` and ask the user to approve the saved plan from that sanitized summary only; on refusal, cancellation or summary failure, run its `OnDecline` command and stop. A step with `After: adoption-merged` waits for the adoption PR to merge and the user to say to go on; `deploy-merged` waits for the deployment PR to merge, a published image pinned by digest, and the user to say to go on; `apply-approved` waits for explicit approval of the exact saved plan. A failed step stops setup (after a plan has been generated, run the listed cleanup even if a later step fails). The sections below say how to run each step; where they show a command the plan does not list, do not run it. Add `<repository options>`, and the `--required-check` flags the scaffold step printed, to the `new-project.ts` and `new-repository.ts` commands.
 
 ### Execution matrix
 
@@ -126,7 +126,7 @@ Then, either way, in the SubZeroDev.GitHub checkout, with `GITHUB_TOKEN` taken f
 1. `git switch -c add-repository/<Name>`, then `npm run adopt:prepare -- --owner <owner> --name <Name>`. A refusal stops setup. A plan it refuses because `main` would be less protected needs `--reduce`, which only the user can decide: show the message and ask.
 2. `git add` the named `repositories/<owner>/<Name>.yaml` and `config/adoptions.json`, `git diff --check`, commit `Adopt <Name>`, push, open a non-draft pull request against `main`, and `git switch main`.
 3. Ask the user to merge it. Until then the settings are not applied; report that and stop.
-4. Once it has merged and the user says to go on: `git pull --ff-only`, `node scripts/adopt-repository.ts apply --owner <owner> --name <Name>` (run directly, never through `npm run`, which can drop the options), `npm run check:adoption`. The check reports on every repository; report findings about another one, and change nothing for them.
+4. Once it has merged and the user says to go on: `git pull --ff-only`, run the plan's `adopt-capability` request to recheck `adoptApplyTarget`, then `node scripts/adopt-repository.ts apply --owner <owner> --name <Name>` (run directly, never through `npm run`, which can drop the options), `npm run check:adoption`. The check reports on every repository; report findings about another one, and change nothing for them.
 
 Then skip Step 4.
 
@@ -156,10 +156,10 @@ Only after the GitHub repository exists with its settings.
 2. In the project, branch `add-deploy`, `git add deploy`, commit, push and open a non-draft pull request. It never contains a secret; check that before committing.
 3. With `--no-apply`, stop here.
 4. An apply needs that pull request merged and an image already published by the app's own workflow, pinned by digest. This command writes neither the workflow, the `Dockerfile` nor the compose files. When either is missing, report the apply as skipped, name what is missing, and give the commands in `deploy/README.md`. When the user later says both are done, go on.
-5. Plan from the merged `main`: `./deploy/tofu.ps1 plan -var "initial_image=<image>@sha256:<digest>" -out=deploy.tfplan`, discarding its standard output. **Never show plan output or `tofu show -json` to the user or print it**: it holds secrets.
-6. Summarise the saved plan in plain language, from actions, addresses and names only: `./deploy/tofu.ps1 show -json deploy.tfplan | ConvertFrom-Json | ForEach-Object resource_changes | Where-Object { $_.change.actions -ne 'no-op' } | ForEach-Object { "$($_.change.actions -join '/') $($_.address)" }`. Say what is created, changed and deleted, by name, and ask the user to approve exactly that.
-7. On approval, `./deploy/tofu.ps1 apply deploy.tfplan`. Without approval, delete `deploy.tfplan` and report the apply as skipped.
-8. `./deploy/tofu.ps1 plan -detailed-exitcode -var "initial_image=<image>@sha256:<digest>"`, discarding its output: exit 0 means no changes. Anything else is reported as failed. Delete `deploy.tfplan`.
+5. Switch to and fast-forward the merged `main` using the listed steps, then plan: `./deploy/tofu.ps1 plan -var "initial_image=<image>@sha256:<digest>" -out=deploy.tfplan`, discarding its standard output. **Never show plan output or `tofu show -json` to the user or print it**: it holds secrets.
+6. Run the `infra-review` request: its summary command emits only actions and addresses, not resource values. Say what is created, changed and deleted, by name, and ask the user to approve exactly that saved plan. A failed summary cannot authorize apply.
+7. On approval, `./deploy/tofu.ps1 apply deploy.tfplan`. Without approval, run the request's cleanup and report apply as skipped.
+8. `./deploy/tofu.ps1 plan -detailed-exitcode -var "initial_image=<image>@sha256:<digest>"`, discarding its output: exit 0 means no changes. Anything else is reported as failed. Always run the listed cleanup after generating the plan, even if a later step stops or fails: the wrapper runs in `deploy/`, so the saved plan is `deploy/deploy.tfplan`.
 
 ## 5. Report
 

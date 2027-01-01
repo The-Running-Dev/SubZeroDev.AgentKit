@@ -41,7 +41,9 @@ export interface SetupInput {
 export interface Step { Id: string; Where: 'github' | 'project'; Command?: string[]; Request?: Request; After?: 'adoption-merged' | 'deploy-merged' | 'apply-approved' }
 export type Request =
   | { Kind: 'pull-request'; Repository: string; Head: string; Title: string }
-  | { Kind: 'read-environments'; Repository: string };
+  | { Kind: 'read-environments'; Repository: string }
+  | { Kind: 'require-capability'; Command: string[]; Capability: string }
+  | { Kind: 'review-infra-plan'; SummaryCommand: string[]; OnDecline: string[] };
 export type SetupPlan =
   | { State: 'Plan'; Owner: string; Visibility: string; Steps: Step[] }
   | { State: 'Ask'; Reason: string; Question: string }
@@ -140,6 +142,8 @@ export function setupPlan(input: SetupInput): SetupPlan {
       [`repositories/${owner}/${Name}.yaml`, 'config/adoptions.json'], `Adopt ${Name}`));
     github('main', ['git', 'switch', 'main']);
     github('pull', ['git', 'pull', '--ff-only'], 'adoption-merged');
+    steps.push({ Id: 'adopt-capability', Where: 'github', After: 'adoption-merged',
+      Request: { Kind: 'require-capability', Command: ['node', 'scripts/new-repository.ts', '--capabilities'], Capability: 'adoptApplyTarget' } });
     // Run directly: npm run without `--` drops the options, and an apply without them takes every record.
     github('apply', ['node', 'scripts/adopt-repository.ts', 'apply', ...target], 'adoption-merged');
     github('verify', ['npm', 'run', 'check:adoption'], 'adoption-merged');
@@ -168,9 +172,18 @@ export function setupPlan(input: SetupInput): SetupPlan {
     steps.push(...pullRequest('deploy', 'project', repository, 'add-deploy', ['deploy'], 'Add the deployment files').map(step => ({ ...step, ...(after && { After: after }) })));
     if (!NoApply) {
       const image = 'initial_image=<image>@sha256:<digest>';
+      // The generated wrapper changes directory to deploy/ before invoking OpenTofu.
+      const cleanup = ['pwsh', '-NoProfile', '-Command', "if (Test-Path -LiteralPath 'deploy/deploy.tfplan') { Remove-Item -LiteralPath 'deploy/deploy.tfplan' -ErrorAction Stop }"];
+      const summary = ['pwsh', '-NoProfile', '-Command',
+        "$ErrorActionPreference = 'Stop'; try { $json = & pwsh -NoProfile -File './deploy/tofu.ps1' show -json deploy.tfplan 2>$null; if ($LASTEXITCODE -ne 0) { throw 'show failed' }; $plan = $json | ConvertFrom-Json; if (!$plan.format_version) { throw 'invalid plan' }; $plan.resource_changes | Where-Object { $_.change.actions -ne 'no-op' } | ForEach-Object { \"$($_.change.actions -join '/') $($_.address)\" } } catch { throw 'Could not summarize the saved plan' }"];
+      project('deploy-main', ['git', 'switch', 'main'], 'deploy-merged');
+      project('deploy-pull', ['git', 'pull', '--ff-only'], 'deploy-merged');
       project('infra-plan', ['pwsh', '-File', 'deploy/tofu.ps1', 'plan', '-var', image, '-out=deploy.tfplan'], 'deploy-merged');
+      steps.push({ Id: 'infra-review', Where: 'project', After: 'deploy-merged',
+        Request: { Kind: 'review-infra-plan', SummaryCommand: summary, OnDecline: cleanup } });
       project('infra-apply', ['pwsh', '-File', 'deploy/tofu.ps1', 'apply', 'deploy.tfplan'], 'apply-approved');
       project('infra-verify', ['pwsh', '-File', 'deploy/tofu.ps1', 'plan', '-detailed-exitcode', '-var', image], 'apply-approved');
+      project('infra-cleanup', cleanup, 'apply-approved');
     }
   }
   return planned;

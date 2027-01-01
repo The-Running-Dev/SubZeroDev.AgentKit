@@ -38,6 +38,15 @@ test('an undeclared or malformed external reference fails', () => {
     assert.deepEqual(found(fixture(external(row))), ['BadExternalTool'], row);
   }
 });
+test('only declaration cells are exempt, not missing tools elsewhere in the external section', () => {
+  const declared = external('| `owner/repo` | `tools/Other.ps1` | See `tools/missing-in-row.ts` |');
+  const contract = declared['design/20-contract.md'] + '\nRun `tools/missing-in-prose.ts` and `owner/else:tools/Other.ps1`.\n';
+  assert.deepEqual(found(fixture({ 'design/20-contract.md': contract })), ['MissingTool', 'MissingTool', 'BadExternalTool']);
+});
+test('a historical external declaration cannot authorize a live reference', () => {
+  const contract = base['design/20-contract.md'] + '\n## Landed\n\n## External tools\n\n| Repository | Tool |\n|---|---|\n| `owner/repo` | `tools/Other.ps1` |\n';
+  assert.deepEqual(found(fixture({ 'design/20-contract.md': contract, 'AGENTS.md': 'Run `owner/repo:tools/Other.ps1`.' })), ['BadExternalTool']);
+});
 test('the AgentKit checkout itself passes', () => {
   const root = fileURLToPath(new URL('..', import.meta.url));
   const result = check(root, root);
