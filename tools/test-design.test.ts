@@ -23,6 +23,36 @@ const child = (root: string) => run(process.execPath, [fileURLToPath(new URL('./
 test('passes when every stated fact is true', () => { const r = check(fixture()); assert.equal(r.State, 'Passed'); assert.deepEqual(r.Findings, []); });
 test('reports missing tool with file and line', () => { const f = check(fixture({ 'skills/next/SKILL.md': 'First `/next`.\nThen `tools/gone.ts`.\n' })).Findings.filter(f => f.Check === 'MissingTool'); assert.equal(f.length, 1); assert.equal(f[0].File, 'skills/next/SKILL.md'); assert.equal(f[0].Line, 2); assert.match(f[0].Message, /tools\/gone.ts/); });
 test('accepts a tool found only in the kit', () => { const kit = temp(); put(kit, 'tools/kit-only.ts', ''); assert.ok(!checks(fixture({ 'AGENTS.md': 'Run `tools/kit-only.ts`.' }), kit).includes('MissingTool')); });
+const external = (rows: string) => ({ 'design/20-contract.md': `${base['design/20-contract.md']}\n## External tools\n\n| Repository | Tool |\n|---|---|\n${rows}\n` });
+const found = (root: string) => check(root).Findings.filter(f => f.Check === 'MissingTool' || f.Check === 'BadExternalTool').map(f => f.Check);
+test('a declared external tool passes only in its qualified form', () => {
+  const declared = external('| `owner/repo` | `tools/Other.ps1` |');
+  assert.deepEqual(found(fixture({ ...declared, 'AGENTS.md': 'Run `owner/repo:tools/Other.ps1`.' })), []);
+  assert.deepEqual(found(fixture({ ...declared, 'AGENTS.md': 'Run `tools/Other.ps1`.' })), ['MissingTool']);
+  assert.deepEqual(found(fixture({ ...declared, 'AGENTS.md': 'Run `owner/else:tools/Other.ps1`.' })), ['BadExternalTool']);
+});
+test('an undeclared or malformed external reference fails', () => {
+  assert.deepEqual(found(fixture({ 'AGENTS.md': 'Run `owner/repo:tools/Other.ps1`.' })), ['BadExternalTool']);
+  assert.deepEqual(found(fixture({ 'AGENTS.md': 'Run `repo:tools/Other.ps1`.' })), ['BadExternalTool']);
+  for (const row of ['| `repo` | `tools/Other.ps1` |', '| `owner/repo` | `scripts/other.ps1` |', '| `owner/repo` | `tools/../x.ps1` |', '| owner/repo | tools/Other.ps1 |', '| `owner/repo` |']) {
+    assert.deepEqual(found(fixture(external(row))), ['BadExternalTool'], row);
+  }
+});
+test('only declaration cells are exempt, not missing tools elsewhere in the external section', () => {
+  const declared = external('| `owner/repo` | `tools/Other.ps1` | See `tools/missing-in-row.ts` |');
+  const contract = declared['design/20-contract.md'] + '\nRun `tools/missing-in-prose.ts` and `owner/else:tools/Other.ps1`.\n';
+  assert.deepEqual(found(fixture({ 'design/20-contract.md': contract })), ['MissingTool', 'MissingTool', 'BadExternalTool']);
+});
+test('a historical external declaration cannot authorize a live reference', () => {
+  const contract = base['design/20-contract.md'] + '\n## Landed\n\n## External tools\n\n| Repository | Tool |\n|---|---|\n| `owner/repo` | `tools/Other.ps1` |\n';
+  assert.deepEqual(found(fixture({ 'design/20-contract.md': contract, 'AGENTS.md': 'Run `owner/repo:tools/Other.ps1`.' })), ['BadExternalTool']);
+});
+test('the AgentKit checkout itself passes', () => {
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const result = check(root, root);
+  assert.deepEqual(result.Findings.filter(f => !f.Check.startsWith('Decision')), []);
+  assert.equal(result.State, 'Passed');
+});
 test('ignores stale tools below Landed', () => assert.ok(!checks(fixture({ 'design/30-slices.md': base['design/30-slices.md'] + '\n- **S1** — `tools/retired.ts`\n' })).includes('MissingTool')));
 test('ignores a tool that its own block marks removed, by the word or by strikethrough (#616)', () => {
   const doc = '# Design\n\n- **`tools/lib/gone.ts`** and its test are removed.\n- ~~`tools/struck.ts` caps the time.~~\n- ~~The cap holds.~~ Removed with\n  `tools/wrapped.ts` (S9).\n\n```\ntools/a.ts ──► tools/diagram-gone.ts   (removed by S9)\ntools/a.ts ──► tools/diagram-live.ts\n```\n\n- `tools/still-missing.ts` owns the page.\n';
