@@ -1453,7 +1453,7 @@ function destinations(record: RunRecord, runner: Runner, say: Say): { Heads: str
   const some = (repos: (string | null)[]) => [...new Set(repos.filter((repo): repo is string => !!repo))];
   const Heads = some(pushes.flatMap(pushed));
   const Bases = some([url('upstream'), url('origin'), ...pushes.map(remote => url(remote)), ...Heads]);
-  if (doubted.size) return { Heads: [], Bases: [], Why: `which server ssh reaches for remote ${[...doubted].map(say).join(' and ')} is not known, so which repository the pull request is in is not known` };
+  if (doubted.size) return { Heads: [], Bases: [], Why: `a URL of remote ${[...doubted].map(say).join(' and ')} names no repository that can be read, or ssh does not say which server it reaches, so which repository the pull request is in is not known` };
   return { Heads, Bases, Why: 'no remote of the repository names where the branch is pushed, so which repository the pull request is in is not known' };
 }
 interface PullView { number?: number; url?: string; headRefName?: string; headRefOid?: string; headRepository?: { name?: string } | null; headRepositoryOwner?: { login?: string } | null }
