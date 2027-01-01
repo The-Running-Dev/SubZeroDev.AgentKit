@@ -6,7 +6,7 @@ import { run } from './process.ts';
 import { removePath, renamePath, retryHeld } from './held-files.ts';
 import type { Runner } from './process.ts';
 import { createGh } from './github.ts';
-import { LookupFailed, checkoutGitEnvironment, configValue, namesServer, noUserinfo, remoteUrl, repositoryOf, sshFor, unaliased } from './repository.ts';
+import { LookupFailed, checkoutGitEnvironment, configValue, namesServer, noUserinfo, pushUrls, remoteUrl, repositoryOf, sshFor, unaliased } from './repository.ts';
 import type { Git } from './repository.ts';
 export { repositoryOf };
 import { Refusal, scrub } from './local-launch.ts';
@@ -1425,14 +1425,22 @@ function destinations(record: RunRecord, runner: Runner, say: Say): { Heads: str
   const ssh = sshFor(git);
   // A remote whose server is not known is not the same as no remote: leaving it out would answer from the others alone.
   const doubted = new Set<string>();
-  const url = (remote: string, push = false) => {
-    const written = remoteUrl(git, remote, push);
-    if (written === null) return null;
+  const placedAt = (remote: string, written: string, several: boolean) => {
     const real = unaliased(written, ssh, runner);
     const repository = repositoryOf(real);
-    // An SSH URL in a form that is not read here still names a server. A local path names none.
-    if (!real || (!repository && namesServer(written))) doubted.add(remote);
+    // An SSH URL in a form that is not read here still names a server. A local path names none. Among several push
+    // URLs, neither does one on the web that names no repository: the others do not answer for it.
+    if (!real || (!repository && (namesServer(written) || (several && /^(?:https?|git):\/\//i.test(written))))) doubted.add(remote);
     return repository;
+  };
+  const url = (remote: string) => {
+    const written = remoteUrl(git, remote);
+    return written === null ? null : placedAt(remote, written, false);
+  };
+  // A push goes to every push URL, so the pull request can be in any of their repositories.
+  const pushed = (remote: string) => {
+    const written = pushUrls(git, remote) ?? [];
+    return written.map(one => placedAt(remote, one, written.length > 1));
   };
   // branch.<b>.remote may only be what the branch was started from (`upstream/main`), so unless a push remote is
   // configured, both it and origin are places the branch can have gone.
@@ -1443,7 +1451,7 @@ function destinations(record: RunRecord, runner: Runner, say: Say): { Heads: str
   const missing = pushes.filter(remote => remote !== 'origin' && remoteUrl(git, remote) === null);
   if (missing.length) return { Heads: [], Bases: [], Why: `the branch is set to be pushed to ${missing.map(say).join(' and ')}, which is no remote of the repository, so which repository the pull request is in is not known` };
   const some = (repos: (string | null)[]) => [...new Set(repos.filter((repo): repo is string => !!repo))];
-  const Heads = some(pushes.map(remote => url(remote, true)));
+  const Heads = some(pushes.flatMap(pushed));
   const Bases = some([url('upstream'), url('origin'), ...pushes.map(remote => url(remote)), ...Heads]);
   if (doubted.size) return { Heads: [], Bases: [], Why: `which server ssh reaches for remote ${[...doubted].map(say).join(' and ')} is not known, so which repository the pull request is in is not known` };
   return { Heads, Bases, Why: 'no remote of the repository names where the branch is pushed, so which repository the pull request is in is not known' };

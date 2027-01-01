@@ -34,16 +34,25 @@ export function configValue(git: Git, name: string): string | null {
   return value;
 }
 
-/** A remote's fetch URL after rewriting, or its one push URL. Multiple push destinations cannot identify one delivery. */
-export function remoteUrl(git: Git, remote: string, push = false): string | null {
-  const args = ['remote', 'get-url', ...(push ? ['--push', '--all'] : []), remote], r = git(args);
+function urlsOf(git: Git, remote: string, args: string[]): { urls: string[]; args: string[]; r: ProcessResult } | null {
+  const r = git(args);
   if (r.found && !r.noStatus && !r.timedOut && r.code === 2 && !r.stdout.trim() && r.stderr.trim() === `error: No such remote '${remote}'`) return null;
   if (!r.found || r.noStatus || r.timedOut || r.code !== 0) throw failed(args, r);
   const urls = [...new Set(r.stdout.trim().split(/\r?\n/))];
-  if (urls.length !== 1) throw failed(args, r, 'gave multiple URLs; one destination cannot be established');
-  const url = urls[0];
-  if (!url) throw failed(args, r, 'gave no URL');
-  return url;
+  if (urls.some(url => !url)) throw failed(args, r, 'gave no URL');
+  return { urls, args, r };
+}
+
+/** A remote's fetch URL after rewriting, or null where there is no such remote. */
+export function remoteUrl(git: Git, remote: string): string | null {
+  const got = urlsOf(git, remote, ['remote', 'get-url', remote]);
+  if (got && got.urls.length !== 1) throw failed(got.args, got.r, 'gave multiple URLs; one repository cannot be established');
+  return got ? got.urls[0] : null;
+}
+
+/** Every URL a push to the remote goes to, after rewriting, or null where there is no such remote. */
+export function pushUrls(git: Git, remote: string): string[] | null {
+  return urlsOf(git, remote, ['remote', 'get-url', '--push', '--all', remote])?.urls ?? null;
 }
 
 /** `host/owner/name` of a hosted repository's URL, in lower case; null for a path or a URL that names none. */

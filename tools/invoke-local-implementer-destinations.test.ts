@@ -101,12 +101,39 @@ test('#730 exact delivery evidence wins before unrelated fork rename lookup', ()
   };
   assert.equal(deliveredSoFar(record, runner).PullRequest, '7'); assert.equal(renames, 0);
 }));
-test('F02 two distinct push destinations cannot silently become the first destination', () => deliveryRecord(record => {
-  git(record.Repository, 'remote', 'set-url', '--add', '--push', 'origin', 'https://github.com/o/r.git');
-  git(record.Repository, 'remote', 'set-url', '--add', '--push', 'origin', 'https://github.com/other/r.git');
-  let calls = 0;
-  const runner: Runner = (command, args, opts) => command === 'gh' ? (calls++, ok(JSON.stringify([deliveryPr(record)]))) : run(command, args, opts);
-  assert.throws(() => deliveredSoFar(record, runner), refusesCode('GitFailed')); assert.equal(calls, 0);
+const pushTo = (record: RunRecord, ...urls: string[]) => urls.forEach(url => git(record.Repository, 'remote', 'set-url', '--add', '--push', 'origin', url));
+/** gh where only `holding` has the pull request, and `broken` cannot be listed. */
+const listing = (record: RunRecord, holding: string, seen: string[][], broken = ''): Runner => (command, args, opts) => {
+  if (command !== 'gh') return run(command, args, opts);
+  seen.push(args);
+  const at = args[args.indexOf('--repo') + 1], [, owner, name] = at.split('/');
+  if (at === broken) return { code: 1, found: true, stdout: '', stderr: 'HTTP 502' };
+  return ok(JSON.stringify(at === holding ? [deliveryPr(record, { url: `https://${at}/pull/7`, headRepository: { name }, headRepositoryOwner: { login: owner } })] : []));
+};
+
+for (const holding of ['github.com/o/r', 'github.com/other/r']) {
+  test(`a remote with two push URLs finds the pull request in ${holding}`, () => deliveryRecord(record => {
+    pushTo(record, 'https://github.com/o/r.git', 'https://github.com/other/r.git');
+    const seen: string[][] = [];
+    assert.equal(deliveredSoFar(record, listing(record, holding, seen)).PullRequest, '7');
+    assert.deepEqual(asked(seen).sort(), ['github.com/o/r', 'github.com/other/r']);
+  }));
+}
+test('two spellings of one push repository are asked once', () => deliveryRecord(record => {
+  pushTo(record, 'https://github.com/o/r.git', 'https://github.com/O/R');
+  const seen: string[][] = [];
+  assert.equal(deliveredSoFar(record, listing(record, 'github.com/o/r', seen)).PullRequest, '7');
+  assert.equal(seen.length, 1);
+}));
+test('one push repository that cannot be listed is not passed over', () => deliveryRecord(record => {
+  pushTo(record, 'https://github.com/o/r.git', 'https://github.com/other/r.git');
+  assert.throws(() => deliveredSoFar(record, listing(record, 'github.com/o/r', [], 'github.com/other/r')), refusesCode('GhFailed'));
+}));
+test('a push URL whose repository cannot be read leaves the others unasked', () => deliveryRecord(record => {
+  pushTo(record, 'https://github.com/o/r.git', 'https://example.com/group/sub/r.git');
+  const seen: string[][] = [];
+  assert.throws(() => deliveredSoFar(record, listing(record, 'github.com/o/r', seen)), refusesCode('GhFailed'));
+  assert.deepEqual(seen, []);
 }));
 
 test('F01 explicit delivery cannot verify or attest a contradictory PR number or URL', () => committed(async (r, id, commit) => {
