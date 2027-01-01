@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import { delivered, show } from './invoke-local-implementer.ts';
 import { rig } from './lib/local-rig.ts';
 import type { Rig } from './lib/local-rig.ts';
-import { closeRun, reviewRun } from './lib/local-run.ts';
+import { closeRun, deliveredSoFar, reviewRun } from './lib/local-run.ts';
+import type { RunRecord } from './lib/local-run.ts';
 import { run } from './lib/process.ts';
 import type { ProcessResult, Runner } from './lib/process.ts';
-import { git } from './lib/fixtures.ts';
+import { git, repo, removeTree } from './lib/fixtures.ts';
 import { first, fake, makeFile, refused } from './lib/local-run-cases.ts';
 
 // Audit finding AK-F02: a git lookup that fails while delivery looks for where the branch is pushed is never read as
@@ -46,7 +47,7 @@ const lookups: [string, string[]][] = [
   ['remote.pushDefault', ['config', '--get', 'remote.pushDefault']],
   ['the branch\'s upstream remote', ['config', '--get', 'branch.work/w1.remote']],
   ['core.sshCommand', ['config', '--get', 'core.sshCommand']],
-  ['the push URL', ['remote', 'get-url', '--push', 'origin']],
+  ['the push URL', ['remote', 'get-url', '--push', '--all', 'origin']],
   ['the fetch URL', ['remote', 'get-url', 'origin']],
   ['the upstream URL', ['remote', 'get-url', 'upstream']],
 ];
@@ -71,6 +72,51 @@ for (const [what, args] of lookups) {
 }
 
 const asked = (seen: string[][]) => [...new Set(seen.filter(args => args.includes('--repo')).map(args => args[args.indexOf('--repo') + 1]))];
+
+// Real Git remotes, but no engine/worktree launch is needed to exercise delivery evidence itself.
+function deliveryRecord(body: (record: RunRecord) => void) {
+  const root = repo();
+  try {
+    git(root, 'remote', 'add', 'origin', 'https://github.com/o/r.git');
+    // The recorded commit means deliveredSoFar uses only these fields; avoid launching an engine for this boundary test.
+    body({ Repository: root, Branch: 'work/w1', Commit: git(root, 'rev-parse', 'HEAD'), PullRequest: null, Attempts: [] } as unknown as RunRecord);
+  } finally { removeTree(root); }
+}
+const deliveryPr = (record: RunRecord, over: object = {}) => ({ number: 7, headRefName: record.Branch, headRefOid: record.Commit,
+  url: 'https://github.com/o/r/pull/7', headRepository: { name: 'r' }, headRepositoryOwner: { login: 'o' }, ...over });
+const refusesCode = (code: string) => (error: unknown) => (error as { Code?: string })?.Code === code;
+
+test('F01 delivery list cannot identify a different branch or mismatched PR number', () => deliveryRecord(record => {
+  for (const over of [{ headRefName: 'work/other' }, { url: 'https://github.com/o/r/pull/8' }]) {
+    const runner: Runner = (command, args, opts) => command === 'gh' ? ok(JSON.stringify([deliveryPr(record, over)])) : run(command, args, opts);
+    assert.throws(() => deliveredSoFar(record, runner), refusesCode('GhFailed'));
+  }
+}));
+test('#730 exact delivery evidence wins before unrelated fork rename lookup', () => deliveryRecord(record => {
+  let renames = 0;
+  const runner: Runner = (command, args, opts) => {
+    if (command !== 'gh') return run(command, args, opts);
+    if (args[0] === 'repo') { renames++; return { code: 1, found: true, stdout: '', stderr: 'rename lookup failed' }; }
+    return ok(JSON.stringify([deliveryPr(record, { number: 6, url: 'https://github.com/o/r/pull/6', headRepositoryOwner: { login: 'stranger' } }), deliveryPr(record)]));
+  };
+  assert.equal(deliveredSoFar(record, runner).PullRequest, '7'); assert.equal(renames, 0);
+}));
+test('F02 two distinct push destinations cannot silently become the first destination', () => deliveryRecord(record => {
+  git(record.Repository, 'remote', 'set-url', '--add', '--push', 'origin', 'https://github.com/o/r.git');
+  git(record.Repository, 'remote', 'set-url', '--add', '--push', 'origin', 'https://github.com/other/r.git');
+  let calls = 0;
+  const runner: Runner = (command, args, opts) => command === 'gh' ? (calls++, ok(JSON.stringify([deliveryPr(record)]))) : run(command, args, opts);
+  assert.throws(() => deliveredSoFar(record, runner), refusesCode('GitFailed')); assert.equal(calls, 0);
+}));
+
+test('F01 explicit delivery cannot verify or attest a contradictory PR number or URL', () => committed(async (r, id, commit) => {
+  for (const [number, url] of [[8, 'https://github.com/o/r/pull/8'], [7, 'https://github.com/o/r/pull/8']] as const) {
+    const runner: Runner = (command, args, opts) => command === 'gh'
+      ? ok(JSON.stringify({ number, url, headRefName: 'work/w1', headRefOid: commit, headRepository: { name: 'r' }, headRepositoryOwner: { login: 'o' } }))
+      : run(command, args, opts);
+    await refused(() => delivered({ ...r.Deps, Runner: runner }, id, commit, '7', 'because'), 'DeliveryMismatch');
+  }
+}));
 
 test('F02 with nothing configured, origin is where the branch is pushed', () => committed(async (r, id, commit) => {
   const seen: string[][] = [], deps = { ...r.Deps, Runner: pulls(commit, seen) };
@@ -103,6 +149,6 @@ for (const [setting, value] of [
 test('F02 a list cut at its limit is not read as no pull request', () => committed(async (r, id, commit) => {
   const other = { number: 1, headRefName: 'work/w1', headRefOid: commit, url: 'https://github.com/o/r/pull/1', headRepository: { name: 'r' }, headRepositoryOwner: { login: 'someone' } };
   const runner: Runner = (command, args, options) => command !== 'gh' ? run(command, args, options)
-    : ok(JSON.stringify(args[0] === 'repo' ? { url: `https://${args[2]}` } : Array.from({ length: 100 }, (_, i) => ({ ...other, number: i + 1 }))));
+    : ok(JSON.stringify(args[0] === 'repo' ? { url: `https://${args[2]}` } : Array.from({ length: 100 }, (_, i) => ({ ...other, number: i + 1, url: `https://github.com/o/r/pull/${i + 1}` }))));
   await refused(() => show({ ...r.Deps, Runner: runner }, id), 'GhFailed');
 }));

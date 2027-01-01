@@ -301,6 +301,14 @@ test('resumes the checkout\'s own pull request', () => {
   const r = getNextSlice({ repoRoot: fixture().work }, asking([own(7, 'slice/S3-third')]));
   assert.equal(r.State, 'Resume'); assert.equal(r.PullRequest, 7);
 });
+test('F01 a differently cased destination branch is not the selected base', () => {
+  const root = temp(); git(root, 'init', '-q', '-b', 'main'); writePlan(root, plan);
+  git(root, 'remote', 'add', 'origin', 'https://github.com/target/repo.git');
+  git(root, 'update-ref', 'refs/remotes/origin/main', 'HEAD'); git(root, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  const answer = asking([{ ...own(7, 'slice/S3-third'), baseRefName: 'Main' }]);
+  const r = getNextSlice({ repoRoot: root }, (cmd, args, opts) => cmd === 'git' && args.includes('fetch') ? { code: 0, found: true, stderr: '', stdout: '' } : answer(cmd, args, opts));
+  assert.equal(r.State, 'Start'); assert.equal(r.Slice, 'S1'); assert.equal(r.PullRequest, null);
+});
 test('a foreign URL or a list cut at its limit blocks', () => {
   for (const answer of [[{ ...pr(7, 'slice/S3-third'), url: 'https://github.com/other/repo/pull/7' }], Array.from({ length: 200 }, (_, i) => own(i + 1, `other/${i}`))]) {
     const r = getNextSlice({ repoRoot: fixture().work }, asking(answer));

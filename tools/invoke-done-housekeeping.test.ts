@@ -279,6 +279,18 @@ test('a failed origin lookup asks GitHub nothing and force-deletes nothing, and 
   assert.deepEqual(calls, []); assert.equal(removed.some(args => args.includes('-D')), false);
   assert.match(d.UnknownMergedPrEvidence[0].Reason, /not known, so GitHub was not asked/);
 });
+test('F01 a failed worktree status read cannot authorize branch deletion', () => {
+  const r = repo(); merged(r, 'done/merged'); const removed: string[][] = [];
+  const runner: typeof run = (cmd, args, opts) => {
+    if (cmd === 'git' && args.includes('status')) return { code: 128, found: true, noStatus: true, stdout: '', stderr: '' };
+    if (cmd === 'git' && args.includes('branch') && (args.includes('-D') || args.includes('-d'))) {
+      removed.push(args); return { code: 0, found: true, stdout: '', stderr: '' };
+    }
+    return fakeGh()(cmd, args, opts);
+  };
+  const d = done(r, { deleteBranches: ['done/merged'] }, runner);
+  assert.equal(d.Stopped, true); assert.equal(d.Reason, 'GitFailed'); assert.deepEqual(removed, []);
+});
 for (const [name, entry, said] of [
   ['a foreign pull request URL', { url: 'https://github.com/attacker/redirect/pull/1' }, /not a pull request of github.com\/target\/repo/],
   ['another number than its URL', { number: 2 }, /not a pull request of/],

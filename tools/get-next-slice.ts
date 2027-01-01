@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { run } from './lib/process.ts';
 import type { Runner } from './lib/process.ts';
 import { createGh } from './lib/github.ts';
-import { isPullRequestOf, resolveRepository } from './lib/repository.ts';
+import { gitAt, isPullRequestOf, resolveRepository } from './lib/repository.ts';
 import { parseOptions } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
 
@@ -146,8 +146,9 @@ class GitFailed extends Error {}
 export interface NextInput { repoRoot?: string; defaultBranch?: string; slice?: string; pullRequestsJson?: string }
 export function getNextSlice(input: NextInput = {}, runner: Runner = run) {
   const root = realpathSync(input.repoRoot ?? process.cwd());
+  const command = gitAt(root, runner);
   const git = (...args: string[]) => {
-    const r = runner('git', ['-C', root, ...args]);
+    const r = command(args);
     return { ...r, output: [r.stdout.trimEnd(), r.stderr.trimEnd()].filter(Boolean).join('\n').trim() };
   };
   // A read that decides ownership or what is in flight. An exit status listed in `negative` is git's answer
@@ -270,7 +271,7 @@ export function getNextSlice(input: NextInput = {}, runner: Runner = run) {
       const foreign = repository.Ok ? prs.find(p => !isPullRequestOf(p.url, p.number, repository)) : undefined;
       if (foreign) throw new Error(`${foreign.url} is not a pull request of ${result.Repository}. If the repository was renamed, set origin's URL to its new name.`);
     } catch (e) { return complete('Blocked', 'PullRequestsUnavailable', String(e instanceof Error ? e.message : e)); }
-    prs = prs.filter(p => p.isCrossRepository === false && p.baseRefName?.toLowerCase() === branch!.toLowerCase());
+    prs = prs.filter(p => p.isCrossRepository === false && p.baseRefName === branch);
     const flights = new Map<string, boolean>();
     const refs = read(['for-each-ref', '--format=%(refname)', 'refs/heads/slice/', 'refs/remotes/origin/slice/'], [], /ignoring broken ref/).stdout;
     for (const ref of refs.split(/\r?\n/).filter(Boolean)) {

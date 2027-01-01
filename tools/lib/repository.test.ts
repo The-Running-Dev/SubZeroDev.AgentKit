@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isPullRequestOf, resolveRepository } from './repository.ts';
+import { join } from 'node:path';
+import { configValue, isPullRequestOf, remoteUrl, resolveRepository } from './repository.ts';
 import type { Repository } from './repository.ts';
 import { run } from './process.ts';
 import type { Runner } from './process.ts';
@@ -24,6 +25,15 @@ test('origin names the repository, whatever GH_REPO and GH_HOST say', () => {
     assert.equal(slug(at('https://github.com/target/repo.git'), run, 'named/other'), 'github.com/named/other');
   } finally {
     for (const [name, value] of [['GH_REPO', before[0]], ['GH_HOST', before[1]]] as const) value === undefined ? delete process.env[name] : process.env[name] = value;
+  }
+});
+test('F01 a Git directory override cannot redirect the explicitly named checkout', () => {
+  const wanted = at('https://github.com/o/r'), other = at('https://github.com/other/r');
+  const before = [process.env.GIT_DIR, process.env.GIT_WORK_TREE];
+  process.env.GIT_DIR = join(other, '.git'); process.env.GIT_WORK_TREE = other;
+  try { assert.equal(slug(wanted), 'github.com/o/r'); }
+  finally {
+    for (const [name, value] of [['GIT_DIR', before[0]], ['GIT_WORK_TREE', before[1]]] as const) value === undefined ? delete process.env[name] : process.env[name] = value;
   }
 });
 test('an Enterprise host, an SSH alias and a rewritten URL are followed to the server', () => {
@@ -51,4 +61,11 @@ test('a pull request URL is accepted only for its own repository and number', ()
   for (const url of ['https://github.com/other/r/pull/7', 'https://evil.example.com/o/r/pull/7', 'https://github.com/o/r/pull/8', 'https://github.com/o/r/issues/7', 'https://example.invalid/pr/7', '', undefined]) {
     assert.equal(isPullRequestOf(url, 7, found), false, String(url));
   }
+});
+test('F02 a failed command with an absence-like exit code but contradictory output is not absence', () => {
+  const result = (code: number, stdout: string, stderr: string) => () => ({ code, found: true, stdout, stderr });
+  assert.throws(() => configValue(result(1, 'fork\n', ''), 'remote.pushDefault'));
+  assert.throws(() => remoteUrl(result(2, '', 'fatal: bad configuration'), 'origin'));
+  assert.throws(() => remoteUrl(result(2, 'https://github.com/o/r\n', "error: No such remote 'origin'"), 'origin'));
+  assert.equal(remoteUrl(result(2, '', "error: No such remote 'origin'"), 'origin'), null);
 });

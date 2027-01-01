@@ -6,7 +6,7 @@ import type { WaitResult } from './wait-pull-request-check.ts';
 import { invokeMerge as merge, mergeExitCode } from './merge-pull-request.ts';
 const invokeMerge = (options: Parameters<typeof merge>[0], runner: Runner, waiter?: Parameters<typeof merge>[2]) => merge(options, located(runner), waiter);
 const input = { pullRequest: 9, headSha: 'abc123' };
-const page = (nodes: unknown = [], more = false, cursor: unknown = more ? 'c1' : null, totalCount = Array.isArray(nodes) ? nodes.length : 0) => ({ data: { repository: { pullRequest: { reviewThreads: { totalCount, pageInfo: { hasNextPage: more, endCursor: cursor }, nodes } } } } });
+const page = (nodes: unknown = [], more = false, cursor: unknown = more ? 'c1' : null, totalCount = Array.isArray(nodes) ? nodes.length : 0) => ({ data: { repository: { pullRequest: { url: 'https://github.com/o/r/pull/9', reviewThreads: { totalCount, pageInfo: { hasNextPage: more, endCursor: cursor }, nodes } } } } });
 const node = (resolved = false, path = 'a.ps1') => ({ id: 'thread-' + path, isResolved: resolved, isOutdated: false, path, line: 3 });
 const response = (value: unknown, code = 0) => ({ code, found: true, stdout: typeof value === 'string' ? value : JSON.stringify(value), stderr: '' });
 const passed = (values: Partial<WaitResult> = {}): WaitResult => ({ State: 'Passed', HeadSha: 'abc123', Failure: '', Detail: '', Passed: [], Failed: [], NotRun: [], PollCount: 1, ...values });
@@ -184,8 +184,8 @@ const declared = (overrides: Record<string, Answer | ((ref: string) => Answer)> 
     calls.push(args);
     const fields = args[args.indexOf('--json') + 1];
     if (args[0] === 'pr' && args[1] === 'view') {
-      if (fields === 'baseRefName') return answer('base');
-      if (fields === 'statusCheckRollup,headRefOid') return answer('rollup');
+      if (fields === 'baseRefName,url') return answer('base');
+      if (fields === 'statusCheckRollup,headRefOid,url') return answer('rollup');
       return response({ state: 'OPEN', isDraft: false, headRefOid: 'abc123', baseRefName: 'main' });
     }
     if (args[0] === 'repo') return fields === 'owner,name' ? response({ owner: { login: 'o' }, name: 'r' }) : answer('repo');
@@ -214,6 +214,7 @@ test('S52.3: each unconfirmed condition alone refuses NoChecksConfigured at its 
   const valid = (ref: string): Answer => ref === 'main' ? { stdout: { checks: 'none', reason: 'r' } } : fail('gh: Not Found (HTTP 404)');
   const cases: [string, Record<string, Answer | ((ref: string) => Answer)>][] = [
     ['Base', { base: { stdout: { baseRefName: 'develop' } } }],
+    ['Base', { base: { stdout: { baseRefName: 'main', url: 'https://github.com/other/r/pull/9' } } }],
     ['Base', { repo: fail('gh: Could not resolve to a Repository (HTTP 404)') }],
     ['Declaration', { declaration: fail('gh: Not Found (HTTP 404)') }],
     ['Declaration', { declaration: { stdout: '{"checks":' } }],
@@ -227,6 +228,7 @@ test('S52.3: each unconfirmed condition alone refuses NoChecksConfigured at its 
     ['Statuses', { rollup: { stdout: { headRefOid: 'abc123', statusCheckRollup: [{ __typename: 'CheckRun', name: 'build', status: 'QUEUED' }] } } }],
     ['Statuses', { rollup: { stdout: { headRefOid: 'abc123', statusCheckRollup: [{ __typename: 'StatusContext', context: 'ci', state: 'SUCCESS' }] } } }],
     ['Statuses', { rollup: { stdout: { headRefOid: 'another-head', statusCheckRollup: [] } } }],
+    ['Statuses', { rollup: { stdout: { headRefOid: 'abc123', statusCheckRollup: [], url: 'https://github.com/o/r/pull/10' } } }],
     ['Statuses', { rollup: { stdout: { statusCheckRollup: [] } } }],
     ['Protection', { protection: { stdout: { url: 'u', required_status_checks: { contexts: ['build'], checks: [{ context: 'build' }] } } } }],
     ['Protection', { protection: fail('gh: Not Found (HTTP 404)') }],
@@ -285,7 +287,7 @@ function evidence(threads: unknown, checks: unknown = [{ name: 'build', bucket: 
 }
 test('AK-F03: incomplete or malformed review-thread pages never merge', async () => {
   const good = page().data.repository.pullRequest.reviewThreads;
-  const wrap = (reviewThreads: unknown) => ({ data: { repository: { pullRequest: { reviewThreads } } } });
+  const wrap = (reviewThreads: unknown) => ({ data: { repository: { pullRequest: { url: 'https://github.com/o/r/pull/9', reviewThreads } } } });
   const cases: [string, unknown][] = [
     ['not a list', page()],
     ['no pages', []],
@@ -412,6 +414,14 @@ test('F01 an answer for another repository or pull request never merges', async 
     assert.equal(r.State, 'NotEvaluated', url); assert.equal(m.calls.some(a => a[1] === 'merge'), false);
   }
 });
+test('F01 review evidence for another repository or number cannot authorize merge', async () => {
+  for (const url of ['https://github.com/other/r/pull/9', 'https://github.com/o/r/pull/10', 'https://evil.example.com/o/r/pull/9']) {
+    const foreign = page();
+    Object.assign(foreign.data.repository.pullRequest, { url });
+    const m = evidence([foreign]);
+    await refusedEvidence(m.runner, m.calls, url);
+  }
+});
 test('F01 --delete-branch keeps gh deleting the local branch, still bound to the repository', async () => {
   const before = process.env.GH_REPO;
   process.env.GH_REPO = 'attacker/redirect';
@@ -429,6 +439,7 @@ test('F01 --delete-branch keeps gh deleting the local branch, still bound to the
     }
   } finally { before === undefined ? delete process.env.GH_REPO : process.env.GH_REPO = before; }
 });
+
 test('AK-F03: a terminal page with fewer threads than totalCount is not complete evidence', async () => {
   const incomplete = page([node(true)]);
   Object.assign(incomplete.data.repository.pullRequest.reviewThreads, { totalCount: 2 });

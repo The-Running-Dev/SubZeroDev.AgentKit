@@ -3,8 +3,8 @@ import type { Runner } from './lib/process.ts';
 import { parseOptions } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
 import { createGh } from './lib/github.ts';
-import { isPullRequestOf, resolveRepository } from './lib/repository.ts';
-import type { Resolved } from './lib/repository.ts';
+import { checkoutGitEnvironment, isPullRequestOf, resolveRepository } from './lib/repository.ts';
+import type { Repository, Resolved } from './lib/repository.ts';
 import type { Gh, GhResult } from './lib/github.ts';
 import { ghRefusal, hasFields, invokeWait, isText, repositoryArgs, unreadable, waitOptions } from './wait-pull-request-check.ts';
 import type { CheckRun, WaitOptions, WaitResult } from './wait-pull-request-check.ts';
@@ -53,15 +53,17 @@ export function confirmNoChecks(repository: string, pullRequest: number, headSha
     ({ Confirmed: false, Step, Reason: '', Detail: 'No checks not confirmed at ' + Step + ': ' + detail });
   const [host, owner, repositoryName] = repository.split('/');
   if (!repositoryName) return refuse('Base', 'no host/owner/name was given for the repository.');
+  const target: Repository = { Host: host, Owner: owner, Name: repositoryName, Slug: repository };
   const repo = gh.json(['repo', 'view', repository, '--json', 'nameWithOwner,defaultBranchRef']);
   if (!repo.Ok) return refuse('Base', 'the repository could not be read: ' + said(repo));
   const name = hasFields(repo.Data, 'nameWithOwner') && typeof repo.Data.nameWithOwner === 'string' ? repo.Data.nameWithOwner : '';
   const branch = hasFields(repo.Data, 'defaultBranchRef') && hasFields(repo.Data.defaultBranchRef, 'name') && isText(repo.Data.defaultBranchRef.name) ? repo.Data.defaultBranchRef.name : '';
   if (!name || !branch) return refuse('Base', unreadable('Missing nameWithOwner or defaultBranchRef'));
   if (name.toLowerCase() !== `${owner}/${repositoryName}`) return refuse('Base', 'gh answered for ' + name + ', not ' + owner + '/' + repositoryName + '.');
-  const pr = gh.json(['pr', 'view', String(pullRequest), '--json', 'baseRefName', ...repositoryArgs(repository)]);
+  const pr = gh.json(['pr', 'view', String(pullRequest), '--json', 'baseRefName,url', ...repositoryArgs(repository)]);
   if (!pr.Ok) return refuse('Base', 'the pull request could not be read: ' + said(pr));
   if (!hasFields(pr.Data, 'baseRefName') || !isText(pr.Data.baseRefName)) return refuse('Base', unreadable('Missing baseRefName'));
+  if (!isPullRequestOf(pr.Data.url, pullRequest, target)) return refuse('Base', unreadable('The base answer is for another pull request'));
   if (expectedBase !== undefined && pr.Data.baseRefName !== expectedBase) return refuse('Base', 'the pull request target changed from ' + expectedBase + ' to ' + pr.Data.baseRefName + '.');
   if (pr.Data.baseRefName !== branch) return refuse('Base', 'the pull request targets ' + pr.Data.baseRefName + ', not the default branch ' + branch + '.');
   const api = (path: string) => gh.json(['api', '--hostname', host, 'repos/' + name + '/' + path]);
@@ -82,9 +84,10 @@ export function confirmNoChecks(repository: string, pullRequest: number, headSha
     } else if (workflows.Failure !== 'NotFound' || !/\bnot found\b/i.test(workflows.Detail) || /no commit found/i.test(workflows.Detail))
       return refuse('Workflows', '.github/workflows could not be read at ' + label + ': ' + said(workflows));
   }
-  const rollup = gh.json(['pr', 'view', String(pullRequest), '--json', 'statusCheckRollup,headRefOid', ...repositoryArgs(repository)]);
+  const rollup = gh.json(['pr', 'view', String(pullRequest), '--json', 'statusCheckRollup,headRefOid,url', ...repositoryArgs(repository)]);
   if (!rollup.Ok) return refuse('Statuses', 'the status rollup could not be read: ' + said(rollup));
   if (!hasFields(rollup.Data, 'statusCheckRollup', 'headRefOid') || !Array.isArray(rollup.Data.statusCheckRollup) || !isText(rollup.Data.headRefOid)) return refuse('Statuses', unreadable('Missing statusCheckRollup or headRefOid'));
+  if (!isPullRequestOf(rollup.Data.url, pullRequest, target)) return refuse('Statuses', unreadable('The status rollup describes another pull request'));
   if (rollup.Data.headRefOid.toLowerCase() !== headSha.toLowerCase()) return refuse('Statuses', 'the status rollup describes a different head.');
   if (rollup.Data.statusCheckRollup.length) return refuse('Statuses', rollup.Data.statusCheckRollup.length + ' check run(s) or status(es) are reported on the head.');
   const protection = api('branches/' + pathSegment(branch) + '/protection');
@@ -140,6 +143,7 @@ export function getUnresolvedReviewThreads(input: MergeOptions, runner: Runner =
   const query = `query($endCursor: String, $owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
+      url
       reviewThreads(first:100, after:$endCursor) {
         totalCount
         pageInfo { hasNextPage endCursor }
@@ -152,13 +156,13 @@ export function getUnresolvedReviewThreads(input: MergeOptions, runner: Runner =
   const failure = ghRefusal(response);
   if (failure) return { Failure: failure, Detail: response.Detail };
   try {
-    return { Threads: readThreadPages(response.Data), Failure: null };
+    return { Threads: readThreadPages(response.Data, repository, input.pullRequest), Failure: null };
   } catch (error) { return { Failure: 'GhUnavailable', Detail: unreadable(error instanceof Error ? error.message : String(error)) }; }
 }
 // The unresolved threads in the slurped pages. Throws unless the pages are provably the whole list:
 // every page but the last names a new next cursor, the last one says there is no next page,
 // the number of unique threads agrees with every page's totalCount, and every thread is typed.
-function readThreadPages(pages: unknown): ReviewThread[] {
+function readThreadPages(pages: unknown, repository: Repository, pullRequest: number): ReviewThread[] {
   if (!Array.isArray(pages) || !pages.length) throw new Error('No list of review-thread pages');
   const threads: ReviewThread[] = [];
   const cursors = new Set<string>();
@@ -166,7 +170,9 @@ function readThreadPages(pages: unknown): ReviewThread[] {
   let totalCount: number | undefined;
   pages.forEach((page: any, index) => {
     if (page?.errors !== undefined) throw new Error('GraphQL reported errors');
-    const connection = page?.data?.repository?.pullRequest?.reviewThreads;
+    const pr = page?.data?.repository?.pullRequest;
+    if (!isPullRequestOf(pr?.url, pullRequest, repository)) throw new Error('Review evidence is for another or unidentified pull request');
+    const connection = pr.reviewThreads;
     const nodes = connection?.nodes, more = connection?.pageInfo?.hasNextPage, cursor = connection?.pageInfo?.endCursor;
     const count = connection?.totalCount;
     if (!Number.isSafeInteger(count) || count < 0) throw new Error('Missing or invalid totalCount');
@@ -233,7 +239,8 @@ export async function invokeMerge(input: MergeOptions, runner: Runner = run, wai
   const byEnvironment = !!input.deleteBranch && !named;
   const args = ['pr', 'merge', String(input.pullRequest), '--' + method, '--match-head-commit', input.headSha, ...(byEnvironment ? [] : repositoryArgs(input.repository))];
   if (input.deleteBranch) args.push('--delete-branch');
-  const merge = createGh(runner, byEnvironment ? { ...process.env, GH_REPO: repository.Slug } : process.env).run(args);
+  const environment = checkoutGitEnvironment();
+  const merge = createGh(runner, byEnvironment ? { ...environment, GH_REPO: repository.Slug } : environment).run(args);
   if (merge.Failure === 'GhMissing') return result('NotEvaluated', { Refusal: 'GhUnavailable', Passed, Detail: merge.Detail });
   if (!merge.Ok) {
     // gh merges on the server first, then switches the local checkout and deletes the local branch;

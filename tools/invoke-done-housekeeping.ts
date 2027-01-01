@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { run } from './lib/process.ts';
 import type { Runner } from './lib/process.ts';
-import { resolveRepository } from './lib/repository.ts';
+import { gitAt, resolveRepository } from './lib/repository.ts';
 import { parseOptions } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
 
@@ -19,8 +19,9 @@ export interface HousekeepingInput {
 }
 export function doneHousekeeping(input: HousekeepingInput = {}, runner: Runner = run) {
   const root = realpathSync(input.repoRoot ?? process.cwd());
+  const command = gitAt(root, runner);
   const git = (...args: string[]) => {
-    const r = runner('git', ['-C', root, ...args]);
+    const r = command(args);
     return { ...r, output: [r.stdout.trimEnd(), r.stderr.trimEnd()].filter(Boolean).join('\n') };
   };
   const result = {
@@ -40,6 +41,7 @@ export function doneHousekeeping(input: HousekeepingInput = {}, runner: Runner =
     return evidence.get(branch)!;
   };
   const status = git('status', '--short');
+  if (!status.found || status.noStatus || status.code !== 0) return stop('GitFailed', `git status failed (${status.noStatus ? 'no exit status' : status.code}): ${status.output}`);
   if (status.output.trim() && !input.keepDirty) {
     if (!input.autoStash) return { ...stop('DirtyTree', status.output), DefaultBranch: null };
     // The stash stack is shared by every worktree, so neither 'stash@{0}' nor a fixed message keeps naming this entry.

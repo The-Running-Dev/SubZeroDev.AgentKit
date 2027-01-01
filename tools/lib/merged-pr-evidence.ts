@@ -1,6 +1,6 @@
 import type { Runner } from './process.ts';
 import { createGh } from './github.ts';
-import { isPullRequestOf } from './repository.ts';
+import { checkoutGitEnvironment, gitAt, isPullRequestOf } from './repository.ts';
 import type { Resolved } from './repository.ts';
 
 export interface MergedPr { url: string; number?: number; baseRefName?: string; headRefOid?: string; mergeCommit?: { oid: string } | null; isCrossRepository?: boolean }
@@ -32,7 +32,8 @@ export function mergedPrEvidence(root: string, branch: string, repository: Resol
 // `settled` names a ref whose commits are already kept elsewhere (the default branch):
 // they are never reported as work a merged PR must account for.
 export function compareMergedPr(root: string, local: string, pr: MergedPr, runner: Runner, settled?: string): Comparison {
-  const git = (...args: string[]) => runner('git', ['-C', root, ...args]);
+  const command = gitAt(root, runner);
+  const git = (...args: string[]) => command(args);
   const available = new Map<string, boolean>();
   const ensure = (sha: string): boolean => {
     if (available.has(sha)) return available.get(sha)!;
@@ -63,7 +64,7 @@ export function compareMergedPr(root: string, local: string, pr: MergedPr, runne
     const patchIds = (range: string) => {
       const patches = git('log', '--no-merges', '--format=medium', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '--submodule=short', '--binary', '-p', range, '--');
       if (patches.code) return null;
-      const ids = runner('git', ['-C', root, 'patch-id', '--verbatim'], { input: patches.stdout });
+      const ids = runner('git', ['-C', root, 'patch-id', '--verbatim'], { input: patches.stdout, env: checkoutGitEnvironment() });
       if (ids.code) return null;
       const lines = ids.stdout.trim().split('\n').filter(Boolean).map(l => l.split(/\s+/));
       if (lines.some(l => l.length !== 2 || !l.every(oid))) return null;
@@ -90,7 +91,7 @@ export function compareMergedPr(root: string, local: string, pr: MergedPr, runne
         const diff = git('diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '--submodule=short', '--binary', from, to, '--');
         if (diff.code) { failed = true; return null; }
         if (!diff.stdout.trim()) return null;
-        const id = runner('git', ['-C', root, 'patch-id', '--verbatim'], { input: diff.stdout });
+        const id = runner('git', ['-C', root, 'patch-id', '--verbatim'], { input: diff.stdout, env: checkoutGitEnvironment() });
         if (id.code || !oid(id.stdout.trim().split(/\s+/)[0])) { failed = true; return null; }
         return id.stdout.trim().split(/\s+/)[0];
       };

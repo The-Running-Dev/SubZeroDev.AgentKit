@@ -6,7 +6,13 @@ import type { ProcessResult, Runner } from './process.ts';
 
 /** git, already bound to the checkout in question. */
 export type Git = (args: string[]) => ProcessResult;
-export const gitAt = (root: string, runner: Runner): Git => args => runner('git', ['-C', root, ...args]);
+// `git -C` does not override Git's environment redirects. Keep normal configuration and credentials,
+// but not variables which select another repository, index, namespace, object store or config-only file.
+export function checkoutGitEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const redirects = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_NAMESPACE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG']);
+  return Object.fromEntries(Object.entries(env).filter(([key]) => !redirects.has(process.platform === 'win32' ? key.toUpperCase() : key)));
+}
+export const gitAt = (root: string, runner: Runner): Git => args => runner('git', ['-C', root, ...args], { env: { ...checkoutGitEnvironment(), LC_ALL: 'C' } });
 
 export class LookupFailed extends Error {}
 
@@ -21,19 +27,21 @@ const failed = (args: string[], r: ProcessResult, what = '') => new LookupFailed
  */
 export function configValue(git: Git, name: string): string | null {
   const args = ['config', '--get', name], r = git(args);
-  if (!r.noStatus && r.code === 1 && !r.stderr.trim()) return null;
-  if (r.noStatus || r.code !== 0) throw failed(args, r);
+  if (r.found && !r.noStatus && !r.timedOut && r.code === 1 && !r.stderr.trim() && !r.stdout.trim()) return null;
+  if (!r.found || r.noStatus || r.timedOut || r.code !== 0) throw failed(args, r);
   const value = r.stdout.replace(/\r?\n$/, '');
   if (!value.trim()) throw failed(args, r, 'gave an empty value');
   return value;
 }
 
-/** A remote's URL after git's own rewriting, or null where there is no such remote (git's exit 2). */
+/** A remote's fetch URL after rewriting, or its one push URL. Multiple push destinations cannot identify one delivery. */
 export function remoteUrl(git: Git, remote: string, push = false): string | null {
-  const args = ['remote', 'get-url', ...(push ? ['--push'] : []), remote], r = git(args);
-  if (!r.noStatus && r.code === 2) return null;
-  if (r.noStatus || r.code !== 0) throw failed(args, r);
-  const url = r.stdout.trim().split(/\r?\n/)[0];
+  const args = ['remote', 'get-url', ...(push ? ['--push', '--all'] : []), remote], r = git(args);
+  if (r.found && !r.noStatus && !r.timedOut && r.code === 2 && !r.stdout.trim() && r.stderr.trim() === `error: No such remote '${remote}'`) return null;
+  if (!r.found || r.noStatus || r.timedOut || r.code !== 0) throw failed(args, r);
+  const urls = [...new Set(r.stdout.trim().split(/\r?\n/))];
+  if (urls.length !== 1) throw failed(args, r, 'gave multiple URLs; one destination cannot be established');
+  const url = urls[0];
   if (!url) throw failed(args, r, 'gave no URL');
   return url;
 }

@@ -6,7 +6,7 @@ import { run } from './process.ts';
 import { removePath, renamePath, retryHeld } from './held-files.ts';
 import type { Runner } from './process.ts';
 import { createGh } from './github.ts';
-import { LookupFailed, configValue, namesServer, noUserinfo, remoteUrl, repositoryOf, sshFor, unaliased } from './repository.ts';
+import { LookupFailed, checkoutGitEnvironment, configValue, namesServer, noUserinfo, remoteUrl, repositoryOf, sshFor, unaliased } from './repository.ts';
 import type { Git } from './repository.ts';
 export { repositoryOf };
 import { Refusal, scrub } from './local-launch.ts';
@@ -208,10 +208,8 @@ export function releaseLane(home: string, holder: LaneHolder): void {
 // ---- Git helpers ------------------------------------------------------------------------------
 export function gitIn(root: string, args: string[], runner: Runner = run, env?: NodeJS.ProcessEnv) {
   // Inherited, these would have git answer for another repository than `root`'s, whoever asks.
-  const inherited = { ...process.env };
-  const redirects = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'].filter(name => inherited[name] !== undefined);
-  for (const name of redirects) delete inherited[name];
-  const done = runner('git', ['-C', root, ...args], env || redirects.length ? { env: { ...inherited, ...env } } : {});
+  const inherited = checkoutGitEnvironment();
+  const done = runner('git', ['-C', root, ...args], { env: { ...inherited, ...env } });
   // A git that did not finish has said nothing: run() gives it 1, which several commands use for a plain no.
   return done.noStatus ? { ...done, code: 128, stderr: done.stderr || 'git gave no exit status' } : done;
 }
@@ -1423,7 +1421,7 @@ function intended(record: RunRecord, runner: Runner, say: Say): { Heads: string[
 }
 /** Delivery detection and pull request verification both ask this. Only a setting that is not there is passed over. */
 function destinations(record: RunRecord, runner: Runner, say: Say): { Heads: string[]; Bases: string[]; Why: string } {
-  const git: Git = args => gitIn(record.Repository, args, runner);
+  const git: Git = args => gitIn(record.Repository, args, runner, { LC_ALL: 'C' });
   const ssh = sshFor(git);
   // A remote whose server is not known is not the same as no remote: leaving it out would answer from the others alone.
   const doubted = new Set<string>();
@@ -1452,9 +1450,15 @@ function destinations(record: RunRecord, runner: Runner, say: Say): { Heads: str
 }
 interface PullView { number?: number; url?: string; headRefName?: string; headRefOid?: string; headRepository?: { name?: string } | null; headRepositoryOwner?: { login?: string } | null }
 const PULL_FIELDS = 'number,url,headRefName,headRefOid,headRepository,headRepositoryOwner';
+const validPrNumber = (number: unknown): number is number => typeof number === 'number' && Number.isSafeInteger(number) && number > 0;
+function urlNumber(url: unknown): number | null {
+  const found = typeof url === 'string' ? /^https:\/\/.+\/pull\/([1-9]\d*)\/?$/i.exec(url) : null;
+  const number = found ? Number(found[1]) : null;
+  return validPrNumber(number) ? number : null;
+}
 /** The repositories a gh answer names: the one the pull request is in, and the one its head branch is in. */
 function placed(pr: PullView): { Base: string | null; Head: string | null } {
-  const Base = pr.url ? repositoryOf(pr.url.replace(/\/pull\/\d+\/?$/, '')) : null;
+  const Base = pr.url && urlNumber(pr.url) === pr.number ? repositoryOf(pr.url.replace(/\/pull\/\d+\/?$/i, '')) : null;
   const owner = pr.headRepositoryOwner?.login, name = pr.headRepository?.name;
   return { Base, Head: Base && owner && name ? `${Base.split('/')[0]}/${owner}/${name}`.toLowerCase() : null };
 }
@@ -1483,6 +1487,8 @@ function checkPullRequestIn(record: RunRecord, base: string, heads: string[], nu
   const asked = createGh(runner).json<PullView>(['pr', 'view', number, '--repo', base, '--json', PULL_FIELDS], { Cwd: record.Repository, TimeoutMs: 120_000 });
   const pr = asked.Ok ? asked.Data : null;
   if (!pr || typeof pr.headRefName !== 'string' || typeof pr.headRefOid !== 'string') return unknown(`gh could not show it (${say(noUserinfo(asked.Detail)) || 'its output is not a pull request'})`);
+  if (!validPrNumber(pr.number)) return unknown('gh did not say its pull request number');
+  if (pr.number !== Number(number) || (pr.url && urlNumber(pr.url) !== pr.number)) return contradicted('gh answered with another pull request number or inconsistent URL');
   const found = placed(pr);
   if (!found.Base) return unknown('gh did not say which repository it is in');
   if (found.Base !== base) return contradicted(`it is in ${say(found.Base)}, not ${say(base)}; if the repository was renamed, set the remote's URL to its new name`);
@@ -1570,7 +1576,7 @@ export function currentSnapshot(record: RunRecord): string | null {
 /** Fetches a commit's objects only: no branch, tracking ref, tag or FETCH_HEAD is written. */
 function fetchObjects(record: RunRecord, id: string, runner: Runner): { Ok: boolean; Args: string[]; Code: number; Said: string } {
   const Args = ['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', 'origin', id];
-  const fetched = runner('git', ['-C', record.Repository, ...Args], { timeout: 120_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+  const fetched = runner('git', ['-C', record.Repository, ...Args], { timeout: 120_000, env: { ...checkoutGitEnvironment(), GIT_TERMINAL_PROMPT: '0' } });
   return { Ok: fetched.code === 0, Args, Code: fetched.code, Said: noUserinfo(fetched.stderr.trim()) };
 }
 
@@ -1606,14 +1612,15 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: 
   let pullRequest = record.PullRequest;
   if (!pullRequest && commit) {
     const at = intended(record, runner, say);
-    let prs: { number: number; headRefOid: string; Doubt: 'Moved' | 'Unplaced' | null }[] | null = at.Heads.length ? [] : null, said = `${at.Why}.`;
+    let prs: { number: number; headRefOid: string; Doubt: 'Moved' | 'Unplaced' | null; RenameHead?: string }[] | null = at.Heads.length ? [] : null, said = `${at.Why}.`;
     // Asked at most once each, and only when a pull request's head is somewhere the remotes do not name.
     let renamed: string[] | null = null;
     const nowCalled = () => renamed ??= at.Heads.map(head => ({ head, now: currentName(record, head, runner, say) })).filter(n => n.now !== n.head).map(n => n.now);
     let cut = false;
     for (const base of at.Heads.length ? at.Bases : []) {
       const listed = createGh(runner).json<PullView[]>(['pr', 'list', '--repo', base, '--head', record.Branch, '--state', 'all', '--json', PULL_FIELDS, '--limit', '100'], { Cwd: record.Repository, TimeoutMs: 120_000 });
-      if (!listed.Ok || !Array.isArray(listed.Data) || !listed.Data.every(pr => Number.isInteger(pr?.number) && typeof pr.headRefOid === 'string')) {
+      if (!listed.Ok || !Array.isArray(listed.Data) || !listed.Data.every(pr => validPrNumber(pr?.number) && typeof pr.headRefOid === 'string'
+        && pr.headRefName === record.Branch && (!pr.url || urlNumber(pr.url) === pr.number))) {
         prs = null; said = say(noUserinfo(listed.Detail)) || 'its output is not a list of pull requests.';
         break;
       }
@@ -1625,10 +1632,11 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: 
         const elsewhere = !!found.Base && found.Base !== base;
         if (elsewhere && at.Bases.includes(found.Base!)) continue;
         const placedHere = !!found.Base && !!found.Head;
-        // A head elsewhere is someone else's branch of the same name, unless a pushed repository now goes by that name.
-        if (!elsewhere && placedHere && !at.Heads.includes(found.Head!) && !nowCalled().includes(found.Head!)) continue;
+        // Defer looking up a possible rename until after exact matches have been checked. An unrelated fork's
+        // name lookup must not prevent recognizing a delivery with independently complete evidence (#730).
+        const RenameHead = !elsewhere && placedHere && !at.Heads.includes(found.Head!) ? found.Head! : undefined;
         const Doubt = elsewhere || (placedHere && !at.Heads.includes(found.Head!)) ? 'Moved' : !placedHere ? 'Unplaced' : null;
-        prs!.push({ number: pr.number!, headRefOid: pr.headRefOid!, Doubt });
+        prs!.push({ number: pr.number!, headRefOid: pr.headRefOid!, Doubt, RenameHead });
       }
     }
     // With no remote, and no GH_REPO naming one for gh, there is no pull request to find.
@@ -1637,6 +1645,7 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: 
     }
     // Those gh places where this run delivers come first, so a doubtful one never hides a good one.
     for (const pr of (prs ?? []).sort((a, b) => Number(!!a.Doubt) - Number(!!b.Doubt) || a.number - b.number)) {
+      if (pr.RenameHead && !nowCalled().includes(pr.RenameHead)) continue;
       if (pr.headRefOid !== commit && ask(['rev-parse', '--verify', '--quiet', `${pr.headRefOid}^{commit}`]).code !== 0) {
         // Pushed to from elsewhere, so not held here: fetch the objects only, since only they can answer.
         const got = fetchObjects(record, pr.headRefOid, runner);
