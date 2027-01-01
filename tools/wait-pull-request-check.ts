@@ -1,6 +1,7 @@
 import { run as runProcess } from './lib/process.ts';
 import type { Runner } from './lib/process.ts';
 import { createGh } from './lib/github.ts';
+import { isPullRequestOf, resolveRepository } from './lib/repository.ts';
 import type { GhResult } from './lib/github.ts';
 import { integerOption, parseOptions, requiredOption } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
@@ -50,23 +51,36 @@ export function unreadable(message: string): string {
 export function hasFields(value: unknown, ...keys: string[]): value is Record<string, any> {
   return typeof value === 'object' && value !== null && keys.every(key => Object.hasOwn(value, key));
 }
+export function isText(value: unknown): value is string {
+  return typeof value === 'string' && value !== '';
+}
 export function repositoryArgs(repository?: string): string[] {
   return repository ? ['-R', repository] : [];
 }
 export function getPullRequestHead(input: WaitOptions, runner: Runner = runProcess) {
-  const result = createGh(runner).json(['pr', 'view', String(input.pullRequest), '--json', 'headRefOid', ...repositoryArgs(input.repository)]);
+  const repository = resolveRepository(process.cwd(), runner, input.repository);
+  if (!repository.Ok) return { HeadSha: null, Checks: null, Failure: 'RepositoryUnknown', Detail: repository.Detail };
+  const result = createGh(runner).json(['pr', 'view', String(input.pullRequest), '--json', 'headRefOid,url', ...repositoryArgs(repository.Slug)]);
   const failure = ghRefusal(result);
   if (failure) return { HeadSha: null, Checks: null, Failure: failure, Detail: result.Detail };
-  if (!hasFields(result.Data, 'headRefOid')) return { HeadSha: null, Checks: null, Failure: 'GhUnavailable', Detail: unreadable('Missing headRefOid') };
-  return { HeadSha: result.Data.headRefOid as string, Checks: null, Failure: '', Detail: '' };
+  if (!hasFields(result.Data, 'headRefOid') || !isText(result.Data.headRefOid)) return { HeadSha: null, Checks: null, Failure: 'GhUnavailable', Detail: unreadable('Missing headRefOid') };
+  if (!isPullRequestOf(result.Data.url, input.pullRequest, repository)) return { HeadSha: null, Checks: null, Failure: 'GhUnavailable', Detail: unreadable('The head answer is not pull request ' + input.pullRequest + ' of ' + repository.Slug) };
+  return { HeadSha: result.Data.headRefOid, Checks: null, Failure: '', Detail: '' };
 }
 export function getPullRequestChecks(input: WaitOptions, runner: Runner = runProcess) {
-  const result = createGh(runner).json(['pr', 'checks', String(input.pullRequest), '--json', 'name,bucket', ...repositoryArgs(input.repository)]);
+  const repository = resolveRepository(process.cwd(), runner, input.repository);
+  if (!repository.Ok) return { HeadSha: null, Checks: null, Failure: 'RepositoryUnknown', Detail: repository.Detail };
+  const result = createGh(runner).json(['pr', 'checks', String(input.pullRequest), '--json', 'name,bucket', ...repositoryArgs(repository.Slug)]);
   let failure = ghRefusal(result);
   if (failure === 'PullRequestMissing' && result.Failure === 'NoChecks') failure = 'NoChecksConfigured';
   if (failure) return { HeadSha: null, Checks: null, Failure: failure, Detail: result.Detail };
   const parsed = result.Data;
-  return { HeadSha: null, Checks: (Array.isArray(parsed) ? parsed : [parsed]) as { name: string; bucket: string }[], Failure: '', Detail: '' };
+  const invalid = (message: string) => ({ HeadSha: null, Checks: null, Failure: 'GhUnavailable', Detail: unreadable(message) });
+  if (!Array.isArray(parsed)) return invalid('Checks are not a list');
+  // An empty list is no evidence that anything passed, so it takes the no-checks path.
+  if (!parsed.length) return { HeadSha: null, Checks: null, Failure: 'NoChecksConfigured', Detail: 'gh reported an empty check list.' };
+  if (!parsed.every(check => hasFields(check, 'name', 'bucket') && isText(check.name) && isText(check.bucket))) return invalid('A check lacks a name or a bucket');
+  return { HeadSha: null, Checks: parsed as { name: string; bucket: string }[], Failure: '', Detail: '' };
 }
 export async function invokeWait(input: WaitOptions, runner: Runner = runProcess): Promise<WaitResult> {
   let pollCount = 0;
@@ -74,6 +88,10 @@ export async function invokeWait(input: WaitOptions, runner: Runner = runProcess
   const result = (State: string, values: Partial<WaitResult> = {}): WaitResult => ({
     State, HeadSha: input.headSha, Passed: [], Failed: [], NotRun: [], Failure: '', Detail: '', PollCount: pollCount, ...values,
   });
+  // gh is told the repository on every call: never GH_REPO, GH_HOST or its own default.
+  const repository = resolveRepository(process.cwd(), runner, input.repository);
+  if (!repository.Ok) return result('NotEvaluated', { Failure: 'RepositoryUnknown', Detail: repository.Detail });
+  input = { ...input, repository: repository.Slug };
   while (true) {
     pollCount++;
     const head = getPullRequestHead(input, runner);
