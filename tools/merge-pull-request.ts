@@ -3,6 +3,8 @@ import type { Runner } from './lib/process.ts';
 import { parseOptions } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
 import { createGh } from './lib/github.ts';
+import { isPullRequestOf, resolveRepository } from './lib/repository.ts';
+import type { Resolved } from './lib/repository.ts';
 import type { Gh, GhResult } from './lib/github.ts';
 import { ghRefusal, hasFields, invokeWait, isText, repositoryArgs, unreadable, waitOptions } from './wait-pull-request-check.ts';
 import type { CheckRun, WaitOptions, WaitResult } from './wait-pull-request-check.ts';
@@ -46,19 +48,23 @@ function pathSegment(name: string): string {
 // A repository with no CI may merge only when it says so on its default branch and nothing on
 // GitHub requires or reports a check. Every read must be definite; anything else refuses.
 export function confirmNoChecks(repository: string, pullRequest: number, headSha: string, gh: Gh): NoChecksConfirmation {
+  // `repository` is host/owner/name, as the caller resolved it.
   const refuse = (Step: NoChecksStep, detail: string): NoChecksConfirmation =>
     ({ Confirmed: false, Step, Reason: '', Detail: 'No checks not confirmed at ' + Step + ': ' + detail });
-  const repo = gh.json(['repo', 'view', ...(repository ? [repository] : []), '--json', 'nameWithOwner,defaultBranchRef']);
+  const [host, owner, repositoryName] = repository.split('/');
+  if (!repositoryName) return refuse('Base', 'no host/owner/name was given for the repository.');
+  const repo = gh.json(['repo', 'view', repository, '--json', 'nameWithOwner,defaultBranchRef']);
   if (!repo.Ok) return refuse('Base', 'the repository could not be read: ' + said(repo));
   const name = hasFields(repo.Data, 'nameWithOwner') && typeof repo.Data.nameWithOwner === 'string' ? repo.Data.nameWithOwner : '';
   const branch = hasFields(repo.Data, 'defaultBranchRef') && hasFields(repo.Data.defaultBranchRef, 'name') ? String(repo.Data.defaultBranchRef.name) : '';
   if (!name || !branch) return refuse('Base', unreadable('Missing nameWithOwner or defaultBranchRef'));
+  if (name.toLowerCase() !== `${owner}/${repositoryName}`) return refuse('Base', 'gh answered for ' + name + ', not ' + owner + '/' + repositoryName + '.');
   const pr = gh.json(['pr', 'view', String(pullRequest), '--json', 'baseRefName', ...repositoryArgs(repository)]);
   if (!pr.Ok) return refuse('Base', 'the pull request could not be read: ' + said(pr));
   if (!hasFields(pr.Data, 'baseRefName')) return refuse('Base', unreadable('Missing baseRefName'));
   if (pr.Data.baseRefName !== branch) return refuse('Base', 'the pull request targets ' + pr.Data.baseRefName + ', not the default branch ' + branch + '.');
-  const api = (path: string) => gh.json(['api', 'repos/' + name + '/' + path]);
-  const declaration = gh.json(['api', '-H', 'Accept: application/vnd.github.raw+json',
+  const api = (path: string) => gh.json(['api', '--hostname', host, 'repos/' + name + '/' + path]);
+  const declaration = gh.json(['api', '--hostname', host, '-H', 'Accept: application/vnd.github.raw+json',
     'repos/' + name + '/contents/' + NO_CHECKS_DECLARATION + '?ref=' + encodeURIComponent(branch)]);
   if (!declaration.Ok) return refuse('Declaration', NO_CHECKS_DECLARATION + ' could not be read at ' + branch + ': ' + said(declaration));
   const value = declaration.Data;
@@ -110,30 +116,25 @@ export function mergeExitCode(state: string): number {
     default: throw new Error('Unknown MergeResult state: ' + state);
   }
 }
+const unknownRepository = (repository: Resolved & { Ok: false }) => ({ Failure: 'RepositoryUnknown' as const, Detail: repository.Detail });
 export function getPullRequestState(input: MergeOptions, runner: Runner = run) {
-  const result = createGh(runner).json(['pr', 'view', String(input.pullRequest), '--json', 'state,isDraft,headRefOid', ...repositoryArgs(input.repository)]);
+  const repository = resolveRepository(process.cwd(), runner, input.repository);
+  if (!repository.Ok) return unknownRepository(repository);
+  const result = createGh(runner).json(['pr', 'view', String(input.pullRequest), '--json', 'state,isDraft,headRefOid,url', '-R', repository.Slug]);
   const failure = ghRefusal(result);
   if (failure) return { Failure: failure, Detail: result.Detail };
   const missing = ['state', 'isDraft', 'headRefOid'].find(key => !hasFields(result.Data, key));
   if (missing || !hasFields(result.Data)) return { Failure: 'GhUnavailable', Detail: unreadable('Missing ' + (missing ?? 'state')) };
   const { state, isDraft, headRefOid } = result.Data;
   if (!isText(state) || typeof isDraft !== 'boolean' || !isText(headRefOid)) return { Failure: 'GhUnavailable', Detail: unreadable('Malformed state, isDraft or headRefOid') };
+  if (!isPullRequestOf((result.Data as { url?: unknown }).url, input.pullRequest, repository)) {
+    return { Failure: 'GhUnavailable', Detail: unreadable('The answer is not pull request ' + input.pullRequest + ' of ' + repository.Slug) };
+  }
   return { State: state, IsDraft: isDraft, HeadSha: headRefOid, Failure: null };
 }
 export function getUnresolvedReviewThreads(input: MergeOptions, runner: Runner = run): { Threads?: ReviewThread[]; Failure: string | null; Detail?: string } {
-  let owner: string, repo: string;
-  if (input.repository) {
-    const slash = input.repository.indexOf('/');
-    owner = slash < 0 ? input.repository : input.repository.slice(0, slash);
-    repo = slash < 0 ? '' : input.repository.slice(slash + 1);
-  } else {
-    const lookup = createGh(runner).json(['repo', 'view', '--json', 'owner,name']);
-    const failure = ghRefusal(lookup);
-    if (failure) return { Failure: failure, Detail: lookup.Detail };
-    const parsed = lookup.Data;
-    if (!hasFields(parsed, 'owner', 'name') || !hasFields(parsed.owner, 'login')) return { Failure: 'GhUnavailable', Detail: unreadable('Missing repository') };
-    owner = parsed.owner.login; repo = parsed.name;
-  }
+  const repository = resolveRepository(process.cwd(), runner, input.repository);
+  if (!repository.Ok) return unknownRepository(repository);
   const query = `query($endCursor: String, $owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
@@ -144,7 +145,7 @@ export function getUnresolvedReviewThreads(input: MergeOptions, runner: Runner =
     }
   }
 }`;
-  const response = createGh(runner).json(['api', 'graphql', '--paginate', '--slurp', '-f', 'query=' + query, '-f', 'owner=' + owner, '-f', 'repo=' + repo, '-F', 'number=' + input.pullRequest]);
+  const response = createGh(runner).json(['api', 'graphql', '--hostname', repository.Host, '--paginate', '--slurp', '-f', 'query=' + query, '-f', 'owner=' + repository.Owner, '-f', 'repo=' + repository.Name, '-F', 'number=' + input.pullRequest]);
   const failure = ghRefusal(response);
   if (failure) return { Failure: failure, Detail: response.Detail };
   try {
@@ -183,6 +184,10 @@ export async function invokeMerge(input: MergeOptions, runner: Runner = run, wai
   const result = (State: string, values: Partial<MergeResult> = {}): MergeResult => ({ State, HeadSha: input.headSha, Refusal: '', Passed: [], Failed: [], NotRun: [], UnresolvedThreads: [], Detail: '', Unchecked: false, UncheckedReason: '', ...values });
   const method = input.method ?? 'squash';
   if (!['squash', 'merge', 'rebase'].includes(method.toLowerCase())) throw new Error('Invalid merge method: ' + method);
+  const repository = resolveRepository(process.cwd(), runner, input.repository);
+  if (!repository.Ok) return result('NotEvaluated', { Refusal: 'RepositoryUnknown', Detail: repository.Detail });
+  // Every gh call from here, the merge included, names this repository.
+  input = { ...input, repository: repository.Slug };
   const pr = getPullRequestState(input, runner);
   if (pr.Failure) return result('NotEvaluated', { Refusal: pr.Failure, Detail: pr.Detail });
   if (pr.State?.toUpperCase() !== 'OPEN') return result('Refused', { Refusal: 'NotOpen', Detail: 'Pull request state is ' + pr.State + '.' });
@@ -195,7 +200,7 @@ export async function invokeMerge(input: MergeOptions, runner: Runner = run, wai
   let unchecked: Partial<MergeResult> = {};
   if (wait.State.toLowerCase() !== 'passed') {
     if (wait.Failure !== 'NoChecksConfigured') return result('NotEvaluated', { Refusal: wait.Failure, Detail: wait.Detail ?? '', ...lists });
-    const confirmation = confirmNoChecks(input.repository ?? '', input.pullRequest, input.headSha, createGh(runner));
+    const confirmation = confirmNoChecks(repository.Slug, input.pullRequest, input.headSha, createGh(runner));
     if (!confirmation.Confirmed) return result('NotEvaluated', { Refusal: wait.Failure, Detail: confirmation.Detail, ...lists });
     unchecked = { Unchecked: true, UncheckedReason: confirmation.Reason };
   }

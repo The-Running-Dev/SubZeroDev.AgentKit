@@ -41,3 +41,16 @@ export function fakeGh(branch = '', head = ''): Runner {
       ? [{ number: 1, url: 'https://github.com/target/repo/pull/1', baseRefName: 'main', mergeCommit: { oid: head }, headRefOid: head, isCrossRepository: false }] : []),
   });
 }
+
+/** A fake gh in a checkout of github.com/o/r: origin is answered for, and a pull request state names its own URL. */
+export function located(inner: Runner): Runner {
+  return hosted((command, args, options) => {
+    const answered = inner(command, args, options);
+    const fields = args[args.indexOf('--json') + 1] ?? '';
+    if (command !== 'gh' || args[0] !== 'pr' || args[1] !== 'view' || !fields.split(',').includes('url')) return answered;
+    let data: unknown;
+    try { data = JSON.parse(answered.stdout); } catch { return answered; }
+    if (typeof data !== 'object' || data === null || 'url' in data) return answered;
+    return { ...answered, stdout: JSON.stringify({ ...data, url: `https://github.com/o/r/pull/${args[2]}` }) };
+  }, 'https://github.com/o/r.git');
+}

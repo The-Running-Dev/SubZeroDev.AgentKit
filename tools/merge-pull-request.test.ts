@@ -1,8 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Runner } from './lib/process.ts';
+import { located } from './lib/fixtures.ts';
 import type { WaitResult } from './wait-pull-request-check.ts';
-import { invokeMerge, mergeExitCode } from './merge-pull-request.ts';
+import { invokeMerge as merge, mergeExitCode } from './merge-pull-request.ts';
+const invokeMerge = (options: Parameters<typeof merge>[0], runner: Runner, waiter?: Parameters<typeof merge>[2]) => merge(options, located(runner), waiter);
 const input = { pullRequest: 9, headSha: 'abc123' };
 const page = (nodes: unknown = [], more = false, cursor: unknown = more ? 'c1' : null) => ({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: more, endCursor: cursor }, nodes } } } } });
 const node = (resolved = false, path = 'a.ps1') => ({ id: 't1', isResolved: resolved, isOutdated: false, path, line: 3 });
@@ -367,5 +369,39 @@ test('a pull request closed or turned draft while threads were read is not merge
       ? response({ state: 'OPEN', isDraft: false, headRefOid: 'abc123', ...(change as object) }) : m.runner(command, args);
     const r = await invokeMerge({ ...input, dryRun: true }, runner, wait);
     assert.equal(r.State, 'Refused'); assert.equal(r.Refusal, refusal);
+  }
+});
+
+// AK-F01: the merge and its evidence are the checkout's own repository's, or the one the user named.
+const named = (call: string[]) => call.includes('-R') ? call[call.indexOf('-R') + 1]
+  : call[0] === 'repo' ? call[2] : `${call[call.indexOf('--hostname') + 1]}`;
+test('F01 every gh call names the repository, whatever GH_REPO and GH_HOST say', async () => {
+  const before = [process.env.GH_REPO, process.env.GH_HOST];
+  process.env.GH_REPO = 'attacker/redirect'; process.env.GH_HOST = 'evil.example.com';
+  try {
+    const m = declared(); const r = await invokeMerge(input, m.runner, noChecks);
+    assert.equal(r.State, 'Merged', r.Detail);
+    for (const call of m.calls) assert.ok(['github.com/o/r', 'github.com'].includes(named(call)), call.join(' '));
+    const graphql = m.calls.find(a => a.includes('graphql'))!;
+    assert.ok(graphql.includes('owner=o') && graphql.includes('repo=r'));
+  } finally {
+    for (const [name, value] of [['GH_REPO', before[0]], ['GH_HOST', before[1]]] as const) value === undefined ? delete process.env[name] : process.env[name] = value;
+  }
+});
+test('F01 an unknown repository asks GitHub nothing and merges nothing', async () => {
+  for (const broken of [{ code: 2, stderr: "error: No such remote 'origin'" }, { code: 128, stderr: 'fatal: bad config' }, { code: 0, stderr: '' }]) {
+    const calls: string[][] = [];
+    const r = await merge(input, (command, args) => {
+      if (command === 'gh') calls.push(args);
+      return { found: true, stdout: '', ...broken };
+    }, wait);
+    assert.equal(r.State, 'NotEvaluated'); assert.equal(r.Refusal, 'RepositoryUnknown'); assert.deepEqual(calls, []);
+  }
+});
+test('F01 an answer for another repository or pull request never merges', async () => {
+  for (const url of ['https://github.com/attacker/redirect/pull/9', 'https://github.com/o/r/pull/10', 'https://evil.example.com/o/r/pull/9']) {
+    const m = mock({ pr: { state: 'OPEN', isDraft: false, headRefOid: 'abc123', url } });
+    const r = await invokeMerge(input, m.runner, wait);
+    assert.equal(r.State, 'NotEvaluated', url); assert.equal(m.calls.some(a => a[1] === 'merge'), false);
   }
 });

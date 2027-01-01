@@ -1,6 +1,7 @@
 import { run as runProcess } from './lib/process.ts';
 import type { Runner } from './lib/process.ts';
 import { createGh } from './lib/github.ts';
+import { resolveRepository } from './lib/repository.ts';
 import type { GhResult } from './lib/github.ts';
 import { integerOption, parseOptions, requiredOption } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
@@ -82,6 +83,10 @@ export async function invokeWait(input: WaitOptions, runner: Runner = runProcess
   const result = (State: string, values: Partial<WaitResult> = {}): WaitResult => ({
     State, HeadSha: input.headSha, Passed: [], Failed: [], NotRun: [], Failure: '', Detail: '', PollCount: pollCount, ...values,
   });
+  // gh is told the repository on every call: never GH_REPO, GH_HOST or its own default.
+  const repository = resolveRepository(process.cwd(), runner, input.repository);
+  if (!repository.Ok) return result('NotEvaluated', { Failure: 'RepositoryUnknown', Detail: repository.Detail });
+  input = { ...input, repository: repository.Slug };
   while (true) {
     pollCount++;
     const head = getPullRequestHead(input, runner);

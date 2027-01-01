@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Runner } from './lib/process.ts';
-import { getPullRequestHead, invokeWait, waitExitCode } from './wait-pull-request-check.ts';
+import { located } from './lib/fixtures.ts';
+import { getPullRequestHead, invokeWait as wait, waitExitCode } from './wait-pull-request-check.ts';
+const invokeWait = (options: Parameters<typeof wait>[0], runner: Runner) => wait(options, located(runner));
 const input = { pullRequest: 9, headSha: 'abc123', pollSeconds: 0, quiet: true };
 function runner(checks: unknown = [{ name: 'build', bucket: 'pass' }], head = 'abc123'): Runner {
   return (_command, args) => ({ code: 0, found: true, stderr: '', stdout: JSON.stringify(args[1] === 'view' ? { headRefOid: head } : checks) });
