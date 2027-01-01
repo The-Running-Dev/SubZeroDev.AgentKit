@@ -22,8 +22,9 @@ test('CLI reports unavailable GitHub evidence and preserves the branch', () => {
   const preload = put(temp(), 'gh-unavailable.cjs', `
     const cp = require('node:child_process');
     const original = cp.spawnSync;
-    cp.spawnSync = (cmd, args, opts) => cmd === 'gh'
-      ? { status: 1, stdout: '', stderr: 'GitHub unavailable' } : original(cmd, args, opts);
+    cp.spawnSync = (cmd, args, opts) => cmd === 'gh' ? { status: 1, stdout: '', stderr: 'GitHub unavailable' }
+      : args.slice(-3).join(' ') === 'remote get-url origin' ? { status: 0, stdout: 'https://github.com/target/repo.git', stderr: '' }
+      : original(cmd, args, opts);
     require('node:module').syncBuiltinESMExports();
   `);
   const output = run(process.execPath, ['--require', preload, fileURLToPath(new URL('./invoke-housekeeping.ts', import.meta.url)),
@@ -46,8 +47,9 @@ test('CLI deletes a sandbox ancestor candidate and retains genuine extra work', 
     const cp = require('node:child_process');
     const original = cp.spawnSync;
     cp.spawnSync = (cmd, args, opts) => cmd === 'gh' ? { status: 0, stderr: '', stdout: JSON.stringify([
-      { url: 'https://example.invalid/pr/1', headRefOid: '${head}', mergeCommit: { oid: '${head}' }, isCrossRepository: false }
-    ]) } : original(cmd, args, opts);
+      { number: 1, url: 'https://github.com/target/repo/pull/1', baseRefName: 'main', headRefOid: '${head}', mergeCommit: { oid: '${head}' }, isCrossRepository: false }
+    ]) } : args.slice(-3).join(' ') === 'remote get-url origin' ? { status: 0, stdout: 'https://github.com/target/repo.git', stderr: '' }
+      : original(cmd, args, opts);
     require('node:module').syncBuiltinESMExports();
   `);
   const output = run(process.execPath, ['--require', preload, fileURLToPath(new URL('./invoke-housekeeping.ts', import.meta.url)),

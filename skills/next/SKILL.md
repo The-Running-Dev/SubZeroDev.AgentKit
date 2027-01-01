@@ -57,6 +57,8 @@ The user may have a local engine switched on (`docs/local-engines.md`). `node to
   A `/next` that resumes with no answer stops again with the same question.
 - **Clear the choice with the identifier you hold** (`--clear --assignment <id>`) when step 1 returns `Finished`, when the assigned slice limit is reached, and when the user ends the assignment. A blocker is not the end of the assignment: do not clear then. A `Held` answer to a clear means the value is another assignment's: leave it and say so in the report.
 
+**Name the repository on every `gh` call** from here on: `--repo <Repository>` with the selector's `Repository` value (`gh api`: `--hostname` its host, and its owner and name in the path or variables). Never leave it to `GH_REPO`, `GH_HOST` or gh's own default. Where the user has named another repository to deliver into (a fork's upstream), use that one for the pull request and its checks. When `Repository` is null, run no `gh` command that changes anything: that is a blocker.
+
 ## 2. Build it
 
 - Branch in this worktree: `git switch -c slice/<Slice>-<short-name> <Base>` for `Start`, `git switch <Branch>` for `Resume`. If git refuses the switch because uncommitted work would be overwritten, that is a blocker: stop and name the files.

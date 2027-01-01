@@ -1,11 +1,23 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Runner } from './lib/process.ts';
-import { getPullRequestHead, invokeWait, waitExitCode } from './wait-pull-request-check.ts';
+import { located } from './lib/fixtures.ts';
+import { getPullRequestHead, invokeWait as wait, waitExitCode } from './wait-pull-request-check.ts';
+const invokeWait = (options: Parameters<typeof wait>[0], runner: Runner) => wait(options, located(runner));
 const input = { pullRequest: 9, headSha: 'abc123', pollSeconds: 0, quiet: true };
 function runner(checks: unknown = [{ name: 'build', bucket: 'pass' }], head = 'abc123'): Runner {
   return (_command, args) => ({ code: 0, found: true, stderr: '', stdout: JSON.stringify(args[1] === 'view' ? { headRefOid: head } : checks) });
 }
+test('F01 a matching head answer from another repository or PR is never a check pass', async () => {
+  for (const url of ['https://github.com/other/r/pull/9', 'https://github.com/o/r/pull/10', 'https://evil.example.com/o/r/pull/9']) {
+    let checks = 0;
+    const r = await invokeWait(input, (cmd, args) => {
+      if (args[1] === 'checks') checks++;
+      return { code: 0, found: true, stderr: '', stdout: JSON.stringify(args[1] === 'view' ? { headRefOid: input.headSha, url } : [{ name: 'build', bucket: 'pass' }]) };
+    });
+    assert.equal(r.State, 'NotEvaluated', url); assert.equal(r.Failure, 'GhUnavailable'); assert.equal(checks, 0);
+  }
+});
 test('S1.1: every terminal passing check is named, exit 0', async () => {
   const r = await invokeWait(input, runner([{ name: 'build', bucket: 'pass' }, { name: 'lint', bucket: 'skipping' }]));
   assert.equal(r.State, 'Passed'); assert.equal(r.HeadSha, 'abc123'); assert.deepEqual(r.Passed.map(c => c.Name), ['build', 'lint']); assert.equal(r.Failed.length, 0); assert.equal(waitExitCode(r.State), 0);
@@ -24,7 +36,7 @@ test('S1.4: moved head reports neither pass nor fail, exit 2', async () => {
   assert.equal(r.State, 'NotEvaluated'); assert.equal(r.Failure, 'HeadMoved'); assert.equal(r.Passed.length, 0); assert.equal(r.Failed.length, 0); assert.equal(waitExitCode(r.State), 2);
 });
 test('S1.4 guard removed: ignoring the mismatched head would continue', () => {
-  assert.notEqual(getPullRequestHead(input, runner([], 'different-sha')).HeadSha, input.headSha);
+  assert.equal(getPullRequestHead(input, located(runner([], 'different-sha'))).HeadSha, 'different-sha');
 });
 test('I2: failed post-check head read reports actual failure', async () => {
   let reads = 0;

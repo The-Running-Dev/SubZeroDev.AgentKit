@@ -30,9 +30,27 @@ export function merged(root: string, branch = 'feature/foo', worktree?: string) 
   unmerged(root, branch); git(root, 'merge', '--no-ff', '-qm', 'merge', branch);
   if (worktree) git(root, 'worktree', 'add', '-q', worktree, branch);
 }
+/** Answers for origin's URL as a hosted repository would, and leaves what git fetches from as the fixture made it. */
+export function hosted(inner: Runner = run, url = 'https://github.com/target/repo.git'): Runner {
+  return (command, args, options) => command === 'git' && args.slice(-3).join(' ') === 'remote get-url origin'
+    ? { code: 0, found: true, stderr: '', stdout: `${url}\n` } : inner(command, args, options);
+}
 export function fakeGh(branch = '', head = ''): Runner {
-  return (command, args, options) => command !== 'gh' ? run(command, args, options) : {
+  return hosted((command, args, options) => command !== 'gh' ? run(command, args, options) : {
     code: 0, found: true, stderr: '', stdout: JSON.stringify(args[args.indexOf('--head') + 1] === branch
-      ? [{ number: 1, url: 'https://example.invalid/pr/1', mergeCommit: { oid: head }, headRefOid: head, isCrossRepository: false }] : []),
-  };
+      ? [{ number: 1, url: 'https://github.com/target/repo/pull/1', baseRefName: 'main', mergeCommit: { oid: head }, headRefOid: head, isCrossRepository: false }] : []),
+  });
+}
+
+/** A fake gh in a checkout of github.com/o/r: origin is answered for, and a pull request state names its own URL. */
+export function located(inner: Runner): Runner {
+  return hosted((command, args, options) => {
+    const answered = inner(command, args, options);
+    const fields = args[args.indexOf('--json') + 1] ?? '';
+    if (command !== 'gh' || args[0] !== 'pr' || args[1] !== 'view' || !fields.split(',').includes('url')) return answered;
+    let data: unknown;
+    try { data = JSON.parse(answered.stdout); } catch { return answered; }
+    if (typeof data !== 'object' || data === null || 'url' in data) return answered;
+    return { ...answered, stdout: JSON.stringify({ ...data, url: `https://github.com/o/r/pull/${args[2]}` }) };
+  }, 'https://github.com/o/r.git');
 }

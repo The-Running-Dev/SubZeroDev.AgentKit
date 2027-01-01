@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import { getNextSlice } from './get-next-slice.ts';
 import type { NextInput } from './get-next-slice.ts';
-import { temp, put, git } from './lib/fixtures.ts';
+import { temp, put, git, hosted } from './lib/fixtures.ts';
 import { removePath, renamePath } from './lib/held-files.ts';
 import { run } from './lib/process.ts';
 import type { ProcessResult, Runner } from './lib/process.ts';
@@ -276,4 +276,48 @@ getNextSlice({ repoRoot: ${JSON.stringify(f.work)}, pullRequestsJson: '[]', defa
   await Promise.all([0, 1, 2, 3, 4, 5].map(n => new Promise<void>((done, failed) =>
     execFile(process.execPath, ['--input-type=module', '-e', code(n)], error => error ? failed(error) : done()))));
   assert.deepEqual(record(f.work).Slices.S1.sort(), [0, 1, 2, 3, 4, 5].map(n => `f${n}.txt`));
+});
+
+// Audit finding AK-F01: the open pull requests are the checkout's own repository's, whatever gh would choose.
+const own = (number: number, headRefName: string) => ({ ...pr(number, headRefName), url: `https://github.com/target/repo/pull/${number}` });
+function asking(answer: unknown[], seen: string[][] = []) {
+  return hosted((cmd, args, opts) => {
+    if (cmd !== 'gh') return run(cmd, args, opts);
+    seen.push(args);
+    const entries = args[args.indexOf('--repo') + 1] === 'github.com/target/repo' ? answer
+      : [{ ...pr(42, 'slice/S3-foreign'), url: 'https://github.com/attacker/redirect/pull/42' }];
+    return { code: 0, found: true, stderr: '', stdout: JSON.stringify(entries) };
+  });
+}
+test('GH_REPO cannot have another repository\'s pull request resumed', () => {
+  const before = process.env.GH_REPO; process.env.GH_REPO = 'attacker/redirect';
+  try {
+    const seen: string[][] = [], r = getNextSlice({ repoRoot: fixture().work }, asking([], seen));
+    assert.equal(r.State, 'Start'); assert.equal(r.Slice, 'S1'); assert.equal(r.Repository, 'github.com/target/repo');
+    assert.equal(seen.length, 1);
+  } finally { before === undefined ? delete process.env.GH_REPO : process.env.GH_REPO = before; }
+});
+test('resumes the checkout\'s own pull request', () => {
+  const r = getNextSlice({ repoRoot: fixture().work }, asking([own(7, 'slice/S3-third')]));
+  assert.equal(r.State, 'Resume'); assert.equal(r.PullRequest, 7);
+});
+test('F01 a differently cased destination branch is not the selected base', () => {
+  const root = temp(); git(root, 'init', '-q', '-b', 'main'); writePlan(root, plan);
+  git(root, 'remote', 'add', 'origin', 'https://github.com/target/repo.git');
+  git(root, 'update-ref', 'refs/remotes/origin/main', 'HEAD'); git(root, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  const answer = asking([{ ...own(7, 'slice/S3-third'), baseRefName: 'Main' }]);
+  const r = getNextSlice({ repoRoot: root }, (cmd, args, opts) => cmd === 'git' && args.includes('fetch') ? { code: 0, found: true, stderr: '', stdout: '' } : answer(cmd, args, opts));
+  assert.equal(r.State, 'Start'); assert.equal(r.Slice, 'S1'); assert.equal(r.PullRequest, null);
+});
+test('a foreign URL or a list cut at its limit blocks', () => {
+  for (const answer of [[{ ...pr(7, 'slice/S3-third'), url: 'https://github.com/other/repo/pull/7' }], Array.from({ length: 200 }, (_, i) => own(i + 1, `other/${i}`))]) {
+    const r = getNextSlice({ repoRoot: fixture().work }, asking(answer));
+    assert.equal(r.State, 'Blocked'); assert.equal(r.Reason, 'PullRequestsUnavailable');
+  }
+});
+test('an origin that names no hosted repository asks GitHub nothing', () => {
+  const seen: string[][] = [];
+  const r = getNextSlice({ repoRoot: fixture().work }, (cmd, args, opts) => { if (cmd === 'gh') seen.push(args); return run(cmd, args, opts); });
+  assert.equal(r.State, 'Blocked'); assert.equal(r.Reason, 'PullRequestsUnavailable'); assert.match(r.Detail!, /not asked/);
+  assert.deepEqual(seen, []);
 });

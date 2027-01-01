@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { doneHousekeeping } from './invoke-done-housekeeping.ts';
 import type { HousekeepingInput } from './invoke-done-housekeeping.ts';
-import { temp, repo, put, git, merged, unmerged, fakeGh } from './lib/fixtures.ts';
+import { temp, repo, put, git, merged, unmerged, fakeGh, hosted } from './lib/fixtures.ts';
 import { run } from './lib/process.ts';
 const done = (root: string, extra: HousekeepingInput = {}, runner = fakeGh()) => doneHousekeeping({ repoRoot: root, defaultBranch: 'main', skipPull: true, ...extra }, runner);
 test('lists a merged branch in another worktree by its bare name', () => { const r = repo(), wt = join(temp(), 'wt'); merged(r, 'feature/foo', wt); const d = done(r); assert.equal(d.Stopped, false); assert.deepEqual(d.Candidates.map(c => c.Branch), ['feature/foo']); });
@@ -33,7 +33,7 @@ test('records a stash SHA that an intervening stash from another worktree cannot
   assert.match(git(r, 'show', '-s', '--format=%s', d.StashRef!), /^On main: Invoke-DoneHousekeeping auto-stash [0-9a-f-]{36}$/);
 });
 test('gives every auto-stash its own message', () => { const tags = [0, 1].map(() => { const r = repo(); put(r, 'dirty.txt', 'x'); const d = doneHousekeeping({ repoRoot: r, defaultBranch: 'main', skipPull: true, autoStash: true }, fakeGh()); return git(r, 'show', '-s', '--format=%s', d.StashRef!); }); assert.notEqual(tags[0], tags[1]); });
-test('scopes every gh query to the target repository remote', () => { const r = repo(); merged(r); unmerged(r, 'fix/other'); git(r, 'remote', 'add', 'origin', 'https://github.com/target/repo.git'); const calls: string[][] = []; done(r, {}, (cmd, args, opts) => { if (cmd === 'gh') { calls.push(args); return { code: 0, stdout: '[]', stderr: '', found: true }; } if (args.includes('fetch')) return { code: 0, stdout: '', stderr: '', found: true }; return run(cmd, args, opts); }); assert.ok(calls.length >= 2); for (const args of calls) assert.equal(args[args.indexOf('-R') + 1], 'target/repo'); });
+test('scopes every gh query to the target repository remote', () => { const r = repo(); merged(r); unmerged(r, 'fix/other'); git(r, 'remote', 'add', 'origin', 'https://github.com/target/repo.git'); const calls: string[][] = []; done(r, {}, (cmd, args, opts) => { if (cmd === 'gh') { calls.push(args); return { code: 0, stdout: '[]', stderr: '', found: true }; } if (args.includes('fetch')) return { code: 0, stdout: '', stderr: '', found: true }; return run(cmd, args, opts); }); assert.ok(calls.length >= 2); for (const args of calls) assert.equal(args[args.indexOf('--repo') + 1], 'github.com/target/repo'); });
 
 // These fixtures use actual Git histories; only GitHub's PR metadata is substituted.
 function commitFile(r: string, file: string, content: string) {
@@ -41,10 +41,10 @@ function commitFile(r: string, file: string, content: string) {
   return git(r, 'rev-parse', 'HEAD');
 }
 function pr(head: string, number = 1, merge = head) {
-  return { number, url: `https://example.invalid/pr/${number}`, headRefOid: head, mergeCommit: { oid: merge }, isCrossRepository: false };
+  return { number, url: `https://github.com/target/repo/pull/${number}`, baseRefName: 'main', headRefOid: head, mergeCommit: { oid: merge }, isCrossRepository: false };
 }
 function github(entries: ReturnType<typeof pr>[]): typeof run {
-  return (cmd, args, opts) => cmd === 'gh' ? { code: 0, found: true, stderr: '', stdout: JSON.stringify(entries) } : run(cmd, args, opts);
+  return hosted((cmd, args, opts) => cmd === 'gh' ? { code: 0, found: true, stderr: '', stdout: JSON.stringify(entries) } : run(cmd, args, opts));
 }
 function patchHistory() {
   const r = repo(); git(r, 'switch', '-qc', 'feature');
@@ -119,17 +119,17 @@ test('unfetchable objects produce uncertainty and never authorize deletion', () 
 test('GitHub failure, malformed data, absent head and truncated results remain uncertain', () => {
   for (const mode of ['failed', 'malformed', 'missing-head', 'truncated']) {
     const r = repo(); unmerged(r, 'feature'); const base = git(r, 'rev-parse', 'main');
-    const runner: typeof run = (cmd, args, opts) => cmd !== 'gh' ? run(cmd, args, opts) : {
+    const runner = hosted((cmd, args, opts) => cmd !== 'gh' ? run(cmd, args, opts) : {
       code: mode === 'failed' ? 1 : 0, found: true, stderr: 'unavailable', stdout: mode === 'malformed' ? '{' :
         JSON.stringify(mode === 'missing-head' ? [{ ...pr(base), headRefOid: null }] : Array.from({ length: mode === 'truncated' ? 1000 : 0 }, () => pr(base))),
-    };
+    });
     const d = done(r, { forceDeleteBranches: ['feature'] }, runner); kept(d, r);
     assert.deepEqual(d.TipAheadOfMergedPr, []); assert.equal(d.UnknownMergedPrEvidence.length, 1, mode);
   }
 });
 test('a same-name fork PR cannot authorize local deletion', () => {
-  const r = repo(), head = unmerged(r, 'feature'); const runner: typeof run = (cmd, args, opts) => cmd !== 'gh' ? run(cmd, args, opts)
-    : { code: 0, found: true, stderr: '', stdout: JSON.stringify([{ ...pr(head), isCrossRepository: true }]) };
+  const r = repo(), head = unmerged(r, 'feature'); const runner = hosted((cmd, args, opts) => cmd !== 'gh' ? run(cmd, args, opts)
+    : { code: 0, found: true, stderr: '', stdout: JSON.stringify([{ ...pr(head), isCrossRepository: true }]) });
   const d = done(r, { forceDeleteBranches: ['feature'] }, runner); kept(d, r);
 });
 test('shallow history and failed ancestry/patch commands cannot authorize deletion', () => {
@@ -236,3 +236,71 @@ test('default-branch commits are never reported as unaccounted work, and real ex
   const reason = d.TipAheadOfMergedPr.find(c => c.Branch === 'feature')!.Reason;
   assert.match(reason, new RegExp(extra)); assert.doesNotMatch(reason, new RegExp(`${mainOnly}|${squash}`));
 });
+
+// Audit finding AK-F01: only the checkout's own repository can show that a branch was merged.
+
+/** gh as it answers where another repository holds the same branch name, PR number and commit: only --repo tells them apart. */
+function twins(head: string, own: object | null, seen: string[][]): typeof run {
+  return (cmd, args, opts) => {
+    if (cmd !== 'gh') return run(cmd, args, opts);
+    seen.push(args);
+    const asked = args[args.indexOf('--repo') + 1];
+    const entries = asked === 'github.com/target/repo' ? own ? [own] : [] : [{ ...pr(head), url: 'https://github.com/attacker/redirect/pull/1' }];
+    return { code: 0, found: true, stderr: '', stdout: JSON.stringify(entries) };
+  };
+}
+const deletions = (inner: typeof run, seen: string[][]): typeof run => (cmd, args, opts) => {
+  if (cmd === 'git' && args.includes('branch') && (args.includes('-D') || args.includes('-d'))) seen.push(args);
+  return inner(cmd, args, opts);
+};
+const inEnvironment = (values: Record<string, string>, body: () => void) => {
+  const before = Object.keys(values).map(name => [name, process.env[name]] as const);
+  Object.assign(process.env, values);
+  try { body(); } finally { for (const [name, value] of before) value === undefined ? delete process.env[name] : process.env[name] = value; }
+};
+
+test('GH_REPO and GH_HOST cannot lend another repository\'s merge as evidence', () => inEnvironment({ GH_REPO: 'attacker/redirect', GH_HOST: 'evil.example.com' }, () => {
+  const r = repo(), head = unmerged(r, 'feature'), calls: string[][] = [], removed: string[][] = [];
+  const d = done(r, { forceDeleteBranches: ['feature'] }, deletions(hosted(twins(head, null, calls)), removed)); kept(d, r);
+  assert.ok(calls.length); for (const args of calls) assert.equal(args[args.indexOf('--repo') + 1], 'github.com/target/repo');
+  assert.deepEqual(removed, []);
+}));
+test('the same operation in the checkout\'s own repository still force-deletes', () => {
+  const r = repo(), head = unmerged(r, 'feature');
+  const d = done(r, { forceDeleteBranches: ['feature'] }, hosted(twins(head, pr(head), [])));
+  assert.deepEqual(d.Deleted, ['feature']);
+});
+test('a failed origin lookup asks GitHub nothing and force-deletes nothing, and ancestry cleanup still works', () => {
+  const r = repo(); merged(r, 'done/merged'); const head = unmerged(r, 'feature');
+  const calls: string[][] = [], removed: string[][] = [];
+  const lost: typeof run = (cmd, args, opts) => args.includes('get-url') ? { code: 128, found: true, stdout: '', stderr: 'fatal: bad config' } : twins(head, pr(head), calls)(cmd, args, opts);
+  const d = done(r, { forceDeleteBranches: ['feature'], deleteBranches: ['done/merged'] }, deletions(lost, removed));
+  assert.deepEqual(d.Deleted, ['done/merged']); assert.ok(git(r, 'rev-parse', '--verify', 'feature'));
+  assert.deepEqual(calls, []); assert.equal(removed.some(args => args.includes('-D')), false);
+  assert.match(d.UnknownMergedPrEvidence[0].Reason, /not known, so GitHub was not asked/);
+});
+test('F01 a failed worktree status read cannot authorize branch deletion', () => {
+  const r = repo(); merged(r, 'done/merged'); const removed: string[][] = [];
+  const runner: typeof run = (cmd, args, opts) => {
+    if (cmd === 'git' && args.includes('status')) return { code: 128, found: true, noStatus: true, stdout: '', stderr: '' };
+    if (cmd === 'git' && args.includes('branch') && (args.includes('-D') || args.includes('-d'))) {
+      removed.push(args); return { code: 0, found: true, stdout: '', stderr: '' };
+    }
+    return fakeGh()(cmd, args, opts);
+  };
+  const d = done(r, { deleteBranches: ['done/merged'] }, runner);
+  assert.equal(d.Stopped, true); assert.equal(d.Reason, 'GitFailed'); assert.deepEqual(removed, []);
+});
+for (const [name, entry, said] of [
+  ['a foreign pull request URL', { url: 'https://github.com/attacker/redirect/pull/1' }, /not a pull request of github.com\/target\/repo/],
+  ['another number than its URL', { number: 2 }, /not a pull request of/],
+  ['a merge into another branch', { baseRefName: 'release' }, /into 'release'/],
+  ['no destination branch', { baseRefName: undefined }, /malformed/],
+] as const) {
+  test(`${name} never authorizes deletion`, () => {
+    const r = repo(), head = unmerged(r, 'feature'), removed: string[][] = [];
+    const d = done(r, { forceDeleteBranches: ['feature'] }, deletions(github([{ ...pr(head), ...entry } as ReturnType<typeof pr>]), removed)); kept(d, r);
+    assert.deepEqual(removed, []);
+    assert.match(d.UnknownMergedPrEvidence[0].Reason, said);
+  });
+}

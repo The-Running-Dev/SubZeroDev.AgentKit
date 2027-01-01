@@ -1,10 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Runner } from './lib/process.ts';
+import { located } from './lib/fixtures.ts';
 import type { WaitResult } from './wait-pull-request-check.ts';
-import { invokeMerge, mergeExitCode } from './merge-pull-request.ts';
+import { invokeMerge as merge, mergeExitCode } from './merge-pull-request.ts';
+const invokeMerge = (options: Parameters<typeof merge>[0], runner: Runner, waiter?: Parameters<typeof merge>[2]) => merge(options, located(runner), waiter);
 const input = { pullRequest: 9, headSha: 'abc123' };
-const page = (nodes: unknown = [], more = false, cursor: unknown = more ? 'c1' : null, totalCount = Array.isArray(nodes) ? nodes.length : 0) => ({ data: { repository: { pullRequest: { reviewThreads: { totalCount, pageInfo: { hasNextPage: more, endCursor: cursor }, nodes } } } } });
+const page = (nodes: unknown = [], more = false, cursor: unknown = more ? 'c1' : null, totalCount = Array.isArray(nodes) ? nodes.length : 0) => ({ data: { repository: { pullRequest: { url: 'https://github.com/o/r/pull/9', reviewThreads: { totalCount, pageInfo: { hasNextPage: more, endCursor: cursor }, nodes } } } } });
 const node = (resolved = false, path = 'a.ps1') => ({ id: 'thread-' + path, isResolved: resolved, isOutdated: false, path, line: 3 });
 const response = (value: unknown, code = 0) => ({ code, found: true, stdout: typeof value === 'string' ? value : JSON.stringify(value), stderr: '' });
 const passed = (values: Partial<WaitResult> = {}): WaitResult => ({ State: 'Passed', HeadSha: 'abc123', Failure: '', Detail: '', Passed: [], Failed: [], NotRun: [], PollCount: 1, ...values });
@@ -182,8 +184,8 @@ const declared = (overrides: Record<string, Answer | ((ref: string) => Answer)> 
     calls.push(args);
     const fields = args[args.indexOf('--json') + 1];
     if (args[0] === 'pr' && args[1] === 'view') {
-      if (fields === 'baseRefName') return answer('base');
-      if (fields === 'statusCheckRollup,headRefOid') return answer('rollup');
+      if (fields === 'baseRefName,url') return answer('base');
+      if (fields === 'statusCheckRollup,headRefOid,url') return answer('rollup');
       return response({ state: 'OPEN', isDraft: false, headRefOid: 'abc123', baseRefName: 'main' });
     }
     if (args[0] === 'repo') return fields === 'owner,name' ? response({ owner: { login: 'o' }, name: 'r' }) : answer('repo');
@@ -212,6 +214,7 @@ test('S52.3: each unconfirmed condition alone refuses NoChecksConfigured at its 
   const valid = (ref: string): Answer => ref === 'main' ? { stdout: { checks: 'none', reason: 'r' } } : fail('gh: Not Found (HTTP 404)');
   const cases: [string, Record<string, Answer | ((ref: string) => Answer)>][] = [
     ['Base', { base: { stdout: { baseRefName: 'develop' } } }],
+    ['Base', { base: { stdout: { baseRefName: 'main', url: 'https://github.com/other/r/pull/9' } } }],
     ['Base', { repo: fail('gh: Could not resolve to a Repository (HTTP 404)') }],
     ['Declaration', { declaration: fail('gh: Not Found (HTTP 404)') }],
     ['Declaration', { declaration: { stdout: '{"checks":' } }],
@@ -225,6 +228,7 @@ test('S52.3: each unconfirmed condition alone refuses NoChecksConfigured at its 
     ['Statuses', { rollup: { stdout: { headRefOid: 'abc123', statusCheckRollup: [{ __typename: 'CheckRun', name: 'build', status: 'QUEUED' }] } } }],
     ['Statuses', { rollup: { stdout: { headRefOid: 'abc123', statusCheckRollup: [{ __typename: 'StatusContext', context: 'ci', state: 'SUCCESS' }] } } }],
     ['Statuses', { rollup: { stdout: { headRefOid: 'another-head', statusCheckRollup: [] } } }],
+    ['Statuses', { rollup: { stdout: { headRefOid: 'abc123', statusCheckRollup: [], url: 'https://github.com/o/r/pull/10' } } }],
     ['Statuses', { rollup: { stdout: { statusCheckRollup: [] } } }],
     ['Protection', { protection: { stdout: { url: 'u', required_status_checks: { contexts: ['build'], checks: [{ context: 'build' }] } } } }],
     ['Protection', { protection: fail('gh: Not Found (HTTP 404)') }],
@@ -283,7 +287,7 @@ function evidence(threads: unknown, checks: unknown = [{ name: 'build', bucket: 
 }
 test('AK-F03: incomplete or malformed review-thread pages never merge', async () => {
   const good = page().data.repository.pullRequest.reviewThreads;
-  const wrap = (reviewThreads: unknown) => ({ data: { repository: { pullRequest: { reviewThreads } } } });
+  const wrap = (reviewThreads: unknown) => ({ data: { repository: { pullRequest: { url: 'https://github.com/o/r/pull/9', reviewThreads } } } });
   const cases: [string, unknown][] = [
     ['not a list', page()],
     ['no pages', []],
@@ -377,6 +381,65 @@ test('a pull request closed or turned draft while threads were read is not merge
   }
 });
 
+// AK-F01: the merge and its evidence are the checkout's own repository's, or the one the user named.
+const named = (call: string[]) => call.includes('-R') ? call[call.indexOf('-R') + 1]
+  : call[0] === 'repo' ? call[2] : `${call[call.indexOf('--hostname') + 1]}`;
+test('F01 every gh call names the repository, whatever GH_REPO and GH_HOST say', async () => {
+  const before = [process.env.GH_REPO, process.env.GH_HOST];
+  process.env.GH_REPO = 'attacker/redirect'; process.env.GH_HOST = 'evil.example.com';
+  try {
+    const m = declared(); const r = await invokeMerge(input, m.runner, noChecks);
+    assert.equal(r.State, 'Merged', r.Detail);
+    for (const call of m.calls) assert.ok(['github.com/o/r', 'github.com'].includes(named(call)), call.join(' '));
+    const graphql = m.calls.find(a => a.includes('graphql'))!;
+    assert.ok(graphql.includes('owner=o') && graphql.includes('repo=r'));
+  } finally {
+    for (const [name, value] of [['GH_REPO', before[0]], ['GH_HOST', before[1]]] as const) value === undefined ? delete process.env[name] : process.env[name] = value;
+  }
+});
+test('F01 an unknown repository asks GitHub nothing and merges nothing', async () => {
+  for (const broken of [{ code: 2, stderr: "error: No such remote 'origin'" }, { code: 128, stderr: 'fatal: bad config' }, { code: 0, stderr: '' }]) {
+    const calls: string[][] = [];
+    const r = await merge(input, (command, args) => {
+      if (command === 'gh') calls.push(args);
+      return { found: true, stdout: '', ...broken };
+    }, wait);
+    assert.equal(r.State, 'NotEvaluated'); assert.equal(r.Refusal, 'RepositoryUnknown'); assert.deepEqual(calls, []);
+  }
+});
+test('F01 an answer for another repository or pull request never merges', async () => {
+  for (const url of ['https://github.com/attacker/redirect/pull/9', 'https://github.com/o/r/pull/10', 'https://evil.example.com/o/r/pull/9']) {
+    const m = mock({ pr: { state: 'OPEN', isDraft: false, headRefOid: 'abc123', baseRefName: 'main', url } });
+    const r = await invokeMerge(input, m.runner, wait);
+    assert.equal(r.State, 'NotEvaluated', url); assert.equal(m.calls.some(a => a[1] === 'merge'), false);
+  }
+});
+test('F01 review evidence for another repository or number cannot authorize merge', async () => {
+  for (const url of ['https://github.com/other/r/pull/9', 'https://github.com/o/r/pull/10', 'https://evil.example.com/o/r/pull/9']) {
+    const foreign = page();
+    Object.assign(foreign.data.repository.pullRequest, { url });
+    const m = evidence([foreign]);
+    await refusedEvidence(m.runner, m.calls, url);
+  }
+});
+test('F01 --delete-branch keeps gh deleting the local branch, still bound to the repository', async () => {
+  const before = process.env.GH_REPO;
+  process.env.GH_REPO = 'attacker/redirect';
+  try {
+    for (const [repository, flag, variable] of [[undefined, false, 'github.com/o/r'], ['github.com/o/r', true, 'attacker/redirect']] as const) {
+      const m = mock(); let merged: { args: string[]; repo?: string } | undefined;
+      const r = await invokeMerge({ ...input, deleteBranch: true, repository }, (command, args, options) => {
+        if (args[1] === 'merge') merged = { args, repo: options?.env?.GH_REPO };
+        return m.runner(command, args, options);
+      }, wait);
+      assert.equal(r.State, 'Merged', r.Detail);
+      // gh takes the flag over the variable, and decides local deletion by the flag alone.
+      assert.equal(merged!.args.includes('-R'), flag); assert.equal(merged!.repo, variable);
+      assert.ok(merged!.args.includes('--delete-branch'));
+    }
+  } finally { before === undefined ? delete process.env.GH_REPO : process.env.GH_REPO = before; }
+});
+
 test('AK-F03: a terminal page with fewer threads than totalCount is not complete evidence', async () => {
   const incomplete = page([node(true)]);
   Object.assign(incomplete.data.repository.pullRequest.reviewThreads, { totalCount: 2 });
@@ -397,7 +460,7 @@ test('AK-F03: retargeting the PR after no-checks confirmation cannot authorize a
     const runner: Runner = (command, args) => {
       if (args[0] === 'api' && args[1] === 'graphql') retargeted = true;
       const result = m.runner(command, args);
-      if (args[0] === 'pr' && args[1] === 'view' && args.includes('state,isDraft,headRefOid,baseRefName')) {
+      if (args[0] === 'pr' && args[1] === 'view' && args.includes('state,isDraft,headRefOid,baseRefName,url')) {
         return response({ ...JSON.parse(result.stdout), baseRefName: retargeted ? 'other' : 'main' });
       }
       return result;
@@ -422,7 +485,7 @@ test('AK-F03: a retarget before no-checks confirmation also refuses even if the 
   const m = declared();
   const runner: Runner = (command, args) => {
     const r = m.runner(command, args);
-    if (args[0] === 'pr' && args[1] === 'view' && args.includes('state,isDraft,headRefOid,baseRefName'))
+    if (args[0] === 'pr' && args[1] === 'view' && args.includes('state,isDraft,headRefOid,baseRefName,url'))
       return response({ ...JSON.parse(r.stdout), baseRefName: 'other' });
     return r;
   };
