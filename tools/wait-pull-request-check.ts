@@ -50,6 +50,9 @@ export function unreadable(message: string): string {
 export function hasFields(value: unknown, ...keys: string[]): value is Record<string, any> {
   return typeof value === 'object' && value !== null && keys.every(key => Object.hasOwn(value, key));
 }
+export function isText(value: unknown): value is string {
+  return typeof value === 'string' && value !== '';
+}
 export function repositoryArgs(repository?: string): string[] {
   return repository ? ['-R', repository] : [];
 }
@@ -57,8 +60,8 @@ export function getPullRequestHead(input: WaitOptions, runner: Runner = runProce
   const result = createGh(runner).json(['pr', 'view', String(input.pullRequest), '--json', 'headRefOid', ...repositoryArgs(input.repository)]);
   const failure = ghRefusal(result);
   if (failure) return { HeadSha: null, Checks: null, Failure: failure, Detail: result.Detail };
-  if (!hasFields(result.Data, 'headRefOid')) return { HeadSha: null, Checks: null, Failure: 'GhUnavailable', Detail: unreadable('Missing headRefOid') };
-  return { HeadSha: result.Data.headRefOid as string, Checks: null, Failure: '', Detail: '' };
+  if (!hasFields(result.Data, 'headRefOid') || !isText(result.Data.headRefOid)) return { HeadSha: null, Checks: null, Failure: 'GhUnavailable', Detail: unreadable('Missing headRefOid') };
+  return { HeadSha: result.Data.headRefOid, Checks: null, Failure: '', Detail: '' };
 }
 export function getPullRequestChecks(input: WaitOptions, runner: Runner = runProcess) {
   const result = createGh(runner).json(['pr', 'checks', String(input.pullRequest), '--json', 'name,bucket', ...repositoryArgs(input.repository)]);
@@ -66,7 +69,12 @@ export function getPullRequestChecks(input: WaitOptions, runner: Runner = runPro
   if (failure === 'PullRequestMissing' && result.Failure === 'NoChecks') failure = 'NoChecksConfigured';
   if (failure) return { HeadSha: null, Checks: null, Failure: failure, Detail: result.Detail };
   const parsed = result.Data;
-  return { HeadSha: null, Checks: (Array.isArray(parsed) ? parsed : [parsed]) as { name: string; bucket: string }[], Failure: '', Detail: '' };
+  const invalid = (message: string) => ({ HeadSha: null, Checks: null, Failure: 'GhUnavailable', Detail: unreadable(message) });
+  if (!Array.isArray(parsed)) return invalid('Checks are not a list');
+  // An empty list is no evidence that anything passed, so it takes the no-checks path.
+  if (!parsed.length) return { HeadSha: null, Checks: null, Failure: 'NoChecksConfigured', Detail: 'gh reported an empty check list.' };
+  if (!parsed.every(check => hasFields(check, 'name', 'bucket') && isText(check.name) && isText(check.bucket))) return invalid('A check lacks a name or a bucket');
+  return { HeadSha: null, Checks: parsed as { name: string; bucket: string }[], Failure: '', Detail: '' };
 }
 export async function invokeWait(input: WaitOptions, runner: Runner = runProcess): Promise<WaitResult> {
   let pollCount = 0;

@@ -4,7 +4,7 @@ import { parseOptions } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
 import { createGh } from './lib/github.ts';
 import type { Gh, GhResult } from './lib/github.ts';
-import { ghRefusal, hasFields, invokeWait, repositoryArgs, unreadable, waitOptions } from './wait-pull-request-check.ts';
+import { ghRefusal, hasFields, invokeWait, isText, repositoryArgs, unreadable, waitOptions } from './wait-pull-request-check.ts';
 import type { CheckRun, WaitOptions, WaitResult } from './wait-pull-request-check.ts';
 
 export const options = {
@@ -109,7 +109,9 @@ export function getPullRequestState(input: MergeOptions, runner: Runner = run) {
   if (failure) return { Failure: failure, Detail: result.Detail };
   const missing = ['state', 'isDraft', 'headRefOid'].find(key => !hasFields(result.Data, key));
   if (missing || !hasFields(result.Data)) return { Failure: 'GhUnavailable', Detail: unreadable('Missing ' + (missing ?? 'state')) };
-  return { State: result.Data.state as string, IsDraft: Boolean(result.Data.isDraft), HeadSha: result.Data.headRefOid as string, Failure: null };
+  const { state, isDraft, headRefOid } = result.Data;
+  if (!isText(state) || typeof isDraft !== 'boolean' || !isText(headRefOid)) return { Failure: 'GhUnavailable', Detail: unreadable('Malformed state, isDraft or headRefOid') };
+  return { State: state, IsDraft: isDraft, HeadSha: headRefOid, Failure: null };
 }
 export function getUnresolvedReviewThreads(input: MergeOptions, runner: Runner = run): { Threads?: ReviewThread[]; Failure: string | null; Detail?: string } {
   let owner: string, repo: string;
@@ -139,19 +141,35 @@ export function getUnresolvedReviewThreads(input: MergeOptions, runner: Runner =
   const failure = ghRefusal(response);
   if (failure) return { Failure: failure, Detail: response.Detail };
   try {
-    const parsed: any = response.Data;
-    const threads: ReviewThread[] = [];
-    for (const page of Array.isArray(parsed) ? parsed : [parsed]) {
-      const nodes = page.data.repository.pullRequest.reviewThreads.nodes;
-      if (nodes === undefined) throw new Error('Missing nodes');
-      for (const node of Array.isArray(nodes) ? nodes : [nodes]) {
-        if (!node) continue;
-        for (const key of ['isResolved', 'id', 'path', 'line', 'isOutdated']) if (!Object.hasOwn(node, key)) throw new Error('Missing ' + key);
-        if (!node.isResolved) threads.push({ Id: node.id, Path: node.path, Line: node.line, IsOutdated: Boolean(node.isOutdated) });
-      }
-    }
-    return { Threads: threads, Failure: null };
+    return { Threads: readThreadPages(response.Data), Failure: null };
   } catch (error) { return { Failure: 'GhUnavailable', Detail: unreadable(error instanceof Error ? error.message : String(error)) }; }
+}
+// The unresolved threads in the slurped pages. Throws unless the pages are provably the whole list:
+// every page but the last names a new next cursor, the last one says there is no next page, and
+// every thread has every field with its expected type.
+function readThreadPages(pages: unknown): ReviewThread[] {
+  if (!Array.isArray(pages) || !pages.length) throw new Error('No list of review-thread pages');
+  const threads: ReviewThread[] = [];
+  const cursors = new Set<string>();
+  pages.forEach((page: any, index) => {
+    if (page?.errors !== undefined) throw new Error('GraphQL reported errors');
+    const connection = page?.data?.repository?.pullRequest?.reviewThreads;
+    const nodes = connection?.nodes, more = connection?.pageInfo?.hasNextPage, cursor = connection?.pageInfo?.endCursor;
+    if (!Array.isArray(nodes)) throw new Error('Missing nodes');
+    if (typeof more !== 'boolean') throw new Error('Missing pageInfo.hasNextPage');
+    if (more !== index < pages.length - 1) throw new Error(more ? 'The last page names a next page' : 'A page follows the last page');
+    if (isText(cursor)) {
+      if (cursors.has(cursor)) throw new Error('Repeated cursor');
+      cursors.add(cursor);
+    } else if (more || cursor !== null) throw new Error('Missing pageInfo.endCursor');
+    for (const node of nodes) {
+      if (!hasFields(node, 'id', 'isResolved', 'isOutdated', 'path', 'line') || !isText(node.id) || !isText(node.path)
+        || typeof node.isResolved !== 'boolean' || typeof node.isOutdated !== 'boolean'
+        || !(node.line === null || Number.isInteger(node.line))) throw new Error('Malformed review thread');
+      if (!node.isResolved) threads.push({ Id: node.id, Path: node.path, Line: node.line, IsOutdated: node.isOutdated });
+    }
+  });
+  return threads;
 }
 type Waiter = (input: WaitOptions, runner: Runner) => Promise<WaitResult> | WaitResult;
 export async function invokeMerge(input: MergeOptions, runner: Runner = run, waitForChecks: Waiter = invokeWait): Promise<MergeResult> {
