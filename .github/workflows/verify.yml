@@ -144,6 +144,10 @@ jobs:
           AGENTKIT_PROVE_NO_PWSH: '1'
         run: node --test tools/install-without-powershell.test.ts
       # verification: true
+      - name: Check the design documents against the repository
+        shell: bash
+        run: node tools/test-design.ts --repo-root .
+      # verification: true
       - name: Check commits carry no AI attribution
         shell: bash
         env:

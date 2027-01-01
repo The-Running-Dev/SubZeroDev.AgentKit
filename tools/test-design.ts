@@ -13,6 +13,10 @@ const hostCommands = ['add-dir', 'agents', 'bug', 'clear', 'code-review', 'compa
   'permissions', 'plugin', 'pr-comments', 'release-notes', 'resume', 'review', 'rewind', 'security-review', 'status', 'statusline', 'ultrareview', 'usage'];
 const scriptsHeading = /^## Scripts \(`tools\/`\)[ \t]*\r?$/m;
 const commandsHeading = /^## Commands \(`skills\/<name>\/SKILL\.md`\)[ \t]*\r?$/m;
+const externalHeading = /^## External tools[ \t]*\r?$/m;
+// A tool of another repository is written `<owner>/<repo>:tools/<file>` and declared under
+// `## External tools`. Only that pair is excused; a bare `tools/` path is still checked here.
+const repositoryName = /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9._-]+$/, externalPath = /^tools\/[A-Za-z0-9._/-]+\.[A-Za-z0-9]+$/;
 const lineNumber = (text: string, index: number) => text.slice(0, index).split('\n').length;
 export function livePart(text: string) {
   const m = /^## Landed[ \t]*\r?$/m.exec(text); return m ? text.slice(0, m.index) : text;
@@ -105,12 +109,29 @@ export function designCheck(repoRoot = process.cwd(), kitRoot = resolveKitRoot(i
   const add = (Check: string, File: string, Line: number, Message: string) => findings.push({ Check, File, Line, Message });
   const known = new Set([...skills(root), ...skills(kitRoot), ...hostCommands]);
   const texts = new Map(files.map(f => [f, livePart(readFileSync(join(root, f), 'utf8'))])), routeNames = new Set([...routes([...texts.values()]), ...packageSubpaths(root)]);
+  const external = new Set<string>();
+  // The declaration rows name the paths bare; they are validated here, not as local references.
+  let declaration = [0, 0];
+  const contract = join(root, 'design/20-contract.md');
+  if (existsSync(contract)) {
+    const text = readFileSync(contract, 'utf8'), declared = section(text, externalHeading);
+    if (declared) declaration = [declared.start, declared.start + declared.text.length];
+    for (const row of declared ? rows(text, declared) : []) {
+      const [repository, tool] = row.cells.map(cell => /^`([^`]*)`$/.exec(cell)?.[1]);
+      if (row.cells.length >= 2 && repository && tool && repositoryName.test(repository) && externalPath.test(tool) && !tool.split('/').includes('..')) external.add(`${repository}:${tool}`);
+      else add('BadExternalTool', 'design/20-contract.md', row.line, 'an External tools row is `<owner>/<repo>` and `tools/<file>`, each in backticks');
+    }
+  }
   for (const [file, text] of texts) {
     const historyNote = historyNotes(file, text);
-    for (const m of text.matchAll(/(?<![\w./-])tools\/[A-Za-z0-9._/-]*[A-Za-z0-9_/-]/g)) {
+    for (const m of text.matchAll(/(?<![\w./-])(?:([^\s`|()<>]*):)?(tools\/[A-Za-z0-9._/-]*[A-Za-z0-9_/-])/g)) {
+      const [, qualifier, path] = m;
       // A script or directory reference has an extension or a trailing slash; `tools/list` is an MCP method (#466).
-      if (!/(\.[A-Za-z0-9]+|\/)$/.test(m[0]) || historyNote(m.index!)) continue;
-      if (!existsSync(join(root, m[0])) && !existsSync(join(kitRoot, m[0]))) add('MissingTool', file, lineNumber(text, m.index!), `${m[0]} exists neither in the repository nor in the kit`);
+      if (!/(\.[A-Za-z0-9]+|\/)$/.test(path) || historyNote(m.index!)) continue;
+      if (file === 'design/20-contract.md' && m.index! >= declaration[0] && m.index! < declaration[1]) continue;
+      if (qualifier) {
+        if (!external.has(`${qualifier}:${path}`)) add('BadExternalTool', file, lineNumber(text, m.index!), `${qualifier}:${path} is not declared under ## External tools in design/20-contract.md`);
+      } else if (!existsSync(join(root, path)) && !existsSync(join(kitRoot, path))) add('MissingTool', file, lineNumber(text, m.index!), `${path} exists neither in the repository nor in the kit`);
     }
     for (const span of text.matchAll(codeSpan)) {
       const m = /^\/(?:agentkit:)?([a-z][a-z0-9-]*)(?=[\s:\]]|$)/.exec(span[2]);
