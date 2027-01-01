@@ -4,8 +4,8 @@ import type { Runner } from './lib/process.ts';
 import type { WaitResult } from './wait-pull-request-check.ts';
 import { invokeMerge, mergeExitCode } from './merge-pull-request.ts';
 const input = { pullRequest: 9, headSha: 'abc123' };
-const page = (nodes: unknown = [], more = false, cursor: unknown = more ? 'c1' : null) => ({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: more, endCursor: cursor }, nodes } } } } });
-const node = (resolved = false, path = 'a.ps1') => ({ id: 't1', isResolved: resolved, isOutdated: false, path, line: 3 });
+const page = (nodes: unknown = [], more = false, cursor: unknown = more ? 'c1' : null, totalCount = Array.isArray(nodes) ? nodes.length : 0) => ({ data: { repository: { pullRequest: { reviewThreads: { totalCount, pageInfo: { hasNextPage: more, endCursor: cursor }, nodes } } } } });
+const node = (resolved = false, path = 'a.ps1') => ({ id: 'thread-' + path, isResolved: resolved, isOutdated: false, path, line: 3 });
 const response = (value: unknown, code = 0) => ({ code, found: true, stdout: typeof value === 'string' ? value : JSON.stringify(value), stderr: '' });
 const passed = (values: Partial<WaitResult> = {}): WaitResult => ({ State: 'Passed', HeadSha: 'abc123', Failure: '', Detail: '', Passed: [], Failed: [], NotRun: [], PollCount: 1, ...values });
 const wait = () => passed();
@@ -13,7 +13,7 @@ function mock(overrides: { pr?: object; threads?: unknown; merge?: string; merge
   const calls: string[][] = []; let views = 0;
   const runner: Runner = (_command, args) => {
     calls.push(args);
-    if (args[0] === 'pr' && args[1] === 'view') return response(overrides.pr ?? { state: 'OPEN', isDraft: false, headRefOid: ++views > 1 && overrides.moved ? overrides.moved : 'abc123' });
+    if (args[0] === 'pr' && args[1] === 'view') return response({ baseRefName: 'main', ...(overrides.pr ?? { state: 'OPEN', isDraft: false, headRefOid: ++views > 1 && overrides.moved ? overrides.moved : 'abc123' }) });
     if (args[0] === 'repo') return response({ owner: { login: 'o' }, name: 'r' });
     if (args[0] === 'api') return response(overrides.threads ?? [page()]);
     return response(overrides.merge ?? '', overrides.mergeCode ?? 0);
@@ -67,7 +67,7 @@ test('requests slurp on the paginated GraphQL call', async () => {
   const m = mock(); await invokeMerge(input, m.runner, wait); assert.ok(m.calls.some(a => a[0] === 'api' && a.includes('--paginate') && a.includes('--slurp')));
 });
 test('counts unresolved threads across every page', async () => {
-  const r = await invokeMerge(input, mock({ threads: [page([node(true)], true), page([node(false, 'b.ps1')])] }).runner, wait);
+  const r = await invokeMerge(input, mock({ threads: [page([node(true)], true, 'a', 2), page([node(false, 'b.ps1')], false, 'b', 2)] }).runner, wait);
   assert.equal(r.State, 'Refused'); assert.equal(r.Refusal, 'UnresolvedThreads'); assert.equal(r.UnresolvedThreads[0].Path, 'b.ps1');
 });
 test('unslurped multi-page response fails closed', async () => {
@@ -89,8 +89,8 @@ function landedMock(after: { state: string; headRefOid: string } | 'unreadable')
   let merged = false;
   const runner: Runner = (_command, args) => {
     if (args[0] === 'pr' && args[1] === 'view') {
-      if (!merged) return response({ state: 'OPEN', isDraft: false, headRefOid: 'abc123' });
-      return after === 'unreadable' ? response('', 1) : response({ isDraft: false, ...after });
+      if (!merged) return response({ state: 'OPEN', isDraft: false, headRefOid: 'abc123', baseRefName: 'main' });
+      return after === 'unreadable' ? response('', 1) : response({ isDraft: false, baseRefName: 'main', ...after });
     }
     if (args[0] === 'repo') return response({ owner: { login: 'o' }, name: 'r' });
     if (args[0] === 'api') return response([page()]);
@@ -121,7 +121,7 @@ const agentHint = 'hint: if you need to wait for this pull request to be reviewe
   + '  - It prints the first event as a JSON line on stdout and exits; run it again to wait for the next one.\n';
 function hinting(threads: unknown = [page()]): Runner {
   return (_command, args) => {
-    const stdout = args[0] === 'pr' && args[1] === 'view' ? JSON.stringify({ state: 'OPEN', isDraft: false, headRefOid: 'abc123' })
+    const stdout = args[0] === 'pr' && args[1] === 'view' ? JSON.stringify({ state: 'OPEN', isDraft: false, headRefOid: 'abc123', baseRefName: 'main' })
       : args[0] === 'pr' && args[1] === 'checks' ? JSON.stringify([{ name: 'build', bucket: 'pass' }])
       : args[0] === 'repo' ? JSON.stringify({ owner: { login: 'o' }, name: 'r' })
       : args[0] === 'api' ? JSON.stringify(threads) : '';
@@ -168,7 +168,7 @@ const declared = (overrides: Record<string, Answer | ((ref: string) => Answer)> 
     base: { stdout: { baseRefName: 'main' } },
     declaration: (ref: string) => ref === 'main' ? { stdout: { checks: 'none', reason: 'r' } } : fail('gh: Not Found (HTTP 404)'),
     workflows: fail('gh: Not Found (HTTP 404)'),
-    rollup: { stdout: { statusCheckRollup: [] } },
+    rollup: { stdout: { statusCheckRollup: [], headRefOid: 'abc123' } },
     protection: fail('gh: Branch not protected (HTTP 404)'),
     rules: fail('gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)'),
     ...overrides,
@@ -183,8 +183,8 @@ const declared = (overrides: Record<string, Answer | ((ref: string) => Answer)> 
     const fields = args[args.indexOf('--json') + 1];
     if (args[0] === 'pr' && args[1] === 'view') {
       if (fields === 'baseRefName') return answer('base');
-      if (fields === 'statusCheckRollup') return answer('rollup');
-      return response({ state: 'OPEN', isDraft: false, headRefOid: 'abc123' });
+      if (fields === 'statusCheckRollup,headRefOid') return answer('rollup');
+      return response({ state: 'OPEN', isDraft: false, headRefOid: 'abc123', baseRefName: 'main' });
     }
     if (args[0] === 'repo') return fields === 'owner,name' ? response({ owner: { login: 'o' }, name: 'r' }) : answer('repo');
     if (args[0] === 'api') {
@@ -222,8 +222,10 @@ test('S52.3: each unconfirmed condition alone refuses NoChecksConfigured at its 
     ['Workflows', { workflows: (ref: string) => ref === 'main' ? { stdout: [{ name: 'ci.yml' }] } : fail('gh: Not Found (HTTP 404)') }],
     ['Workflows', { workflows: fail('gh: HTTP 500: Server Error') }],
     ['Workflows', { workflows: (ref: string) => ref === 'abc123' ? fail('gh: No commit found for the ref abc123 (HTTP 404)') : fail('gh: Not Found (HTTP 404)') }],
-    ['Statuses', { rollup: { stdout: { statusCheckRollup: [{ __typename: 'CheckRun', name: 'build', status: 'QUEUED' }] } } }],
-    ['Statuses', { rollup: { stdout: { statusCheckRollup: [{ __typename: 'StatusContext', context: 'ci', state: 'SUCCESS' }] } } }],
+    ['Statuses', { rollup: { stdout: { headRefOid: 'abc123', statusCheckRollup: [{ __typename: 'CheckRun', name: 'build', status: 'QUEUED' }] } } }],
+    ['Statuses', { rollup: { stdout: { headRefOid: 'abc123', statusCheckRollup: [{ __typename: 'StatusContext', context: 'ci', state: 'SUCCESS' }] } } }],
+    ['Statuses', { rollup: { stdout: { headRefOid: 'another-head', statusCheckRollup: [] } } }],
+    ['Statuses', { rollup: { stdout: { statusCheckRollup: [] } } }],
     ['Protection', { protection: { stdout: { url: 'u', required_status_checks: { contexts: ['build'], checks: [{ context: 'build' }] } } } }],
     ['Protection', { protection: fail('gh: Not Found (HTTP 404)') }],
     ['Protection', { protection: fail('gh: HTTP 401: Bad credentials') }],
@@ -272,7 +274,7 @@ function evidence(threads: unknown, checks: unknown = [{ name: 'build', bucket: 
   const calls: string[][] = [];
   const runner: Runner = (_command, args) => {
     calls.push(args);
-    if (args[0] === 'pr' && args[1] === 'view') return response({ state: 'OPEN', isDraft: false, headRefOid: 'abc123', ...pr });
+    if (args[0] === 'pr' && args[1] === 'view') return response({ state: 'OPEN', isDraft: false, headRefOid: 'abc123', baseRefName: 'main', ...pr });
     if (args[0] === 'pr' && args[1] === 'checks') return response(checks);
     if (args[0] === 'repo') return response({ owner: { login: 'o' }, name: 'r' });
     return response(args[0] === 'api' ? threads : '');
@@ -291,6 +293,10 @@ test('AK-F03: incomplete or malformed review-thread pages never merge', async ()
     ['a null pull request', [{ data: { repository: { pullRequest: null } } }]],
     ['GraphQL errors beside data', [{ ...page(), errors: [{ message: 'timeout' }] }]],
     ['no nodes', [wrap({ pageInfo: good.pageInfo })]],
+    ['no totalCount', [wrap({ nodes: [], pageInfo: good.pageInfo })]],
+    ['negative totalCount', [page([], false, null, -1)]],
+    ['fractional totalCount', [page([], false, null, 0.5)]],
+    ['totalCount changes between pages', [page([node(true)], true, 'a', 2), page([], false, null, 1)]],
     ['nodes not a list', [page(node())]],
     ['a null node', [page([null])]],
     ['a node without isResolved', [page([{ id: 't1', isOutdated: false, path: 'a', line: 1 }])]],
@@ -321,6 +327,7 @@ test('AK-F03: malformed check and pull request answers never merge', async () =>
     ['one bad check among good ones', [{ name: 'build', bucket: 'pass' }, {}]],
     ['a null isDraft', [{ name: 'build', bucket: 'pass' }], { isDraft: null }],
     ['a numeric head', [{ name: 'build', bucket: 'pass' }], { headRefOid: 1 }],
+    ['a numeric base', [{ name: 'build', bucket: 'pass' }], { baseRefName: 1 }],
   ];
   for (const [label, checks, pr] of cases) {
     const m = evidence([page()], checks, pr);
@@ -340,9 +347,9 @@ test('AK-F03: an empty check list merges only once no checks are confirmed', asy
   assert.equal(yes.State, 'Merged', yes.Detail); assert.equal(yes.Unchecked, true); assert.deepEqual(yes.Passed, []);
 });
 test('AK-F03: complete pages merge, and a thread on the last of several still refuses', async () => {
-  const clean = [page([node(true)], true, 'a'), page([node(true)], true, 'b'), page()];
+  const clean = [page([node(true)], true, 'a', 2), page([node(true, 'b.ps1')], true, 'b', 2), page([], false, null, 2)];
   assert.equal((await invokeMerge({ ...input, dryRun: true }, evidence(clean).runner, wait)).State, 'WouldMerge');
-  const open = [page([node(true)], true, 'a'), page([], true, 'b'), page([{ ...node(false, 'z.ts'), line: null }], false, 'c')];
+  const open = [page([node(true)], true, 'a', 2), page([], true, 'b', 2), page([{ ...node(false, 'z.ts'), line: null }], false, 'c', 2)];
   const r = await invokeMerge(input, evidence(open).runner, wait);
   assert.equal(r.Refusal, 'UnresolvedThreads'); assert.deepEqual(r.UnresolvedThreads.map(t => t.Path), ['z.ts']);
 });
@@ -364,8 +371,62 @@ test('a pull request closed or turned draft while threads were read is not merge
   for (const [change, refusal] of [[{ state: 'CLOSED' }, 'NotOpen'], [{ isDraft: true }, 'IsDraft']] as const) {
     let views = 0; const m = mock();
     const runner: Runner = (command, args) => args[0] === 'pr' && args[1] === 'view' && ++views > 1
-      ? response({ state: 'OPEN', isDraft: false, headRefOid: 'abc123', ...(change as object) }) : m.runner(command, args);
+      ? response({ state: 'OPEN', isDraft: false, headRefOid: 'abc123', baseRefName: 'main', ...(change as object) }) : m.runner(command, args);
     const r = await invokeMerge({ ...input, dryRun: true }, runner, wait);
     assert.equal(r.State, 'Refused'); assert.equal(r.Refusal, refusal);
   }
+});
+
+test('AK-F03: a terminal page with fewer threads than totalCount is not complete evidence', async () => {
+  const incomplete = page([node(true)]);
+  Object.assign(incomplete.data.repository.pullRequest.reviewThreads, { totalCount: 2 });
+  const m = evidence([incomplete]);
+  await refusedEvidence(m.runner, m.calls, 'missing thread despite terminal page');
+});
+
+test('AK-F03: a repeated thread with different page cursors is not complete evidence', async () => {
+  const pages = [page([node(true)], true, 'a'), page([node(true)], false, 'b')];
+  for (const p of pages) Object.assign(p.data.repository.pullRequest.reviewThreads, { totalCount: 2 });
+  const m = evidence(pages);
+  await refusedEvidence(m.runner, m.calls, 'duplicate thread despite distinct cursors');
+});
+
+test('AK-F03: retargeting the PR after no-checks confirmation cannot authorize an unchecked merge', async () => {
+  for (const dryRun of [false, true]) {
+    const m = declared(); let retargeted = false;
+    const runner: Runner = (command, args) => {
+      if (args[0] === 'api' && args[1] === 'graphql') retargeted = true;
+      const result = m.runner(command, args);
+      if (args[0] === 'pr' && args[1] === 'view' && args.includes('state,isDraft,headRefOid,baseRefName')) {
+        return response({ ...JSON.parse(result.stdout), baseRefName: retargeted ? 'other' : 'main' });
+      }
+      return result;
+    };
+    const r = await invokeMerge({ ...input, dryRun }, runner, noChecks);
+    assert.equal(r.State, 'Refused'); assert.equal(r.Refusal, 'BaseMoved');
+    assert.equal(m.calls.some(a => a[1] === 'merge'), false);
+  }
+});
+test('AK-F03: retargeting during the initial checks cannot authorize a merge on the new base', async () => {
+  const m = mock(); let views = 0;
+  const runner: Runner = (command, args) => {
+    const r = m.runner(command, args);
+    if (args[0] === 'pr' && args[1] === 'view' && ++views > 1) return response({ ...JSON.parse(r.stdout), baseRefName: 'other' });
+    return r;
+  };
+  const r = await invokeMerge(input, runner, wait);
+  assert.equal(r.State, 'Refused'); assert.equal(r.Refusal, 'BaseMoved');
+  assert.equal(m.calls.some(a => a[1] === 'merge'), false);
+});
+test('AK-F03: a retarget before no-checks confirmation also refuses even if the new base is default', async () => {
+  const m = declared();
+  const runner: Runner = (command, args) => {
+    const r = m.runner(command, args);
+    if (args[0] === 'pr' && args[1] === 'view' && args.includes('state,isDraft,headRefOid,baseRefName'))
+      return response({ ...JSON.parse(r.stdout), baseRefName: 'other' });
+    return r;
+  };
+  const r = await invokeMerge(input, runner, noChecks);
+  assert.equal(r.State, 'NotEvaluated'); assert.match(r.Detail, /at Base:.*target changed/);
+  assert.equal(m.calls.some(a => a[1] === 'merge'), false);
 });
