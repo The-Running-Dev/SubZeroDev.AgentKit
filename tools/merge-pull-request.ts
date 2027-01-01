@@ -4,7 +4,7 @@ import { parseOptions } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
 import { createGh } from './lib/github.ts';
 import type { Gh, GhResult } from './lib/github.ts';
-import { ghRefusal, hasFields, invokeWait, repositoryArgs, unreadable, waitOptions } from './wait-pull-request-check.ts';
+import { ghRefusal, hasFields, invokeWait, isText, repositoryArgs, unreadable, waitOptions } from './wait-pull-request-check.ts';
 import type { CheckRun, WaitOptions, WaitResult } from './wait-pull-request-check.ts';
 
 export const options = {
@@ -45,17 +45,18 @@ function pathSegment(name: string): string {
 }
 // A repository with no CI may merge only when it says so on its default branch and nothing on
 // GitHub requires or reports a check. Every read must be definite; anything else refuses.
-export function confirmNoChecks(repository: string, pullRequest: number, headSha: string, gh: Gh): NoChecksConfirmation {
+export function confirmNoChecks(repository: string, pullRequest: number, headSha: string, gh: Gh, expectedBase?: string): NoChecksConfirmation {
   const refuse = (Step: NoChecksStep, detail: string): NoChecksConfirmation =>
     ({ Confirmed: false, Step, Reason: '', Detail: 'No checks not confirmed at ' + Step + ': ' + detail });
   const repo = gh.json(['repo', 'view', ...(repository ? [repository] : []), '--json', 'nameWithOwner,defaultBranchRef']);
   if (!repo.Ok) return refuse('Base', 'the repository could not be read: ' + said(repo));
   const name = hasFields(repo.Data, 'nameWithOwner') && typeof repo.Data.nameWithOwner === 'string' ? repo.Data.nameWithOwner : '';
-  const branch = hasFields(repo.Data, 'defaultBranchRef') && hasFields(repo.Data.defaultBranchRef, 'name') ? String(repo.Data.defaultBranchRef.name) : '';
+  const branch = hasFields(repo.Data, 'defaultBranchRef') && hasFields(repo.Data.defaultBranchRef, 'name') && isText(repo.Data.defaultBranchRef.name) ? repo.Data.defaultBranchRef.name : '';
   if (!name || !branch) return refuse('Base', unreadable('Missing nameWithOwner or defaultBranchRef'));
   const pr = gh.json(['pr', 'view', String(pullRequest), '--json', 'baseRefName', ...repositoryArgs(repository)]);
   if (!pr.Ok) return refuse('Base', 'the pull request could not be read: ' + said(pr));
-  if (!hasFields(pr.Data, 'baseRefName')) return refuse('Base', unreadable('Missing baseRefName'));
+  if (!hasFields(pr.Data, 'baseRefName') || !isText(pr.Data.baseRefName)) return refuse('Base', unreadable('Missing baseRefName'));
+  if (expectedBase !== undefined && pr.Data.baseRefName !== expectedBase) return refuse('Base', 'the pull request target changed from ' + expectedBase + ' to ' + pr.Data.baseRefName + '.');
   if (pr.Data.baseRefName !== branch) return refuse('Base', 'the pull request targets ' + pr.Data.baseRefName + ', not the default branch ' + branch + '.');
   const api = (path: string) => gh.json(['api', 'repos/' + name + '/' + path]);
   const declaration = gh.json(['api', '-H', 'Accept: application/vnd.github.raw+json',
@@ -75,22 +76,30 @@ export function confirmNoChecks(repository: string, pullRequest: number, headSha
     } else if (workflows.Failure !== 'NotFound' || !/\bnot found\b/i.test(workflows.Detail) || /no commit found/i.test(workflows.Detail))
       return refuse('Workflows', '.github/workflows could not be read at ' + label + ': ' + said(workflows));
   }
-  const rollup = gh.json(['pr', 'view', String(pullRequest), '--json', 'statusCheckRollup', ...repositoryArgs(repository)]);
+  const rollup = gh.json(['pr', 'view', String(pullRequest), '--json', 'statusCheckRollup,headRefOid', ...repositoryArgs(repository)]);
   if (!rollup.Ok) return refuse('Statuses', 'the status rollup could not be read: ' + said(rollup));
-  if (!hasFields(rollup.Data, 'statusCheckRollup') || !Array.isArray(rollup.Data.statusCheckRollup)) return refuse('Statuses', unreadable('Missing statusCheckRollup'));
+  if (!hasFields(rollup.Data, 'statusCheckRollup', 'headRefOid') || !Array.isArray(rollup.Data.statusCheckRollup) || !isText(rollup.Data.headRefOid)) return refuse('Statuses', unreadable('Missing statusCheckRollup or headRefOid'));
+  if (rollup.Data.headRefOid.toLowerCase() !== headSha.toLowerCase()) return refuse('Statuses', 'the status rollup describes a different head.');
   if (rollup.Data.statusCheckRollup.length) return refuse('Statuses', rollup.Data.statusCheckRollup.length + ' check run(s) or status(es) are reported on the head.');
   const protection = api('branches/' + pathSegment(branch) + '/protection');
   if (protection.Ok) {
-    const required = hasFields(protection.Data, 'required_status_checks') ? protection.Data.required_status_checks : null;
-    const contexts = [...(Array.isArray(required?.contexts) ? required.contexts : []), ...(Array.isArray(required?.checks) ? required.checks : [])];
-    if (required !== null && (typeof required !== 'object' || contexts.length)) return refuse('Protection', 'branch protection on ' + branch + ' requires status checks.');
+    // Every protection answer names its own url; without one this is not a protection answer.
+    const answer: any = protection.Data;
+    if (!hasFields(answer, 'url') || !isText(answer.url)) return refuse('Protection', unreadable('Not a branch protection answer'));
+    const required: any = (answer as any).required_status_checks ?? null;
+    if (required !== null) {
+      const lists = [required.contexts, required.checks].filter(list => list !== undefined);
+      if (!lists.length || !lists.every(Array.isArray)) return refuse('Protection', unreadable('Malformed required_status_checks'));
+      if (lists.some(list => list.length)) return refuse('Protection', 'branch protection on ' + branch + ' requires status checks.');
+    }
   } else if (protection.Failure !== 'NotProtected' && protection.Failure !== 'PlanUnavailable')
     return refuse('Protection', 'branch protection on ' + branch + ' could not be read: ' + said(protection));
   const rules = api('rules/branches/' + pathSegment(branch) + '?per_page=100');
   if (rules.Ok) {
     if (!Array.isArray(rules.Data)) return refuse('Rules', unreadable('Branch rules are not a list'));
     if (rules.Data.length >= 100) return refuse('Rules', 'branch ' + branch + ' has 100 or more rules; they were not all read.');
-    const blocking = rules.Data.filter(rule => !hasFields(rule, 'type') || ['required_status_checks', 'workflows'].includes(rule.type));
+    if (!rules.Data.every(rule => hasFields(rule, 'type') && isText(rule.type))) return refuse('Rules', unreadable('A branch rule lacks a type'));
+    const blocking = rules.Data.filter(rule => ['required_status_checks', 'workflows'].includes(rule.type));
     if (blocking.length) return refuse('Rules', 'a branch rule on ' + branch + ' requires status checks or workflows.');
   } else if (rules.Failure !== 'PlanUnavailable') return refuse('Rules', 'branch rules on ' + branch + ' could not be read: ' + said(rules));
   return { Confirmed: true, Step: '', Reason: reason, Detail: '' };
@@ -104,12 +113,14 @@ export function mergeExitCode(state: string): number {
   }
 }
 export function getPullRequestState(input: MergeOptions, runner: Runner = run) {
-  const result = createGh(runner).json(['pr', 'view', String(input.pullRequest), '--json', 'state,isDraft,headRefOid', ...repositoryArgs(input.repository)]);
+  const result = createGh(runner).json(['pr', 'view', String(input.pullRequest), '--json', 'state,isDraft,headRefOid,baseRefName', ...repositoryArgs(input.repository)]);
   const failure = ghRefusal(result);
   if (failure) return { Failure: failure, Detail: result.Detail };
-  const missing = ['state', 'isDraft', 'headRefOid'].find(key => !hasFields(result.Data, key));
+  const missing = ['state', 'isDraft', 'headRefOid', 'baseRefName'].find(key => !hasFields(result.Data, key));
   if (missing || !hasFields(result.Data)) return { Failure: 'GhUnavailable', Detail: unreadable('Missing ' + (missing ?? 'state')) };
-  return { State: result.Data.state as string, IsDraft: Boolean(result.Data.isDraft), HeadSha: result.Data.headRefOid as string, Failure: null };
+  const { state, isDraft, headRefOid, baseRefName } = result.Data;
+  if (!isText(state) || typeof isDraft !== 'boolean' || !isText(headRefOid) || !isText(baseRefName)) return { Failure: 'GhUnavailable', Detail: unreadable('Malformed state, isDraft, headRefOid or baseRefName') };
+  return { State: state, IsDraft: isDraft, HeadSha: headRefOid, BaseRefName: baseRefName, Failure: null };
 }
 export function getUnresolvedReviewThreads(input: MergeOptions, runner: Runner = run): { Threads?: ReviewThread[]; Failure: string | null; Detail?: string } {
   let owner: string, repo: string;
@@ -129,6 +140,7 @@ export function getUnresolvedReviewThreads(input: MergeOptions, runner: Runner =
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
       reviewThreads(first:100, after:$endCursor) {
+        totalCount
         pageInfo { hasNextPage endCursor }
         nodes { id isResolved isOutdated path line }
       }
@@ -139,19 +151,44 @@ export function getUnresolvedReviewThreads(input: MergeOptions, runner: Runner =
   const failure = ghRefusal(response);
   if (failure) return { Failure: failure, Detail: response.Detail };
   try {
-    const parsed: any = response.Data;
-    const threads: ReviewThread[] = [];
-    for (const page of Array.isArray(parsed) ? parsed : [parsed]) {
-      const nodes = page.data.repository.pullRequest.reviewThreads.nodes;
-      if (nodes === undefined) throw new Error('Missing nodes');
-      for (const node of Array.isArray(nodes) ? nodes : [nodes]) {
-        if (!node) continue;
-        for (const key of ['isResolved', 'id', 'path', 'line', 'isOutdated']) if (!Object.hasOwn(node, key)) throw new Error('Missing ' + key);
-        if (!node.isResolved) threads.push({ Id: node.id, Path: node.path, Line: node.line, IsOutdated: Boolean(node.isOutdated) });
-      }
-    }
-    return { Threads: threads, Failure: null };
+    return { Threads: readThreadPages(response.Data), Failure: null };
   } catch (error) { return { Failure: 'GhUnavailable', Detail: unreadable(error instanceof Error ? error.message : String(error)) }; }
+}
+// The unresolved threads in the slurped pages. Throws unless the pages are provably the whole list:
+// every page but the last names a new next cursor, the last one says there is no next page,
+// the number of unique threads agrees with every page's totalCount, and every thread is typed.
+function readThreadPages(pages: unknown): ReviewThread[] {
+  if (!Array.isArray(pages) || !pages.length) throw new Error('No list of review-thread pages');
+  const threads: ReviewThread[] = [];
+  const cursors = new Set<string>();
+  const ids = new Set<string>();
+  let totalCount: number | undefined;
+  pages.forEach((page: any, index) => {
+    if (page?.errors !== undefined) throw new Error('GraphQL reported errors');
+    const connection = page?.data?.repository?.pullRequest?.reviewThreads;
+    const nodes = connection?.nodes, more = connection?.pageInfo?.hasNextPage, cursor = connection?.pageInfo?.endCursor;
+    const count = connection?.totalCount;
+    if (!Number.isSafeInteger(count) || count < 0) throw new Error('Missing or invalid totalCount');
+    if (totalCount !== undefined && count !== totalCount) throw new Error('Review thread count changed between pages');
+    totalCount = count;
+    if (!Array.isArray(nodes)) throw new Error('Missing nodes');
+    if (typeof more !== 'boolean') throw new Error('Missing pageInfo.hasNextPage');
+    if (more !== index < pages.length - 1) throw new Error(more ? 'The last page names a next page' : 'A page follows the last page');
+    if (isText(cursor)) {
+      if (cursors.has(cursor)) throw new Error('Repeated cursor');
+      cursors.add(cursor);
+    } else if (more || cursor !== null) throw new Error('Missing pageInfo.endCursor');
+    for (const node of nodes) {
+      if (!hasFields(node, 'id', 'isResolved', 'isOutdated', 'path', 'line') || !isText(node.id) || !isText(node.path)
+        || typeof node.isResolved !== 'boolean' || typeof node.isOutdated !== 'boolean'
+        || !(node.line === null || Number.isInteger(node.line))) throw new Error('Malformed review thread');
+      if (ids.has(node.id)) throw new Error('Repeated review thread');
+      ids.add(node.id);
+      if (!node.isResolved) threads.push({ Id: node.id, Path: node.path, Line: node.line, IsOutdated: node.isOutdated });
+    }
+  });
+  if (ids.size !== totalCount) throw new Error('Review thread count does not match totalCount');
+  return threads;
 }
 type Waiter = (input: WaitOptions, runner: Runner) => Promise<WaitResult> | WaitResult;
 export async function invokeMerge(input: MergeOptions, runner: Runner = run, waitForChecks: Waiter = invokeWait): Promise<MergeResult> {
@@ -170,7 +207,7 @@ export async function invokeMerge(input: MergeOptions, runner: Runner = run, wai
   let unchecked: Partial<MergeResult> = {};
   if (wait.State.toLowerCase() !== 'passed') {
     if (wait.Failure !== 'NoChecksConfigured') return result('NotEvaluated', { Refusal: wait.Failure, Detail: wait.Detail ?? '', ...lists });
-    const confirmation = confirmNoChecks(input.repository ?? '', input.pullRequest, input.headSha, createGh(runner));
+    const confirmation = confirmNoChecks(input.repository ?? '', input.pullRequest, input.headSha, createGh(runner), pr.BaseRefName);
     if (!confirmation.Confirmed) return result('NotEvaluated', { Refusal: wait.Failure, Detail: confirmation.Detail, ...lists });
     unchecked = { Unchecked: true, UncheckedReason: confirmation.Reason };
   }
@@ -181,6 +218,9 @@ export async function invokeMerge(input: MergeOptions, runner: Runner = run, wai
   const after = getPullRequestState(input, runner);
   if (after.Failure) return result('NotEvaluated', { Refusal: after.Failure, Passed, Detail: after.Detail });
   if (after.HeadSha?.toLowerCase() !== input.headSha.toLowerCase()) return result('Refused', { Refusal: 'HeadMoved', Passed, Detail: 'Pull request head is ' + after.HeadSha + '.' });
+  if (after.BaseRefName !== pr.BaseRefName) return result('Refused', { Refusal: 'BaseMoved', Passed, Detail: 'Pull request target changed from ' + pr.BaseRefName + ' to ' + after.BaseRefName + '.' });
+  if (after.State?.toUpperCase() !== 'OPEN') return result('Refused', { Refusal: 'NotOpen', Passed, Detail: 'Pull request state is ' + after.State + '.' });
+  if (after.IsDraft) return result('Refused', { Refusal: 'IsDraft', Passed });
   if (input.dryRun) return result('WouldMerge', { Passed, ...unchecked });
   const args = ['pr', 'merge', String(input.pullRequest), '--' + method, '--match-head-commit', input.headSha, ...repositoryArgs(input.repository)];
   if (input.deleteBranch) args.push('--delete-branch');

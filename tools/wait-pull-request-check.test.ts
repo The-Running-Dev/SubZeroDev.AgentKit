@@ -57,6 +57,16 @@ test('S1.10: no configured checks never passes', async () => {
   const mock: Runner = (cmd, args) => args[1] === 'checks' ? { code: 1, found: true, stdout: '', stderr: "no checks reported on the 'abc123' branch" } : runner()(cmd, args);
   const r = await invokeWait(input, mock); assert.equal(r.State, 'NotEvaluated'); assert.equal(r.Failure, 'NoChecksConfigured'); assert.equal(waitExitCode(r.State), 2);
 });
+test('AK-F03: an empty check list never passes', async () => {
+  const r = await invokeWait(input, runner([]));
+  assert.equal(r.State, 'NotEvaluated'); assert.equal(r.Failure, 'NoChecksConfigured'); assert.equal(r.Passed.length, 0); assert.equal(waitExitCode(r.State), 2);
+});
+test('AK-F03: malformed checks are unreadable, never passed', async () => {
+  for (const checks of [{ name: 'build', bucket: 'pass' }, null, [null], [{}], [{ name: 'build' }], [{ name: '', bucket: 'pass' }]]) {
+    const r = await invokeWait(input, runner(checks));
+    assert.equal(r.State, 'NotEvaluated', JSON.stringify(checks)); assert.equal(r.Failure, 'GhUnavailable'); assert.equal(r.Passed.length, 0);
+  }
+});
 test('WaitResult exit-code map', () => {
   assert.equal(waitExitCode('Passed'), 0); assert.equal(waitExitCode('Failed'), 1); assert.equal(waitExitCode('NotEvaluated'), 2);
 });
