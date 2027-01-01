@@ -41,6 +41,10 @@
       "command": "node --test tools/install-without-powershell.test.ts"
     },
     {
+      "name": "checks / Check the design documents against the repository",
+      "command": "node tools/test-design.ts --repo-root ."
+    },
+    {
       "name": "checks / Check commits carry no AI attribution",
       "command": "node tools/test-no-attribution.ts"
     },
