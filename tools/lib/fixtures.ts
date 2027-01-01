@@ -30,9 +30,14 @@ export function merged(root: string, branch = 'feature/foo', worktree?: string) 
   unmerged(root, branch); git(root, 'merge', '--no-ff', '-qm', 'merge', branch);
   if (worktree) git(root, 'worktree', 'add', '-q', worktree, branch);
 }
+/** Answers for origin's URL as a hosted repository would, and leaves what git fetches from as the fixture made it. */
+export function hosted(inner: Runner = run, url = 'https://github.com/target/repo.git'): Runner {
+  return (command, args, options) => command === 'git' && args.slice(-3).join(' ') === 'remote get-url origin'
+    ? { code: 0, found: true, stderr: '', stdout: `${url}\n` } : inner(command, args, options);
+}
 export function fakeGh(branch = '', head = ''): Runner {
-  return (command, args, options) => command !== 'gh' ? run(command, args, options) : {
+  return hosted((command, args, options) => command !== 'gh' ? run(command, args, options) : {
     code: 0, found: true, stderr: '', stdout: JSON.stringify(args[args.indexOf('--head') + 1] === branch
-      ? [{ number: 1, url: 'https://example.invalid/pr/1', mergeCommit: { oid: head }, headRefOid: head, isCrossRepository: false }] : []),
-  };
+      ? [{ number: 1, url: 'https://github.com/target/repo/pull/1', baseRefName: 'main', mergeCommit: { oid: head }, headRefOid: head, isCrossRepository: false }] : []),
+  });
 }

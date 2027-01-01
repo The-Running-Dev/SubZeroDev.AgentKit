@@ -1,22 +1,32 @@
 import type { Runner } from './process.ts';
 import { createGh } from './github.ts';
+import { isPullRequestOf } from './repository.ts';
+import type { Resolved } from './repository.ts';
 
-export interface MergedPr { url: string; headRefOid?: string; mergeCommit?: { oid: string } | null; isCrossRepository?: boolean }
+export interface MergedPr { url: string; number?: number; baseRefName?: string; headRefOid?: string; mergeCommit?: { oid: string } | null; isCrossRepository?: boolean }
 export interface PrEvidence { prs: MergedPr[]; complete: boolean; reason?: string }
 type Comparison = { kind: 'contained' } | { kind: 'unaccounted'; commits: string[] } | { kind: 'unknown'; reason: string };
 const oid = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{40,64}$/.test(value);
 
-// A bounded query must never turn a truncated/error response into proof of absence.
-export function mergedPrEvidence(root: string, branch: string, ghArgs: string[], runner: Runner): PrEvidence {
-  const r = createGh(runner).json(['pr', 'list', ...ghArgs, '--state', 'merged', '--head', branch, '--limit', '1000',
-    '--json', 'number,url,mergeCommit,headRefOid,isCrossRepository'], { Cwd: root });
-  if (!r.Ok && r.Failure !== 'Unparseable') return { prs: [], complete: false, reason: `GitHub evidence unavailable: ${r.Detail || 'gh failed'}` };
-  const data = r.Data;
-  if (!Array.isArray(data) || data.some(p => !p || typeof p.url !== 'string' || typeof p.isCrossRepository !== 'boolean')) {
-    return { prs: [], complete: false, reason: 'GitHub returned malformed merged PR evidence.' };
+// Pull requests of `repository` merged into `base`. A bounded, failed or foreign answer must never become proof of
+// anything: gh is asked only about a repository that is known, and an entry from another one spoils the whole answer.
+export function mergedPrEvidence(root: string, branch: string, repository: Resolved, base: string, runner: Runner): PrEvidence {
+  const none = (reason: string): PrEvidence => ({ prs: [], complete: false, reason });
+  if (!repository.Ok) return none(`Which GitHub repository this checkout is of is not known, so GitHub was not asked: ${repository.Detail}`);
+  const r = createGh(runner).json(['pr', 'list', '--repo', repository.Slug, '--state', 'merged', '--head', branch, '--limit', '1000',
+    '--json', 'number,url,baseRefName,mergeCommit,headRefOid,isCrossRepository'], { Cwd: root });
+  if (!r.Ok && r.Failure !== 'Unparseable') return none(`GitHub evidence unavailable: ${r.Detail || 'gh failed'}`);
+  const data = r.Data as MergedPr[] | null;
+  if (!Array.isArray(data) || data.some(p => !p || typeof p.url !== 'string' || typeof p.baseRefName !== 'string' || typeof p.isCrossRepository !== 'boolean')) {
+    return none('GitHub returned malformed merged PR evidence.');
   }
-  return { prs: data.filter(p => !p.isCrossRepository), complete: data.length < 1000,
-    reason: data.length >= 1000 ? 'Merged PR query reached its 1000-result limit.' : undefined };
+  const foreign = data.find(p => !isPullRequestOf(p.url, p.number, repository));
+  if (foreign) return none(`GitHub returned ${foreign.url}, which is not a pull request of ${repository.Slug}.`);
+  const own = data.filter(p => !p.isCrossRepository), prs = own.filter(p => p.baseRefName === base);
+  if (data.length >= 1000) return { prs, complete: false, reason: 'Merged PR query reached its 1000-result limit.' };
+  const elsewhere = own.filter(p => p.baseRefName !== base);
+  return { prs, complete: true, ...(!prs.length && elsewhere.length
+    ? { reason: `Merged only into another branch than '${base}': ${elsewhere.map(p => `${p.url} into '${p.baseRefName}'`).join(', ')}.` } : {}) };
 }
 
 // `settled` names a ref whose commits are already kept elsewhere (the default branch):

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { run } from './lib/process.ts';
 import type { Runner } from './lib/process.ts';
+import { resolveRepository } from './lib/repository.ts';
 import { parseOptions } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
 
@@ -32,12 +33,10 @@ export function doneHousekeeping(input: HousekeepingInput = {}, runner: Runner =
     Deleted: [] as string[], Refused: [] as { Branch: string; Reason: string }[], Stashed: false, StashRef: null as string | null,
   };
   const stop = (reason: string, detail: string) => ({ ...result, Stopped: true, Reason: reason, Detail: detail });
-  const url = git('remote', 'get-url', 'origin');
-  const repo = url.code === 0 ? url.output.trim().match(/[:/]([^/:]+\/[^/]+?)(\.git)?$/)?.[1] : undefined;
-  const ghArgs = repo ? ['-R', repo] : [];
+  const repository = resolveRepository(root, runner);
   const evidence = new Map<string, PrEvidence>();
   const prs = (branch: string) => {
-    if (!evidence.has(branch)) evidence.set(branch, mergedPrEvidence(root, branch, ghArgs, runner));
+    if (!evidence.has(branch)) evidence.set(branch, mergedPrEvidence(root, branch, repository, result.DefaultBranch!, runner));
     return evidence.get(branch)!;
   };
   const status = git('status', '--short');
@@ -61,7 +60,8 @@ export function doneHousekeeping(input: HousekeepingInput = {}, runner: Runner =
     result.DefaultBranch = branch;
     const current = git('branch', '--show-current').output.trim();
     if (current && current !== branch && git('log', `${branch}..HEAD`, '--oneline').output.trim() && !prs(current).prs.length) {
-      return stop('UnmergedCurrentBranch', `Branch '${current}' has commits not on '${branch}' and no merged PR was found for it via gh.`);
+      const why = prs(current).reason;
+      return stop('UnmergedCurrentBranch', `Branch '${current}' has commits not on '${branch}' and no merged PR was found for it via gh.${why ? ` ${why}` : ''}`);
     }
     const checkout = git('checkout', branch);
     if (checkout.code) return stop('CheckoutFailed', checkout.output);
@@ -76,7 +76,10 @@ export function doneHousekeeping(input: HousekeepingInput = {}, runner: Runner =
         result.UnknownMergedPrEvidence.push({ Branch: b, Reason: all.reason ?? 'Merged PR evidence is incomplete.' });
         continue;
       }
-      if (!all.prs.length) continue;
+      if (!all.prs.length) {
+        if (all.reason) result.UnknownMergedPrEvidence.push({ Branch: b, Reason: all.reason });
+        continue;
+      }
       const tip = git('rev-parse', b); const local = tip.code === 0 ? tip.stdout.trim() : null;
       const comparisons = all.prs.map(p => ({ p, comparison: local ? compareMergedPr(root, local, p, runner, `refs/heads/${branch}`)
         : { kind: 'unknown' as const, reason: `Could not resolve the local tip of '${b}'.` } }));

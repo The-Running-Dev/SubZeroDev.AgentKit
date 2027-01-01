@@ -6,6 +6,9 @@ import { run } from './process.ts';
 import { removePath, renamePath, retryHeld } from './held-files.ts';
 import type { Runner } from './process.ts';
 import { createGh } from './github.ts';
+import { LookupFailed, configValue, namesServer, noUserinfo, remoteUrl, repositoryOf, sshFor, unaliased } from './repository.ts';
+import type { Git } from './repository.ts';
+export { repositoryOf };
 import { Refusal, scrub } from './local-launch.ts';
 import { readLocalEngines, stateDir } from './local-engines.ts';
 import type { LocalEngine } from './local-engines.ts';
@@ -1406,93 +1409,43 @@ function checkCommit(record: RunRecord, commit: string, runner: Runner): Checked
 }
 
 // ---- Which repository a pull request is in ------------------------------------------------------
-/** `host/owner/name` of a hosted repository's URL, in lower case; null for a path or a URL that names none. */
-export function repositoryOf(url: string): string | null {
-  const found = /^(?:https?|ssh|git):\/\/(?:[^\/]*@)?([^\/:]+)(?::\d+)?\/([^\/]+)\/([^\/]+?)(?:\.git)?\/?$/i.exec(url)
-    ?? /^(?:[^\/\\@:]+@)?([^\/\\:]{2,}):([^\/]+)\/([^\/]+?)(?:\.git)?\/?$/.exec(url);
-  return found ? `${found[1]}/${found[2]}/${found[3]}`.toLowerCase() : null;
-}
-// git hands the command to a shell, so only words are read whose value is certain: no line break, nothing a shell
-// would expand or act on, and no backslash that quotes anything but another backslash.
-const DOUBLE = String.raw`"(?:[^"$\x60\\\r\n]|\\\\|\\(?!["\\$\x60\r\n]))*"`;
-const SINGLE = String.raw`'[^'\r\n]*'`;
-const BARE = String.raw`(?:[^\s"';&|$\x60()<>\\{}*?\[\]#]|\\\\)`;
-const WORD = `(?:${DOUBLE}|${SINGLE}|${BARE}+)`;
-// Settings that decide how a connection is made or trusted, and not where it goes.
-const HARMLESS = 'BatchMode|ConnectTimeout|IdentitiesOnly|LogLevel|ServerAliveCountMax|ServerAliveInterval|StrictHostKeyChecking|UserKnownHostsFile';
-// The program's name may end a path written with either separator; unquoted, a backslash separator is written twice.
-const PLAIN_SSH = new RegExp(String.raw`^("(?:[^"$\x60\\\r\n]|\\\\|\\(?!["\\$\x60\r\n]))*?(?<=["\\/])ssh(?:\.exe)?"|'(?:[^'\r\n]*[\\/])?ssh(?:\.exe)?'|(?:${BARE}*?(?:\/|\\\\))?ssh(?:\.exe)?)` +
-  String.raw`(?:[ \t]+(?:-i[ \t]+${WORD}|-v+|-o[ \t]*(?:${HARMLESS})=${WORD}))*[ \t]*$`, 'i');
-/** The program git's `core.sshCommand` or GIT_SSH_COMMAND names, when all it adds cannot change where a connection goes; else null. */
-function sshProgram(command: string): string | null {
-  if (!command) return 'ssh';
-  const word = PLAIN_SSH.exec(command)?.[1];
-  if (!word) return null;
-  if (word.startsWith("'")) return word.slice(1, -1);
-  return (word.startsWith('"') ? word.slice(1, -1) : word).replaceAll('\\\\', '\\');
-}
-/**
- * The URL with an SSH host alias (`git@github-work:o/r`) replaced by the host ssh would connect to, as `ssh -G` says
- * for the URL's own user and port, which an ssh config may match on. A host that is a real name is kept where a
- * config sends it to a bare address, unless it stands for github.com. Empty where which server is meant is not
- * known: ssh gives no answer, or sends a real name to a different one.
- */
-function unaliased(url: string, program: string | null, runner: Runner): string {
-  const uri = /^ssh:\/\/(?:([^\/@]*)@)?([^\/:\[\]]+)(?::(\d+))?(\/.*)?$/i.exec(url);
-  const scp = uri || url.includes('://') ? null
-    : /^\[(?:([^\/\\@:\]]+)@)?([^\/\\:\]]+)(?::(\d+))?\]:(.*)$/.exec(url) ?? /^(?:([^\/\\@:]+)@)?([^\/\\:]{2,}):()(.*)$/.exec(url);
-  // The plain scp form has no port, so its groups are user, host, an empty one and the path.
-  const found = uri ?? scp;
-  if (!found) return url;
-  const [, user = '', host, port = '', path = ''] = found;
-  const written = (name: string) => uri ? `ssh://${name}${path}` : `${name}:${path}`;
-  if (!program || host.startsWith('-') || user.startsWith('-') || user.includes('%')) return '';
-  const said = runner(program, ['-G', ...(port ? ['-p', port] : []), user ? `${user}@${host}` : host], { timeout: 30_000 });
-  let real = said.code === 0 ? /^hostname (\S+)\r?$/mi.exec(said.stdout)?.[1] : undefined;
-  if (!real) return '';
-  if (real.toLowerCase() === 'ssh.github.com') real = 'github.com';
-  const bare = /^[\d.]+$|:/.test(real), from = host.toLowerCase(), to = real.toLowerCase();
-  if (to === 'github.com' || from === 'ssh.github.com' || (!host.includes('.') && !bare)) return written(real);
-  // A real name sent to another one: the written name is not where the branch goes.
-  return host.includes('.') && to !== from && !bare ? '' : written(host);
-}
 /**
  * Where this run's pull request can be. `Head` is the repository its branch is pushed to. `Bases` are the ones it may
  * target: the `upstream` remote's (a fork delivering into it), `origin`'s, and the pushed one itself. Only the
  * repository's own remotes say so: not GH_REPO, not gh's configuration.
  */
 function intended(record: RunRecord, runner: Runner, say: Say): { Heads: string[]; Bases: string[]; Why: string } {
-  const said = (args: string[]) => {
-    const r = gitIn(record.Repository, args, runner);
-    if (r.noStatus) throw new Refusal('GitFailed', `git ${args.join(' ')} failed (${r.code}): ${noUserinfo(r.stderr.trim())}`);
-    return r.code === 0 ? r.stdout.trim().split(/\r?\n/)[0] : '';
-  };
-  const configured = (name: string) => said(['config', '--get', name]);
-  // All of it: git runs a second line as well as the first.
-  const command = gitIn(record.Repository, ['config', '--get', 'core.sshCommand'], runner);
-  if (command.noStatus) throw new Refusal('GitFailed', `git config --get core.sshCommand failed (${command.code}): ${noUserinfo(command.stderr.trim())}`);
-  // The order git takes them in. A program that is not ssh may connect anywhere.
-  const shell = process.env.GIT_SSH_COMMAND || (command.code === 0 ? command.stdout.replace(/\r?\n$/, '') : '');
-  // GIT_SSH is one program's name, run with no shell, so it is judged and run as it stands.
-  const literal = shell ? '' : process.env.GIT_SSH ?? '';
-  const ssh = !literal ? sshProgram(shell) : /(?:^|[\\/])ssh(?:\.exe)?$/i.test(literal) && !/["']/.test(literal) ? literal : null;
+  try { return destinations(record, runner, say); }
+  catch (error) {
+    if (error instanceof LookupFailed) throw new Refusal('GitFailed', `${say(error.message)}. Where the branch is pushed is not known, so no repository was asked; make git work there and run again.`);
+    throw error;
+  }
+}
+/** Delivery detection and pull request verification both ask this. Only a setting that is not there is passed over. */
+function destinations(record: RunRecord, runner: Runner, say: Say): { Heads: string[]; Bases: string[]; Why: string } {
+  const git: Git = args => gitIn(record.Repository, args, runner);
+  const ssh = sshFor(git);
   // A remote whose server is not known is not the same as no remote: leaving it out would answer from the others alone.
   const doubted = new Set<string>();
-  const url = (remote: string, ...more: string[]) => {
-    const written = said(['remote', 'get-url', ...more, remote]);
+  const url = (remote: string, push = false) => {
+    const written = remoteUrl(git, remote, push);
+    if (written === null) return null;
     const real = unaliased(written, ssh, runner);
     const repository = repositoryOf(real);
     // An SSH URL in a form that is not read here still names a server. A local path names none.
-    if (written && (!real || (!repository && /^(?:(?:git\+)?ssh(?:\+git)?:\/\/|[^\/\\:]{2,}:(?!\/\/))/i.test(written)))) doubted.add(remote);
+    if (!real || (!repository && namesServer(written))) doubted.add(remote);
     return repository;
   };
   // branch.<b>.remote may only be what the branch was started from (`upstream/main`), so unless a push remote is
   // configured, both it and origin are places the branch can have gone.
-  const chosen = configured(`branch.${record.Branch}.pushRemote`) || configured('remote.pushDefault');
-  const tracked = configured(`branch.${record.Branch}.remote`);
+  const chosen = configValue(git, `branch.${record.Branch}.pushRemote`) ?? configValue(git, 'remote.pushDefault');
+  const tracked = configValue(git, `branch.${record.Branch}.remote`);
   const pushes = chosen ? [chosen] : ['origin', ...(tracked && tracked !== '.' ? [tracked] : [])];
+  // A setting may hold a URL or a remote that is gone, and the branch may have gone there; only origin may be absent.
+  const missing = pushes.filter(remote => remote !== 'origin' && remoteUrl(git, remote) === null);
+  if (missing.length) return { Heads: [], Bases: [], Why: `the branch is set to be pushed to ${missing.map(say).join(' and ')}, which is no remote of the repository, so which repository the pull request is in is not known` };
   const some = (repos: (string | null)[]) => [...new Set(repos.filter((repo): repo is string => !!repo))];
-  const Heads = some(pushes.map(remote => url(remote, '--push')));
+  const Heads = some(pushes.map(remote => url(remote, true)));
   const Bases = some([url('upstream'), url('origin'), ...pushes.map(remote => url(remote)), ...Heads]);
   if (doubted.size) return { Heads: [], Bases: [], Why: `which server ssh reaches for remote ${[...doubted].map(say).join(' and ')} is not known, so which repository the pull request is in is not known` };
   return { Heads, Bases, Why: 'no remote of the repository names where the branch is pushed, so which repository the pull request is in is not known' };
@@ -1614,9 +1567,6 @@ export function currentSnapshot(record: RunRecord): string | null {
   catch (error) { if (error instanceof Refusal) return null; throw error; }
 }
 
-// Git quotes a remote's URL in its errors, and a token can be the URL's user name.
-const noUserinfo = (text: string) => text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s]*@/gi, '$1');
-
 /** Fetches a commit's objects only: no branch, tracking ref, tag or FETCH_HEAD is written. */
 function fetchObjects(record: RunRecord, id: string, runner: Runner): { Ok: boolean; Args: string[]; Code: number; Said: string } {
   const Args = ['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', 'origin', id];
@@ -1660,12 +1610,14 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: 
     // Asked at most once each, and only when a pull request's head is somewhere the remotes do not name.
     let renamed: string[] | null = null;
     const nowCalled = () => renamed ??= at.Heads.map(head => ({ head, now: currentName(record, head, runner, say) })).filter(n => n.now !== n.head).map(n => n.now);
+    let cut = false;
     for (const base of at.Heads.length ? at.Bases : []) {
       const listed = createGh(runner).json<PullView[]>(['pr', 'list', '--repo', base, '--head', record.Branch, '--state', 'all', '--json', PULL_FIELDS, '--limit', '100'], { Cwd: record.Repository, TimeoutMs: 120_000 });
       if (!listed.Ok || !Array.isArray(listed.Data) || !listed.Data.every(pr => Number.isInteger(pr?.number) && typeof pr.headRefOid === 'string')) {
         prs = null; said = say(noUserinfo(listed.Detail)) || 'its output is not a list of pull requests.';
         break;
       }
+      cut ||= listed.Data.length >= 100;
       // Nothing gh lists is dropped here unless another query lists it under its own name, so that a rename, a
       // transfer or an answer without a repository is never read as "no pull request".
       for (const pr of listed.Data) {
@@ -1696,6 +1648,7 @@ export function deliveredSoFar(record: RunRecord, runner: Runner = run, detail: 
         pullRequest = String(pr.number); break;
       }
     }
+    if (!pullRequest && cut) throw new Refusal('GhFailed', `gh pr list stopped at its limit of 100 pull requests, so whether commit ${commit} already has one is not known. Record the one that is this delivery's with --delivered ${record.Run} --pull-request <n> --attest "<how you know>".`);
   }
   return { Commit: commit, PullRequest: pullRequest };
 }

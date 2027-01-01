@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { run } from './lib/process.ts';
 import type { Runner } from './lib/process.ts';
 import { createGh } from './lib/github.ts';
+import { isPullRequestOf, resolveRepository } from './lib/repository.ts';
 import { parseOptions } from './lib/options.ts';
 import { isMain, main, writeJson } from './lib/runtime.ts';
 
@@ -135,6 +136,8 @@ function statusPaths(output: string): string[] | undefined {
   return paths;
 }
 
+const openLimit = 200;
+
 const isPullRequest = (p: any) => Number.isInteger(p?.number) && typeof p.headRefName === 'string' && typeof p.baseRefName === 'string'
   && typeof p.isCrossRepository === 'boolean' && typeof p.url === 'string';
 
@@ -161,6 +164,7 @@ export function getNextSlice(input: NextInput = {}, runner: Runner = run) {
     State: '', Slice: null as string | null, Branch: null as string | null,
     PullRequest: null as number | null, PullRequestUrl: null as string | null,
     Base: null as string | null, DefaultBranch: null as string | null,
+    Repository: null as string | null,
     DirtyFiles: [] as string[], GuardedFiles: [] as string[], OwnFiles: [] as string[],
     Reason: null as string | null, Detail: null as string | null,
   };
@@ -217,6 +221,8 @@ export function getNextSlice(input: NextInput = {}, runner: Runner = run) {
     }
     const base = `origin/${branch}`;
     result.DefaultBranch = branch; result.Base = base;
+    const repository = resolveRepository(root, runner);
+    result.Repository = repository.Ok ? repository.Slug : null;
     const fetch = git('fetch', '--prune', 'origin');
     if (fetch.code) return complete('Blocked', 'FetchFailed', `git fetch origin failed, so ${base} may be stale: ${fetch.output}`);
     const show = git('show', `${base}:design/30-slices.md`);
@@ -253,12 +259,16 @@ export function getNextSlice(input: NextInput = {}, runner: Runner = run) {
       let parsed: unknown;
       if (input.pullRequestsJson) parsed = JSON.parse(input.pullRequestsJson);
       else {
-        const r = createGh(runner).json(['pr', 'list', '--state', 'open', '--limit', '200', '--json', 'number,headRefName,baseRefName,isCrossRepository,url'], { Cwd: root });
+        if (!repository.Ok) throw new Error(`Which GitHub repository this checkout is of is not known, so GitHub was not asked: ${repository.Detail}`);
+        const r = createGh(runner).json(['pr', 'list', '--repo', repository.Slug, '--state', 'open', '--limit', String(openLimit), '--json', 'number,headRefName,baseRefName,isCrossRepository,url'], { Cwd: root });
         if (!r.Ok) throw new Error(`gh pr list failed: ${r.Detail}`);
         parsed = r.Data;
+        if (Array.isArray(parsed) && parsed.length >= openLimit) throw new Error(`gh pr list stopped at its limit of ${openLimit} open pull requests, so what is in flight is not known.`);
       }
       prs = (Array.isArray(parsed) ? parsed : [parsed]) as typeof prs;
       if (!prs.every(isPullRequest)) throw new Error('The pull request list has an entry without number, headRefName, baseRefName, isCrossRepository and url.');
+      const foreign = repository.Ok ? prs.find(p => !isPullRequestOf(p.url, p.number, repository)) : undefined;
+      if (foreign) throw new Error(`${foreign.url} is not a pull request of ${result.Repository}. If the repository was renamed, set origin's URL to its new name.`);
     } catch (e) { return complete('Blocked', 'PullRequestsUnavailable', String(e instanceof Error ? e.message : e)); }
     prs = prs.filter(p => p.isCrossRepository === false && p.baseRefName?.toLowerCase() === branch!.toLowerCase());
     const flights = new Map<string, boolean>();
