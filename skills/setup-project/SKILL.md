@@ -82,7 +82,7 @@ After the preconditions and before anything is written, run `node <kit root>/too
 
 - `Ask` — ask its question as a card, then run it again with the answer.
 - `Stop` — report its reason and stop. Nothing has been written.
-- `Plan` — run only its steps, in its order. A step with `After` waits until that has happened: the adoption or deployment pull request is merged, or the user approved the infrastructure plan. The sections below say how to run each step; where they show a command the plan does not list, do not run it. Add `<repository options>`, and the `--required-check` flags the scaffold step printed, to the `new-project.ts` and `new-repository.ts` commands.
+- `Plan` — run only its steps, in its order. A step with a `Request` instead of a `Command` is yours to make with the GitHub CLI: a non-draft pull request against `main`, or a read of the repository's environments. A step with `After` waits until that has happened: the adoption or deployment pull request is merged, or the user approved the infrastructure plan. The sections below say how to run each step; where they show a command the plan does not list, do not run it. Add `<repository options>`, and the `--required-check` flags the scaffold step printed, to the `new-project.ts` and `new-repository.ts` commands.
 
 ### Execution matrix
 

@@ -16,7 +16,12 @@ const world = (): World => ({ scaffolded: [], published: [], pushed: [], pullReq
 const value = (command: string[], option: string) => command[command.indexOf(option) + 1];
 
 // Runs one command as the real upstream would treat it. A command it does not know is a failure.
-function run(state: World, { Command: c, Where }: Step): void {
+function run(state: World, { Command: c, Request, Where }: Step): void {
+  if (Request) {
+    if (Request.Kind === 'pull-request') state.pullRequests.push(`${Request.Repository}:${Request.Head}`);
+    return;
+  }
+  assert.ok(c, 'a step has a command or a request');
   const [program, ...args] = c;
   if (program === 'node' && args[0] === 'scripts/new-project.ts') {
     assert.ok(args.includes('--local-only'), 'a scaffold never publishes');
@@ -33,12 +38,10 @@ function run(state: World, { Command: c, Where }: Step): void {
     state.prepared = state.prepared.filter(record => !chosen.includes(record));
   } else if (program === 'git' && args[0] === 'push') {
     state.pushed.push(`${Where}:${args.at(-1)}`);
-  } else if (program === 'gh' && args[0] === 'pr') {
-    state.pullRequests.push(`${value(c, '--repo')}:${value(c, '--head')}`);
   } else if (program === 'pwsh' && args.includes('deploy/tofu.ps1') && args.includes('apply')) {
     state.infraApplied += 1;
   } else {
-    assert.ok(['git add', 'git diff', 'git commit', 'git switch', 'git pull', 'npm run check:adoption', 'gh api', 'pwsh -NoProfile', 'pwsh -File']
+    assert.ok(['git add', 'git diff', 'git commit', 'git switch', 'git pull', 'npm run check:adoption', 'pwsh -NoProfile', 'pwsh -File']
       .some(known => c.join(' ').startsWith(known)), `unexpected command: ${c.join(' ')}`);
   }
 }
@@ -117,7 +120,7 @@ test('adding the missing files pushes a branch and opens a pull request only whe
 test('a deferred language stays deferred: no step names one', () => {
   const plan = setupPlan(base({ Language: undefined }));
   assert.equal(plan.State, 'Plan');
-  assert.ok(plan.State === 'Plan' && plan.Steps.every(step => !step.Command.includes('--language')));
+  assert.ok(plan.State === 'Plan' && plan.Steps.every(step => !step.Command?.includes('--language')));
   assert.equal((setupPlan(base({ Language: undefined, Deploy: 'npm' })) as { Reason: string }).Reason, 'DeployNeedsNode');
 });
 

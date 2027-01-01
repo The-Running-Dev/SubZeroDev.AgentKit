@@ -37,7 +37,11 @@ export interface SetupInput {
 }
 
 // Where a step runs: the SubZeroDev.GitHub checkout, or the project being set up.
-export interface Step { Id: string; Where: 'github' | 'project'; Command: string[]; After?: 'adoption-merged' | 'deploy-merged' | 'apply-approved' }
+// A step is a command line to run, or a GitHub request the command makes itself.
+export interface Step { Id: string; Where: 'github' | 'project'; Command?: string[]; Request?: Request; After?: 'adoption-merged' | 'deploy-merged' | 'apply-approved' }
+export type Request =
+  | { Kind: 'pull-request'; Repository: string; Head: string; Title: string }
+  | { Kind: 'read-environments'; Repository: string };
 export type SetupPlan =
   | { State: 'Plan'; Owner: string; Visibility: string; Steps: Step[] }
   | { State: 'Ask'; Reason: string; Question: string }
@@ -60,7 +64,7 @@ function pullRequest(id: string, where: Step['Where'], repository: string, branc
     step('check', ['git', 'diff', '--cached', '--check']),
     step('commit', ['git', 'commit', '-m', title]),
     step('push', ['git', 'push', '-u', 'origin', branch]),
-    step('open', ['gh', 'pr', 'create', '--repo', repository, '--base', 'main', '--head', branch, '--title', title]),
+    { Id: `${id}-open`, Where: where, Request: { Kind: 'pull-request', Repository: repository, Head: branch, Title: title } },
   ];
 }
 
@@ -127,7 +131,7 @@ export function setupPlan(input: SetupInput): SetupPlan {
     if (addFiles) {
       github('scaffold', ['node', 'scripts/new-project.ts', '--name', Name, '--owner', owner, '--visibility', visibility, '--adopt', '--branch', 'add-scaffold', '--path', Path, '--local-only', ...(Language ? ['--language', Language] : [])]);
       project('scaffold-push', ['git', 'push', '-u', 'origin', 'add-scaffold']);
-      project('scaffold-open', ['gh', 'pr', 'create', '--repo', repository, '--base', 'main', '--head', 'add-scaffold', '--title', 'Add the standard files']);
+      steps.push({ Id: 'scaffold-open', Where: 'project', Request: { Kind: 'pull-request', Repository: repository, Head: 'add-scaffold', Title: 'Add the standard files' } });
     }
     const branch = `add-repository/${Name}`;
     github('branch', ['git', 'switch', '-c', branch]);
@@ -155,7 +159,7 @@ export function setupPlan(input: SetupInput): SetupPlan {
 
   // A new or folder project reaches here only after publication; local only has returned.
   const after = existing ? 'adoption-merged' as const : undefined;
-  if (deploy === 'npm') project('release-environment', ['gh', 'api', `repos/${repository}/environments`], after);
+  if (deploy === 'npm') steps.push({ Id: 'release-environment', Where: 'project', Request: { Kind: 'read-environments', Repository: repository }, ...(after && { After: after }) });
   if (deploy === 'container') {
     project('deploy-files', ['pwsh', '-NoProfile', '-File', '<infra checkout>/tools/New-AppDeploy.ps1', '-Path', Path, '-Name', input.App!, '-Repository', repository, '-Port', input.Port!,
       ...(visibility === 'private' ? ['-Private'] : [])], after);
