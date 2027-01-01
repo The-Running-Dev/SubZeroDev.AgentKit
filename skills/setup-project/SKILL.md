@@ -126,7 +126,7 @@ Then, either way, in the SubZeroDev.GitHub checkout, with `GITHUB_TOKEN` taken f
 1. `git switch -c add-repository/<Name>`, then `npm run adopt:prepare -- --owner <owner> --name <Name>`. A refusal stops setup. A plan it refuses because `main` would be less protected needs `--reduce`, which only the user can decide: show the message and ask.
 2. `git add` the named `repositories/<owner>/<Name>.yaml` and `config/adoptions.json`, `git diff --check`, commit `Adopt <Name>`, push, open a non-draft pull request against `main`, and `git switch main`.
 3. Ask the user to merge it. Until then the settings are not applied; report that and stop.
-4. Once it has merged and the user says to go on: `git pull --ff-only`, `npm run adopt:apply -- --owner <owner> --name <Name>`, `npm run check:adoption`. The check reports on every repository; report findings about another one, and change nothing for them.
+4. Once it has merged and the user says to go on: `git pull --ff-only`, `node scripts/adopt-repository.ts apply --owner <owner> --name <Name>` (run directly, never through `npm run`, which can drop the options), `npm run check:adoption`. The check reports on every repository; report findings about another one, and change nothing for them.
 
 Then skip Step 4.
 

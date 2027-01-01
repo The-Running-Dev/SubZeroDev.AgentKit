@@ -140,7 +140,8 @@ export function setupPlan(input: SetupInput): SetupPlan {
       [`repositories/${owner}/${Name}.yaml`, 'config/adoptions.json'], `Adopt ${Name}`));
     github('main', ['git', 'switch', 'main']);
     github('pull', ['git', 'pull', '--ff-only'], 'adoption-merged');
-    github('apply', ['npm', 'run', 'adopt:apply', '--', ...target], 'adoption-merged');
+    // Run directly: npm run without `--` drops the options, and an apply without them takes every record.
+    github('apply', ['node', 'scripts/adopt-repository.ts', 'apply', ...target], 'adoption-merged');
     github('verify', ['npm', 'run', 'check:adoption'], 'adoption-merged');
   } else {
     github('scaffold', ['node', 'scripts/new-project.ts', '--name', Name, ...(Language ? ['--language', Language] : []), '--owner', owner, '--visibility', visibility,

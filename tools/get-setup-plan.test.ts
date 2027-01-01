@@ -31,7 +31,7 @@ function run(state: World, { Command: c, Request, Where }: Step): void {
     if (!args.includes('--plan-only')) state.published.push(`${value(c, '--owner')}/${value(c, '--name')}`);
   } else if (program === 'npm' && args[1] === 'adopt:prepare') {
     state.prepared.push(`${value(c, '--owner')}/${value(c, '--name')}`);
-  } else if (program === 'npm' && args[1] === 'adopt:apply') {
+  } else if (program === 'node' && args[0] === 'scripts/adopt-repository.ts' && args[1] === 'apply') {
     // Without a target, the upstream applies every pending record.
     const chosen = args.includes('--name') ? [`${value(c, '--owner')}/${value(c, '--name')}`] : [...state.prepared];
     state.adopted.push(...chosen);
